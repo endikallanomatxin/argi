@@ -2769,7 +2769,13 @@ pub const EffectSummary = struct {
         const origin = coordinates.get(access.origin) orelse return error.InvalidInterface;
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
-        var location = versions.at(origin);
+        // Use the port identity, never the current generation term, as the
+        // address of a fixed place. Both forms enter the same selection DAG.
+        var location = switch (access.origin.kind) {
+            .generation => try builder.intern(allocator, .{ .storage_identity = origin }),
+            .reference_origin => versions.at(origin),
+            else => return error.InvalidProperty,
+        };
         var consumed: ?ConsumeSelection = null;
         const slot = if (access.use == .read) access.use.read.consume_slot else null;
         const move = if (access.use == .initialize) access.use.initialize else null;
@@ -2806,7 +2812,7 @@ pub const EffectSummary = struct {
                 (phase != .complete or access.use != .observe or access.origin.kind != .reference_origin or
                     validation.generation.region != access.origin.region)) return error.InvalidProperty;
             var observation: Observation = .{
-                .origin = versions.at(origin),
+                .origin = location,
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
             if (slot) |transfer| {
@@ -2933,6 +2939,7 @@ pub const EffectSummary = struct {
                         .set, .copy => if (!property.target.kind.isControl()) return error.UnsupportedProjection,
                         else => return error.UnsupportedProjection,
                     },
+                    .require_module_access => {},
                     .access_observation => |nested| switch (nested.use) {
                         .observe, .available => {},
                         .read => |read| if (read.consume_slot != null) return error.UnsupportedProjection,
@@ -10468,5 +10475,79 @@ test "compositional module authority survives calls, deduplication and divergenc
     try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, terminal.checkEntry(&.{}, Entry{ .grant = read }, 0, null));
     for ([_]Property{ write, unrelated }) |grant| {
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = site }, terminal.checkEntry(&.{}, Entry{ .grant = grant }, 0, null));
+    }
+}
+
+test "compositional fixed and stored selections check reaching grants across a call" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 0, .kind = .read_authority },
+        .{ .region = 0, .kind = .authority },
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 1, .kind = .generation_snapshot },
+        .{ .region = 1, .kind = .backing_valid },
+    };
+    const fixed: elementary.ObservationSource = .{ .region = 0, .observation = ports[1] };
+    var capture: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .observe = .{ .source = fixed, .destination = 1 } } },
+    } };
+    var prefix = try EffectSummary.publishInstructions(a, &ports, &capture);
+    defer prefix.deinit(a);
+    const grant: elementary.Instruction = .{ .operation = .{ .property = .{ .target = ports[4], .action = .{ .set = true } } } };
+    var grant_stream: elementary.Instruction.Cursor = .{ .remaining = &.{grant} };
+    var completion = try EffectSummary.publishInstructions(a, &.{ports[4]}, &grant_stream);
+    defer completion.deinit(a);
+    const current: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const stale: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    for ([_]elementary.ObservationSource{ fixed, .stored(1) }) |source| {
+        const validation: elementary.Instruction.ObservationAccess.Validation = .{
+            .generation = source.observation,
+            .backing = @enumFromInt(0),
+            .temporal = @enumFromInt(1),
+        };
+        const read: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+            .origin = source.selection(),
+            .use = .{ .read = .{ .validation = validation, .authority = @enumFromInt(2), .occupancy = @enumFromInt(4) } },
+        } } };
+        const write: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+            .origin = source.selection(),
+            .use = .{ .write = .{ .validation = validation, .operands = &.{read}, .authority = @enumFromInt(3), .projected_occupancy = null } },
+        } } };
+        const call: EffectSummary.CallTransition = .{
+            .coordinates = &.{4},
+            .origins = &.{},
+            .input_count = 1,
+            .arguments = &.{write},
+        };
+        var before = try call.apply(a, &prefix, &completion);
+        defer before.deinit(a);
+        var after_call = call;
+        after_call.arguments = &.{};
+        after_call.continuation = &.{write};
+        var after = try after_call.apply(a, &prefix, &completion);
+        defer after.deinit(a);
+        for (0..32) |mask| {
+            const live = mask & 1 != 0;
+            const valid = mask & 2 != 0;
+            const readable = mask & 4 != 0;
+            const writable = mask & 8 != 0;
+            const occupied = mask & 16 != 0;
+            const input = [_]EffectSummary.Value{
+                current,                  if (valid) current else stale, .{ .boolean = live }, .{ .boolean = readable },
+                .{ .boolean = writable }, .{ .boolean = occupied },      .absent_observation,  .absent_observation,
+                .{ .boolean = false },
+            };
+            for ([_]*const EffectSummary{ &before, &after }, [_]bool{ false, true }) |effect, restored| {
+                const failure: ?u32 = if (!live) 0 else if (!valid) 1 else if (!readable) 2 else if (!occupied) 4 else if (!writable and !restored) 3 else null;
+                const expected: EffectSummary.Outcome = if (failure) |id| .{ .failure = @enumFromInt(id) } else .normal;
+                var output: [ports.len]EffectSummary.Value = undefined;
+                try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &.{ 0, 0, 0, 0, 0, 0, 1, 1, 1 }, &input, &output, 1));
+                if (failure == null) try std.testing.expect(output[4].boolean and output[5].boolean);
+            }
+        }
     }
 }

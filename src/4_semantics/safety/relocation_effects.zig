@@ -1044,7 +1044,7 @@ pub const ReducedRelocations = struct {
                             defer close_borrows.deinit(allocator);
                             if (invocation.capture) |capture| {
                                 if (capture.slot) |slot| try requireStorageAccess(allocator, graph, boundary.items, &snapshots, slot, call_site, .read, &sites, &reads);
-                                try requireLiveObservation(allocator, capture.reference, call_site, .observe, &sites, &reads);
+                                try requireLiveObservation(allocator, capture.reference, call_site, &sites, &reads);
                             }
                             for (arguments, 0..) |argument, argument_index| {
                                 if (invocation.capture) |capture| {
@@ -1080,7 +1080,7 @@ pub const ReducedRelocations = struct {
                                     if (borrow.region != owner) try requireOwner(allocator, graph, boundary.items, value_ports.items, owner_binding, owner, &.{}, argument.value, DiagnosticSite.read_occupancy_step, &sites, &reads);
                                     if (borrow.region == owner) {
                                         if (borrow.observation.kind == .generation_snapshot)
-                                            try requireLiveObservation(allocator, borrow, argument.value, .read, &sites, &reads);
+                                            try requireLiveObservation(allocator, borrow, argument.value, &sites, &reads);
                                         const slot = try borrowed.getOrPut(allocator, owner);
                                         const writable = shape.reference.mutability == .read_write;
                                         if (slot.found_existing) {
@@ -1746,7 +1746,7 @@ pub const ReducedRelocations = struct {
                                         const argument = try self.forwardedObservationOperand(try primitiveArgument(graph, formals, arguments, path.input_index));
                                         if (attach) {
                                             if (dependency != null) return error.InvalidInterface;
-                                            dependency = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
+                                            dependency = try observeReference(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
                                         } else {
                                             try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
                                         }
@@ -1799,7 +1799,7 @@ pub const ReducedRelocations = struct {
                                             // Only a formal backing can defer its provenance proof to the caller.
                                             try requireFormalBacking(snapshots.checked_inputs.items, address);
                                             try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &reads);
-                                            try requireLiveObservation(allocator, address, statement, .observe, &sites, &reads);
+                                            try requireLiveObservation(allocator, address, statement, &sites, &reads);
                                             // Retirement must leave independent borrowed capabilities intact.
                                             if (retire) for (boundary.items) |other| {
                                                 if (other.property.kind != .generation or other.property.region == address.region or try isAddressPort(graph, other)) continue;
@@ -1893,7 +1893,7 @@ pub const ReducedRelocations = struct {
                                         if (operand == .virtualize) {
                                             const descriptor = graph.virtualizes.items[@intFromEnum(operand.virtualize)];
                                             try self.verifyVirtualDescriptor(descriptor);
-                                            const reference = try resolveStorageAccess(allocator, graph, boundary.items, &snapshots, descriptor.value, update.operand, .observe, &sites, &operations);
+                                            const reference = try observeReference(allocator, graph, boundary.items, &snapshots, descriptor.value, update.operand, &sites, &operations);
                                             const leaf = findValuePort(value_ports.items, binding, &.{}, .reference_origin) orelse return error.UnsupportedVirtual;
                                             try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                         } else {
@@ -2050,15 +2050,12 @@ pub const ReducedRelocations = struct {
                                 defer operations.deinit(allocator);
                                 try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, pointer_site, &sites, &operations);
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
-                                const origin = reference.originProperty();
                                 const region = reference.region;
                                 for (boundary.items) |root| {
                                     if (root.property.region != region or root.property.kind != .generation or root.projections.len != 0) continue;
                                     try requireIntact(.value, allocator, graph, boundary.items, null, root.binding, path.items, statement, DiagnosticSite.write_occupancy_step, &sites, &operations);
                                     break;
                                 }
-                                if (origin == null)
-                                    try requireLiveObservation(allocator, reference, statement, .write, &sites, &operations);
                                 var operands: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operands.deinit(allocator);
                                 if (store.selection) |selection| {
@@ -2066,36 +2063,19 @@ pub const ReducedRelocations = struct {
                                         try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
                                 }
                                 try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
-                                if (origin) |property| {
-                                    const validation = try observationValidation(allocator, reference, statement, .write, &sites);
-                                    try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                                        .origin = property,
-                                        .use = .{ .write = .{
-                                            .validation = validation,
-                                            .operands = operands.items,
-                                            .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
-                                            .projected_occupancy = if (projected) try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_occupancy_step) else null,
-                                        } },
-                                    } } });
-                                } else {
-                                    try operations.appendSlice(allocator, operands.items);
-                                    try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
-                                    const occupancy: Property = .{ .region = region, .kind = .occupancy };
-                                    if (projected) {
-                                        // A projected write cannot certify complete
-                                        // initialization of an otherwise vacant aggregate.
-                                        try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(region, .occupancy));
-                                    } else {
-                                        try operations.append(allocator, .{ .operation = .{ .property = .{
-                                            .target = occupancy,
-                                            .action = .{ .set = true },
-                                        } } });
-                                    }
-                                }
-                                if (try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
-                                    continue;
-                                var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-                                break :blk try identity.publishOnInterface(allocator, &instructions);
+                                const validation = try observationValidation(allocator, reference, statement, .write, &sites);
+                                try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                                    .origin = reference.selection(),
+                                    .use = .{ .write = .{
+                                        .validation = validation,
+                                        .operands = operands.items,
+                                        .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
+                                        .projected_occupancy = if (projected) try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_occupancy_step) else null,
+                                    } },
+                                } } });
+                                if (!try appendAccessTransitions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions))
+                                    return error.InvalidInterface;
+                                continue;
                             }
                             if (node == .binding_declaration) {
                                 const local = node.binding_declaration;
@@ -2522,7 +2502,7 @@ pub const ReducedRelocations = struct {
             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer operations.deinit(allocator);
             const source: ReferenceOperand = .{ .region = 0, .observation = .{ .region = 0, .kind = .generation_snapshot } };
-            try requireLiveObservation(allocator, source, null, .read, &sites, &operations);
+            try requireLiveObservation(allocator, source, null, &sites, &operations);
             try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(0, .occupancy));
             try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.write_authority_step, booleanCheck(0, .authority));
             for (results, outputs) |binding, *port| {
@@ -2535,8 +2515,9 @@ pub const ReducedRelocations = struct {
         }
 
         fn publishInstructions(allocator: std.mem.Allocator, ports: []const Property, inputs: []const FlowPublication.Port, results: []const Graph.GlobalBindingId, outputs: []const FlowPublication.Port, paths: std.heap.ArenaAllocator, sites: []const DiagnosticSite, operations: []const effect_instruction.Instruction) !FlowPublication {
-            var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = operations };
-            var effect = try EffectSummary.publishInstructions(allocator, ports, &instructions);
+            var identity = try EffectSummary.publishIdentity(allocator, ports);
+            defer identity.deinit(allocator);
+            var effect = try identity.thenAccessInstructions(allocator, operations);
             errdefer effect.deinit(allocator);
             var effects: EffectSummary.Closure = .{};
             try effects.effects.ensureUnusedCapacity(allocator, 1);
@@ -4124,10 +4105,10 @@ pub const ReducedRelocations = struct {
                 const arguments = try selectedCallArguments(graph, node.function_call.input, callee.input);
                 if (arguments.len != 2) return error.InvalidInterface;
                 try requireAddressUse(allocator, graph, boundary, snapshots, arguments[0].value, sites, operations);
-                _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, arguments[1].value, operand, .observe, sites, operations);
+                _ = try observeReference(allocator, graph, boundary, snapshots, arguments[1].value, operand, sites, operations);
                 return;
             }
-            _ = try resolveStorageAccess(allocator, graph, boundary, snapshots, operand, operand, .observe, sites, operations);
+            _ = try observeReference(allocator, graph, boundary, snapshots, operand, operand, sites, operations);
         }
 
         fn requireCustody(allocator: std.mem.Allocator, selected: ?Snapshots.Slot, property: Property, expected: bool, site: Site, step: u32, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
@@ -4201,7 +4182,7 @@ pub const ReducedRelocations = struct {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, base, sites, operations);
             const reference = try resolveReferenceBase(graph, allocator, boundary, snapshots, base, sites, operations, capture);
             if (mode == .observe) {
-                try requireLiveObservation(allocator, reference, site, .observe, sites, operations);
+                try requireLiveObservation(allocator, reference, site, sites, operations);
                 // Metadata needs the selected place, never the contents of
                 // unrelated fields or permission to read the payload.
                 if (path.items.len == 0) return;
@@ -4228,36 +4209,26 @@ pub const ReducedRelocations = struct {
                 .backing_write, .opaque_slot => true,
             };
             const requires_value = demand == .value;
-            if (reference.originProperty()) |origin| {
-                const validation = try observationValidation(allocator, reference, site, if (demand == .opaque_slot or demand == .backing_write) .write else .read, sites);
-                try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                    .origin = origin,
-                    .use = .{ .read = .{
-                        .validation = validation,
-                        .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
-                        .write_authority = if (writable) try recordDiagnostic(allocator, sites, site, DiagnosticSite.write_authority_step) else null,
-                        .consume_slot = if (demand == .opaque_slot) .{
-                            .checked_inputs = demand.opaque_slot,
-                            .unavailable = try recordDiagnostic(allocator, sites, site, DiagnosticSite.slot_required_step),
-                        } else null,
-                        .occupancy = if (requires_value) try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step) else null,
-                    } },
-                } } });
-                return;
-            }
-            if (demand == .opaque_slot) return error.UnsupportedInheritedAccess;
-            try requireLiveObservation(allocator, reference, site, .read, sites, operations);
-            const region = reference.region;
-            try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_authority_step, booleanCheck(region, .read_authority));
-            if (writable) try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.write_authority_step, booleanCheck(region, .authority));
-            if (requires_value)
-                try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+            const validation = try observationValidation(allocator, reference, site, if (demand == .opaque_slot or demand == .backing_write) .write else .read, sites);
+            try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                .origin = reference.selection(),
+                .use = .{ .read = .{
+                    .validation = validation,
+                    .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
+                    .write_authority = if (writable) try recordDiagnostic(allocator, sites, site, DiagnosticSite.write_authority_step) else null,
+                    .consume_slot = if (demand == .opaque_slot) .{
+                        .checked_inputs = demand.opaque_slot,
+                        .unavailable = try recordDiagnostic(allocator, sites, site, DiagnosticSite.slot_required_step),
+                    } else null,
+                    .occupancy = if (requires_value) try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step) else null,
+                } },
+            } } });
         }
 
         fn observationValidation(
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
-            site: Site,
+            site: ?Site,
             mode: StorageAccess,
             sites: *Sites,
         ) !effect_instruction.Instruction.ObservationAccess.Validation {
@@ -4295,23 +4266,19 @@ pub const ReducedRelocations = struct {
         // Resolve the observation together with the obligations needed to
         // reach it. Authority and occupancy belong to the subsequent effect:
         // a write may initialize an empty slot, and the RHS precedes the write.
-        fn resolveStorageAccess(
+        fn observeReference(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
             pointer: Site,
             site: Site,
-            mode: StorageAccess,
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) anyerror!ReferenceOperand {
             try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
-            const reference = switch (mode) {
-                .read => try resolveReadReference(graph, allocator, boundary, snapshots, pointer, sites, operations),
-                .observe, .write => try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{}),
-            };
-            try requireLiveObservation(allocator, reference, site, mode, sites, operations);
+            const reference = try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{});
+            try requireLiveObservation(allocator, reference, site, sites, operations);
             return reference;
         }
 
@@ -4391,22 +4358,13 @@ pub const ReducedRelocations = struct {
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
             site: ?Site,
-            mode: StorageAccess,
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            if (reference.originProperty()) |origin| {
-                if (mode != .observe) return error.UnsupportedBody;
-                const validation = try observationValidation(allocator, reference, site orelse return error.UnsupportedBody, .observe, sites);
-                try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                    .origin = origin,
-                    .use = .{ .observe = validation },
-                } } });
-                return;
-            }
-            const region = reference.region;
-            try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step, semantics.requireLiveBacking(region));
-            try appendAccessCheck(allocator, sites, operations, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step, semantics.requireObservedGeneration(reference.region, reference.observation));
+            try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                .origin = reference.selection(),
+                .use = .{ .observe = try observationValidation(allocator, reference, site, .observe, sites) },
+            } } });
         }
 
         fn slotPayload(graph: *const Graph.GlobalSemanticGraph, inputs: []const Graph.Field, slot: u32) !Graph.GlobalTypeId {

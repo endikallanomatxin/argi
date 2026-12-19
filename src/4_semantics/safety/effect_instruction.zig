@@ -58,8 +58,6 @@ pub const Property = struct {
         }
 
         pub fn followsStorageAlias(self: Kind) bool {
-            // Counts belong to an explicit partition. Aliasing between its
-            // members and another partition cannot overwrite either count.
             return switch (self) {
                 .control,
                 .local_control,
@@ -117,6 +115,13 @@ pub const ObservationSource = struct {
 
     pub fn originProperty(self: ObservationSource) ?Property {
         return .{ .region = self.bundle_region orelse return null, .kind = .reference_origin };
+    }
+
+    /// A generation port names a fixed place by its coordinate. A stored
+    /// origin port selects a place by its reaching value. Neither supplies
+    /// the saved version, occupancy or grant required to use that place.
+    pub fn selection(self: ObservationSource) Property {
+        return self.originProperty() orelse .{ .region = self.region, .kind = .generation };
     }
 
     pub fn current(region: u32) ObservationSource {
