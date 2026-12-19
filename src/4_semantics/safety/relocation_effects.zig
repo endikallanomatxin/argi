@@ -428,31 +428,46 @@ pub const ReducedRelocations = struct {
             }
             var snapshots: Snapshots = .{};
             defer snapshots.deinit(allocator);
-            var addressed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, bool) = .empty;
-            defer addressed.deinit(allocator);
-            var mutated: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
-            defer mutated.deinit(allocator);
+            const Uses = struct {
+                address: enum { none, read, write } = .none,
+                field_address: bool = false,
+                moved: bool = false,
+                assigned: bool = false,
+
+                fn mutated(usage: @This()) bool {
+                    return usage.moved or usage.assigned;
+                }
+
+                fn stable(usage: @This()) bool {
+                    return usage.address == .none and !usage.field_address and !usage.mutated();
+                }
+            };
+            var uses: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Uses) = .empty;
+            defer uses.deinit(allocator);
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
-                switch (node) {
-                    .address_of => |target| {
-                        const place = graph.node(target).content;
-                        if (place == .binding_use) {
-                            const ty = graph.node(site.*).ty;
-                            const pointer = if (ty) |id| graph.resolvedSemanticType(id) else null;
-                            const may_write = pointer == null or pointer.? != .pointer or pointer.?.pointer.mutability != .read_only;
-                            const use = try addressed.getOrPut(allocator, place.binding_use);
-                            use.value_ptr.* = may_write or (use.found_existing and use.value_ptr.*);
-                        }
+                const target = switch (node) {
+                    .address_of, .move_value => |operand| operand,
+                    .assignment => |assignment| {
+                        const entry = try uses.getOrPutValue(allocator, assignment.binding, .{});
+                        entry.value_ptr.assigned = true;
+                        continue;
                     },
-                    .move_value => {
-                        const binding = moveBinding(graph, site.*) catch continue;
-                        if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null)
-                            try mutated.put(allocator, binding, {});
-                    },
-                    .assignment => |assignment| try mutated.put(allocator, assignment.binding, {}),
-                    else => {},
+                    else => continue,
+                };
+                const base = try peelFields(graph, target, null);
+                const place = graph.node(base).content;
+                if (place != .binding_use) continue;
+                const entry = try uses.getOrPutValue(allocator, place.binding_use, .{});
+                const use = entry.value_ptr;
+                if (node == .move_value) {
+                    use.moved = true;
+                } else if (target != base) {
+                    use.field_address = true;
+                } else if (use.address != .write) {
+                    const pointer = if (graph.node(site.*).ty) |id| graph.resolvedSemanticType(id) else null;
+                    use.address = if (pointer != null and pointer.? == .pointer and pointer.?.pointer.mutability == .read_only) .read else .write;
                 }
             }
             // The producer can assign into a local declared before a
@@ -470,7 +485,8 @@ pub const ReducedRelocations = struct {
                     const slot = graph.binding(binding);
                     if (@intFromEnum(slot.ty) >= graph.types.items.len) return error.UnsupportedBody;
                     if (!slot.deferred_initialization and value_shape.describe(graph, slot.ty) == .virtual) {
-                        if (slot.mutability != .constant and ((addressed.get(binding) orelse false) or mutated.contains(binding))) continue;
+                        const use = uses.get(binding) orelse Uses{};
+                        if (slot.mutability != .constant and (use.address == .write or use.mutated())) continue;
                         const expression = graph.node(value).content;
                         if (expression != .virtualize and expression != .binding_use and
                             graph.node(callProjection(graph, value).site).content != .function_call) continue;
@@ -580,17 +596,18 @@ pub const ReducedRelocations = struct {
             // A by-value parameter starts in an initialized local slot.
             // Materialize it only when its occupancy can change.
             for (input) |binding| {
-                if (!mutated.contains(binding) or locals.contains(binding)) continue;
+                const use = uses.get(binding) orelse continue;
+                if (!use.mutated() or locals.contains(binding)) continue;
                 const ty = graph.binding(binding).ty;
                 if (value_shape.describe(graph, ty) != .scalar or valueFact(graph, ty) != .initialization) continue;
-                if (addressed.contains(binding)) return error.UnsupportedBody;
+                if (use.address != .none) return error.UnsupportedBody;
                 try locals.put(allocator, binding, @intCast(ports.items.len));
                 try ports.append(allocator, .{ .region = @intFromEnum(binding), .kind = .local_control });
             }
             // Taking the address of a by-value handle exposes the local
             // argument slot. Its contents retain the caller's observation.
             for (input) |binding| {
-                if (!addressed.contains(binding) or value_shape.describe(graph, graph.binding(binding).ty) != .virtual) continue;
+                if ((uses.get(binding) orelse Uses{}).address == .none or value_shape.describe(graph, graph.binding(binding).ty) != .virtual) continue;
                 const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge);
                 try snapshots.coordinates.put(allocator, binding, .{ .region = region });
                 try appendStoragePorts(allocator, &ports, region);
@@ -622,7 +639,7 @@ pub const ReducedRelocations = struct {
                             const payload_transport = value_shape.transport(graph, ty);
                             if (payload_transport.copiesObservations() or (arm.payload_mode == .move and payload_transport.movesOwner())) {
                                 try locals.put(allocator, binding, @intCast(ports.items.len));
-                                try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &value_ports, .local);
+                                try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &value_ports, .{ .local = .stable });
                             } else if (valueFact(graph, ty) == .initialization) {
                                 try locals.put(allocator, binding, @intCast(ports.items.len));
                                 try ports.append(allocator, .{ .region = @intFromEnum(binding), .kind = .local_control });
@@ -635,15 +652,16 @@ pub const ReducedRelocations = struct {
                 if (node != .binding_declaration) continue;
                 const binding = graph.binding(node.binding_declaration);
                 if (@intFromEnum(binding.ty) >= graph.types.items.len) return error.UnsupportedBody;
+                const use = uses.get(node.binding_declaration) orelse Uses{};
                 if (ingress == node.binding_declaration) {
-                    if (mutated.contains(node.binding_declaration) or addressed.contains(node.binding_declaration)) return error.UnsupportedExecution;
+                    if (!use.stable()) return error.UnsupportedExecution;
                     continue;
                 }
                 const shape = value_shape.describe(graph, binding.ty);
                 const binding_transport = value_shape.transport(graph, binding.ty);
                 const borrowed_record = binding_transport.copiesObservations() and shape == .record;
-                const addressed_handle = shape == .virtual and !mutated.contains(node.binding_declaration);
-                if (addressed.contains(node.binding_declaration) and
+                const addressed_handle = shape == .virtual and !use.mutated();
+                if (use.address != .none and
                     (valueFact(graph, binding.ty) == .initialization or borrowed_record or addressed_handle))
                 {
                     const local = node.binding_declaration;
@@ -655,14 +673,14 @@ pub const ReducedRelocations = struct {
                         try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
                         if (borrowed_record or addressed_handle) {
                             if (binding.deferred_initialization or binding.initialization == null) return error.UnsupportedBody;
-                            try appendValuePorts(graph, allocator, paths.allocator(), local, binding.ty, &next_region, &ports, &value_ports, .local);
+                            try appendValuePorts(graph, allocator, paths.allocator(), local, binding.ty, &next_region, &ports, &value_ports, .{ .local = .stable });
                         }
                     }
                     continue;
                 }
                 if (acquisition_sources.get(node.binding_declaration)) |failure| {
                     const local = node.binding_declaration;
-                    if (addressed.contains(local)) return error.UnsupportedAcquisition;
+                    if (use.address != .none) return error.UnsupportedAcquisition;
                     if (!acquisitions.contains(local)) {
                         const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
                         next_region += 1;
@@ -690,7 +708,7 @@ pub const ReducedRelocations = struct {
                 // A reference slot with no writes or address uses retains
                 // its declaration-time observation even if declared mutable.
                 const stable_slot = binding.mutability == .constant or
-                    (!addressed.contains(node.binding_declaration) and !mutated.contains(node.binding_declaration));
+                    use.stable();
                 const captures_copy = stable_slot and
                     (if (initializer) |value| referenceCopyBinding(graph, value) != null else false);
                 const owner = binding_transport.movesOwner();
@@ -700,12 +718,13 @@ pub const ReducedRelocations = struct {
                 const tracks_initializer = owner or borrowed_record or (shape == .choice and binding_transport.copiesObservations()) or if (initializer) |value| tracked: {
                     if (captures_copy or !binding_transport.copiesObservations()) break :tracked false;
                     const call = graph.node(callProjection(graph, value).site).content;
-                    break :tracked call == .function_call or call == .virtual_call;
+                    break :tracked call == .function_call or call == .virtual_call or call == .move_value;
                 } else false;
                 if (!binding.deferred_initialization and tracks_initializer) {
                     if (!locals.contains(node.binding_declaration)) {
                         try locals.put(allocator, node.binding_declaration, @intCast(ports.items.len));
-                        try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .local);
+                        const private_moves = borrowed_record and use.moved and !use.assigned and !use.field_address;
+                        try appendValuePorts(graph, allocator, paths.allocator(), node.binding_declaration, binding.ty, &next_region, &ports, &value_ports, .{ .local = if (private_moves) .movable else .stable });
                     }
                     continue;
                 }
@@ -1022,7 +1041,7 @@ pub const ReducedRelocations = struct {
                                     // Loading a handle reads its slot. Only the captured
                                     // receiver needs the method's access permission.
                                     if (handle == .address_of)
-                                        try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, handle.address_of, &sites, &reads)
+                                        try accessValue(allocator, graph, boundary.items, &snapshots, handle.address_of, .read, &sites, &reads)
                                     else
                                         try requireStorageAccess(allocator, graph, boundary.items, &snapshots, dispatch.handle, call_site, .read, &sites, &reads);
                                     const receiver = try resolveReference(graph, allocator, boundary.items, &snapshots, dispatch.handle, &.{.dereference});
@@ -1326,6 +1345,12 @@ pub const ReducedRelocations = struct {
                             if (write) |update| if (statement_site) |statement| {
                                 const target = ports.items[update.target];
                                 const declaration = graph.node(statement).content;
+                                if (update.kind == .reference and declaration == .binding_declaration) {
+                                    for (value_ports.items) |leaf| {
+                                        if (leaf.binding == declaration.binding_declaration and leaf.property.kind == .value_occupied)
+                                            try close_borrows.append(allocator, booleanWrite(leaf.property, true));
+                                    }
+                                }
                                 // Owner places were opened once at frame entry. A
                                 // result fills the place without reopening its grants.
                                 if (update.kind != .owner and target.kind == .occupancy and Property.isLexicalRegion(target.region) and declaration == .binding_declaration) {
@@ -1700,7 +1725,7 @@ pub const ReducedRelocations = struct {
                                     const arguments = try selectedCallArguments(graph, call.input, function_info.input);
                                     if (arguments.len != 2 or input.len != 1) return error.UnsupportedExecution;
                                     const invocation = graph.node(arguments[0].value).content;
-                                    if (invocation != .binding_use or invocation.binding_use != input[0] or mutated.contains(input[0]) or addressed.contains(input[0]))
+                                    if (invocation != .binding_use or invocation.binding_use != input[0] or !(uses.get(input[0]) orelse Uses{}).stable())
                                         return error.UnsupportedExecution;
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
@@ -1725,8 +1750,8 @@ pub const ReducedRelocations = struct {
                                     defer ops.deinit(allocator);
                                     const source = try self.forwardedObservationOperand(arguments[0].value);
                                     const anchor = try self.forwardedObservationOperand(arguments[1].value);
-                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, source, &sites, &ops);
-                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, anchor, &sites, &ops);
+                                    try accessValue(allocator, graph, boundary.items, &snapshots, source, .read, &sites, &ops);
+                                    try accessValue(allocator, graph, boundary.items, &snapshots, anchor, .read, &sites, &ops);
                                     const borrow = primitive == .trusted_opaque_borrow;
                                     if (borrow and !value_shape.isPlainValue(graph, value_shape.describe(graph, graph.binding(update.binding.?).ty).reference.child))
                                         return error.UnsupportedOpaquePayload;
@@ -1834,7 +1859,7 @@ pub const ReducedRelocations = struct {
                                         if (address.originProperty() == null) {
                                             // Only a formal backing can defer its provenance proof to the caller.
                                             try requireFormalBacking(snapshots.checked_inputs.items, address);
-                                            try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, operand, &sites, &reads);
+                                            try accessValue(allocator, graph, boundary.items, &snapshots, operand, .read, &sites, &reads);
                                             try requireLiveObservation(allocator, address, statement, &sites, &reads);
                                             // Retirement must leave independent borrowed capabilities intact.
                                             if (retire) for (boundary.items) |other| {
@@ -1907,19 +1932,25 @@ pub const ReducedRelocations = struct {
                                     const binding = update.binding orelse return error.UnsupportedBody;
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, update.operand, &sites, &operations);
+                                    const rhs = graph.node(update.operand).content;
+                                    const moving = rhs == .move_value;
+                                    const source = if (moving) rhs.move_value else update.operand;
+                                    const shape = value_shape.describe(graph, graph.binding(binding).ty);
+                                    if (moving or update.field != null or (shape != .record and shape != .choice))
+                                        try accessValue(allocator, graph, boundary.items, &snapshots, source, if (moving) .take else .read, &sites, &operations);
                                     if (update.field) |field| {
-                                        const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, update.operand, &.{});
+                                        if (findValuePort(value_ports.items, binding, field, .value_occupied)) |occupied|
+                                            try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(occupied.property.region, .value_occupied));
+                                        const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, source, &.{});
                                         const leaf = findValuePort(value_ports.items, binding, field, .reference_origin) orelse return error.UnsupportedBody;
                                         try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                     } else {
-                                        const ty = graph.binding(binding).ty;
-                                        const shape = value_shape.describe(graph, ty);
                                         if (shape == .record or shape == .choice) {
-                                            try self.lowerArgument(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                            if (!moving) try self.lowerArgument(allocator, graph, source, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                             for (value_ports.items) |leaf| {
-                                                if (leaf.binding != binding or leaf.property.kind != .local_control or leaf.projections.len == 0) continue;
-                                                try self.requireProjectedPlainValue(allocator, graph, update.operand, leaf.projections, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                                if (leaf.binding != binding or leaf.projections.len == 0) continue;
+                                                if (leaf.property.kind != .local_control and leaf.property.kind != .value_occupied) continue;
+                                                if (!moving and leaf.property.kind == .local_control) try self.requireProjectedPlainValue(allocator, graph, source, leaf.projections, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                                 try operations.append(allocator, booleanWrite(leaf.property, true));
                                             }
                                         }
@@ -1932,7 +1963,7 @@ pub const ReducedRelocations = struct {
                                             try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                         } else {
                                             const first = operations.items.len;
-                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, update.operand, .whole, &sites, &operations);
+                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, source, .whole, &sites, &operations);
                                             if (graph.node(statement).content == .assignment) {
                                                 for (operations.items[first..]) |*instruction| {
                                                     if (instruction.operation == .property and instruction.operation.property.target.kind == .acquisition_receipt)
@@ -2078,7 +2109,7 @@ pub const ReducedRelocations = struct {
                                 } else if (valueFact(graph, selected_type) == null) return error.UnsupportedBody;
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, pointer_site, &sites, &operations);
+                                try accessValue(allocator, graph, boundary.items, &snapshots, pointer_site, .read, &sites, &operations);
                                 const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
                                 const region = reference.region;
                                 for (boundary.items) |root| {
@@ -2144,7 +2175,7 @@ pub const ReducedRelocations = struct {
                                     const initializer = graph.binding(local).initialization orelse return error.UnsupportedBody;
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try requireReferenceLoad(allocator, graph, boundary.items, &snapshots, initializer, &sites, &operations);
+                                    try accessValue(allocator, graph, boundary.items, &snapshots, initializer, .read, &sites, &operations);
                                     var source = if (slot.copy_from) |producer|
                                         ReferenceOperand.stored(producer)
                                     else if (slot.selection) |selection|
@@ -2723,7 +2754,7 @@ pub const ReducedRelocations = struct {
 
         // A contents boundary transports a borrowed value without
         // traversing the references stored inside it.
-        const ReferenceBoundary = union(enum) { input, through: usize, contents, result, local };
+        const ReferenceBoundary = union(enum) { input, through: usize, contents, result, local: enum { stable, movable } };
 
         fn ownerRecordLiteral(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
             const literal = graph.node(initializer).content;
@@ -3019,6 +3050,13 @@ pub const ReducedRelocations = struct {
                         try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = property, .projections = projections });
                         return false;
                     }
+                    // A movable private field has its own occupancy. Its
+                    // referent can remain live after this slot is consumed.
+                    if (self.side == .local and self.side.local == .movable) {
+                        const occupied: Property = .{ .region = region, .kind = .value_occupied };
+                        try self.ports.append(self.allocator, occupied);
+                        try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = occupied, .projections = projections });
+                    }
                     const observation = referencePorts(region);
                     const referent = referentPorts(region);
                     // A replaceable field stores the observation itself. The
@@ -3182,6 +3220,10 @@ pub const ReducedRelocations = struct {
             const expression = try self.forwardedObservationOperand(root);
             const operand = graph.node(expression);
             const ty = operand.ty orelse return error.UnsupportedBody;
+            if (operand.content == .move_value and value_shape.transport(graph, ty).copiesObservations()) {
+                try accessValue(allocator, graph, boundary, snapshots, operand.content.move_value, .take, sites, reads);
+                return;
+            }
             const fact = valueFact(graph, ty);
             if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal))
                 return self.requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
@@ -3189,7 +3231,8 @@ pub const ReducedRelocations = struct {
             if (graph.node(projection.site).content == .function_call)
                 return self.lowerClosedCall(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
             switch (operand.content) {
-                .binding_use, .bool_literal, .int_literal, .float_literal, .char_literal => {},
+                .binding_use => try accessValue(allocator, graph, boundary, snapshots, expression, .read, sites, reads),
+                .bool_literal, .int_literal, .float_literal, .char_literal => {},
                 .address_of => {
                     const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, &.{}, false) orelse return error.UnsupportedStorageEstablishment;
                     if (reference.observation.kind == .generation) {
@@ -3208,10 +3251,9 @@ pub const ReducedRelocations = struct {
                             return error.UnsupportedBody;
                         // Loading the envelope checks its place. Only selecting
                         // an active payload can demand the stored observation.
-                        return requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
+                        return accessValue(allocator, graph, boundary, snapshots, expression, .read, sites, reads);
                     }
                     _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads);
-                    try requireReferenceLoad(allocator, graph, boundary, snapshots, expression, sites, reads);
                 },
                 .choice_literal => |literal| {
                     if (value_shape.containsCustody(graph, ty)) return error.UnsupportedBody;
@@ -3302,7 +3344,7 @@ pub const ReducedRelocations = struct {
                 return resolveReference(graph, allocator, boundary, snapshots, try borrowFootprint(graph, argument, pointer.reference.mutability), &.{});
             }
             const operand = graph.node(argument).content;
-            const moved = operand == .move_value and value_shape.transport(graph, graph.binding(formal.binding).ty).movesOwner();
+            const moved = operand == .move_value;
             // lowerArgument already checked the enclosing owner's occupancy
             // before loading a field. Binding its ports must not load it again.
             return resolveReferenceValue(graph, allocator, boundary, snapshots, if (moved) operand.move_value else argument, formal.projections, moved or borrow != null or operand == .struct_field_access);
@@ -4107,10 +4149,39 @@ pub const ReducedRelocations = struct {
             }
         }
 
-        fn requireReferenceLoad(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
-            const storage = try StorageOperand.resolvePlace(graph, expression, null);
-            if (storage == .indirect)
-                try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, expression, .read, sites, operations);
+        // A private field has its own occupancy. Consuming it leaves
+        // the reaching snapshot available for substitution into the
+        // destination. An indirect load instead checks the selected place.
+        fn accessValue(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, expression: Site, mode: enum { read, take }, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+            var path: std.ArrayList(Projection) = .empty;
+            defer path.deinit(allocator);
+            const storage = try StorageOperand.resolvePlace(graph, expression, .{ .allocator = allocator, .reverse = &path });
+            if (storage == .indirect) {
+                if (mode == .take) return error.UnsupportedProjection;
+                return requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, expression, .read, sites, operations);
+            }
+            const base = graph.node(storage.direct).content;
+            const take = mode == .take;
+            if (base != .binding_use) return if (take) error.UnsupportedBody else {};
+            const binding = base.binding_use;
+            const ty = graph.binding(binding).ty;
+            std.mem.reverse(Projection, path.items);
+            var tracked = false;
+            for (snapshots.aggregate_ports) |leaf| {
+                if (leaf.binding != binding or leaf.projections.len == 0) continue;
+                const kind = leaf.property.kind;
+                if (kind != .value_occupied and !take) continue;
+                if (!try pathsMayOverlap(graph, ty, path.items, leaf.projections)) continue;
+                switch (kind) {
+                    .value_occupied => tracked = true,
+                    .local_control => {},
+                    .generation_snapshot, .reference_origin, .backing_valid => continue,
+                    else => return error.UnsupportedProjection,
+                }
+                try appendAccessCheck(allocator, sites, operations, expression, if (take) DiagnosticSite.move_occupancy_step else DiagnosticSite.read_occupancy_step, booleanCheck(leaf.property.region, kind));
+                if (take) try operations.append(allocator, booleanWrite(leaf.property, false));
+            }
+            if (take and !tracked) return error.UnsupportedProjection;
         }
 
         const Transition = struct {
@@ -4230,7 +4301,7 @@ pub const ReducedRelocations = struct {
                 _ = try StorageOperand.resolvePlace(graph, site, capture);
                 break :blk try borrowRoot(graph, pointer, .read_only, capture);
             };
-            try requireReferenceLoad(allocator, graph, boundary, snapshots, base, sites, operations);
+            try accessValue(allocator, graph, boundary, snapshots, base, .read, sites, operations);
             const reference = try resolveReferenceBase(graph, allocator, boundary, snapshots, base, sites, operations, capture);
             if (mode == .observe) {
                 try requireLiveObservation(allocator, reference, site, sites, operations);
@@ -4336,7 +4407,7 @@ pub const ReducedRelocations = struct {
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) anyerror!ReferenceOperand {
-            try requireReferenceLoad(allocator, graph, boundary, snapshots, pointer, sites, operations);
+            try accessValue(allocator, graph, boundary, snapshots, pointer, .read, sites, operations);
             const reference = try resolveReference(graph, allocator, boundary, snapshots, pointer, &.{});
             try requireLiveObservation(allocator, reference, site, sites, operations);
             return reference;
@@ -4352,6 +4423,7 @@ pub const ReducedRelocations = struct {
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !ReferenceOperand {
             if (try borrowRoot(graph, pointer, .read_only, null) != pointer) return error.UnsupportedBody;
+            try accessValue(allocator, graph, boundary, snapshots, pointer, .read, sites, operations);
             return resolveReferenceBase(graph, allocator, boundary, snapshots, pointer, sites, operations, null);
         }
 

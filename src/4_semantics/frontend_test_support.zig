@@ -6621,3 +6621,104 @@ test "compositional sequence initializes Void only after a normal call" {
         }},
     }, .{}));
 }
+
+test "compositional private record moves consume slots and preserve their referents" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Pair := (.first: &Int32, .second: &Int32)
+        \\read := (.source: &Int32) -> (.result: Int32) { result = source& }
+        \\main := () -> (.status_code: Int32) {
+        \\    number: Int32 = 21
+        \\    pair: Pair = (.first = &number, .second = &number)
+    ;
+    const take = "\n    left ::= read(~pair.first)\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "private_sibling",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ take ++
+            \\    right ::= read(~pair.second)
+            \\    status_code = left + right
+            \\}
+        }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "private_field_snapshot",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    snapshot ::= ~pair.first
+            \\    status_code = snapshot& + pair.second&
+            \\}
+        }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "private_conditional_move",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    if number == 21 { consumed ::= read(~pair.first) }
+            \\    status_code = pair.first&
+            \\}
+        }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    inline for (.{
+        "status_code = read(~pair.first)",
+        "other ::= ~pair status_code = other.second&",
+    }) |body| {
+        _ = try environment.check(.{
+            .name = "private_double_move",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ take ++ "    " ++ body ++ "\n}" }},
+            .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+        });
+    }
+    inline for (.{ "pair.first&", "read(pair.first)" }) |use| {
+        _ = try environment.check(.{
+            .name = "private_read_after_move",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ take ++ "    status_code = " ++ use ++ "\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
+}
+
+test "compositional private packed invocation transfers the snapshot once" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\write := (.value: $&Int32) -> () { value& = 42 }
+        \\main := () -> (.status_code: Int32) {
+        \\    number :: Int32 = 1
+        \\    args: inputs_of#(write) = (.value = $&number)
+        \\    invoked ::= invoke#(write)(.args = ~args)
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "private_packed",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = number\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "private_packed_reused",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    invoke#(write)(.args = ~args)\n    status_code = number\n}" }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+    });
+}
+
+test "compositional private moves through results keep mixed record fields together" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Payload := (.number: Int32, .alias: &Int32)
+        \\forward := (.input: Payload) -> (.result: Payload) { result = input }
+        \\main := () -> (.status_code: Int32) {
+        \\    number: Int32 = 20
+        \\    input: Payload = (.number = 22, .alias = &number)
+        \\    value ::= forward(input)
+        \\    moved ::= ~value
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "private_mixed_result",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = moved.number + moved.alias&\n}" }},
+    }, .{}));
+    inline for (.{ "value.number", "value.alias&" }) |use| {
+        _ = try environment.check(.{
+            .name = "private_mixed_result_reused",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = " ++ use ++ "\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
+}

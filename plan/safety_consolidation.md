@@ -119,11 +119,6 @@ The two `compositional worker` tests check that an unbound callback
 cannot obtain the buffer and that a copied record preserves which field
 selects a vacant referent. The latter runs through ordinary functions.
 
-In single-worker Debug object probes, concurrency 01 and 06X now pass
-the buffer load and stop at `future.rg:27`. Both remain blocked before
-the conflict at the caller. The other fourteen probes in the December
-20 rerun retain their first result.
-
 The semantic graph lowers `invoke` to a value sequence that prepares an
 argument record and calls through its projected fields. Structured flow
 now routes a declaration's initializer to the point where its result is
@@ -135,11 +130,27 @@ its destination on normal return.
 
 The `compositional sequence` tests check both result positions, execution
 of a counter update with empty packed arguments and an invalid read in
-the invoked function. A successful empty invocation leaves the argument
-transfer problem open. Test whole moves into temporaries and projected
-moves out of them with the same occupancy and generation rules as ordinary
-arguments. Check a second move, a stale observation and an untouched
-sibling. Never unwrap a move as a copy to unblock dispatch.
+the invoked function.
+
+Private records carrying observations now track occupancy at the leaves
+when a move can consume them. Taking a field empties its slot and keeps
+the snapshot available to the destination. Two fields may observe the
+same referent and still move independently. Taking the whole record
+requires all its parts, including plain fields. The same rules apply to
+the temporary prepared by `invoke`. Exposed slots need updates visible
+through aliases and cannot use private occupancy alone.
+
+The `compositional private` tests exercise packed invocation, field moves,
+conditional consumption, reuse and a mixed record returned by a call.
+Keep checking stale referents independently of slot occupancy.
+
+In the December 20 single-worker Debug rerun, concurrency 01 and 06X
+pass packed invocation and stop at `execution_access.rg:69` in
+`_initialize_task_output`. The other fourteen first results are unchanged.
+Both cases still stop before checking the caller conflict. Bind output
+storage to its invocation, initialize it on the worker and expose the
+result after certified completion. The local anchor alone cannot identify
+that destination.
 
 Publication retains a worker requirement. Ordinary calls and isolated
 entry checks cannot supply it. Binding at submission still needs to
