@@ -99,8 +99,26 @@ exclusive access. Connect restoration only to a certified completion
 or a failed submission that never handed off its inputs. The native
 adapter in `core/memory/execution_access.rg` checks the accepted handle
 and performs the join. Receipt equality alone cannot certify that event.
-Keep shared loans and worker entry unsupported until their respective
-grant and payload obligations are represented.
+Keep shared loans and worker payload access unsupported until their
+respective grant and payload obligations are represented.
+
+### Isolated entry and payload access
+
+An isolated native callback may receive structurally plain data by value.
+Check the entire signature before reducing unused inputs. A control input
+can select any branch, so discharge obligations in every alternative
+without granting ambient module access. The frontend tests exercise
+native records, a nested unused raw pointer, conditional global access
+and helper calls.
+
+After this change both concurrency 01 and 06X reach `_execution_input`
+at `future.rg:25` in the single-worker Debug object probes. Neither yet
+tests the conflict at the caller. The invocation record transports native
+data. Its bits cannot justify a reference to the worker buffer. Bind the
+typed worker input to the captured argument snapshot at submission,
+keeping buffer lifetime separate from the generations and grants of
+its referenced places. Check the same worker with different actual
+aliases and reject invocation data without a matching handoff.
 
 ### What the current binding proves
 

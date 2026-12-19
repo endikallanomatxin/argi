@@ -6447,3 +6447,69 @@ test "compositional exact opaque moves and writes share destination validation a
         });
     }
 }
+
+test "compositional isolated input carries native data without ambient grants" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Payload: CStruct = (.number: CInt)
+        \\Callback(.data: Payload) -> (.result: CInt): CFunctionPointer(.isolated = true)
+        \\number :: CInt = 42
+        \\helper := (.value: CInt) -> (.result: CInt) { result = value }
+        \\read_global := () -> (.result: CInt) { result = number }
+        \\worker := (.data: Payload) -> (.result: CInt): CFunction {
+    ;
+    const main =
+        \\}
+        \\main := () -> () { callback ::= Callback(.function = worker) }
+    ;
+    _ = try environment.check(.{
+        .name = "isolated_payload",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nresult = helper(data.number)\n" ++ main }},
+    });
+    _ = try environment.check(.{
+        .name = "isolated_payload_global",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nresult = read_global()\n" ++ main }},
+        .diagnostic = .{ .message = "isolated callback cannot read mutable global storage 'number'" },
+    });
+}
+
+test "compositional isolated entry checks every input decision before erasure" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Callback(.flag: Bool) -> (.result: CInt): CFunctionPointer(.isolated = true)
+        \\number :: CInt = 42
+        \\worker := (.flag: Bool) -> (.result: CInt): CFunction {
+        \\    if flag { result = 1 } else {
+    ;
+    const main =
+        \\    }
+        \\}
+        \\main := () -> () { callback ::= Callback(.function = worker) }
+    ;
+    _ = try environment.check(.{
+        .name = "isolated_decision",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nresult = 2\n" ++ main }},
+    });
+    _ = try environment.check(.{
+        .name = "isolated_decision_global",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nresult = number\n" ++ main }},
+        .diagnostic = .{ .message = "isolated callback cannot read mutable global storage 'number'" },
+    });
+}
+
+test "compositional isolated entry checks unused pointer fields before reducing inputs" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "isolated_unused_pointer",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Payload: CStruct = (.address: RawPointer#(Int32))
+        \\Callback(.data: Payload) -> (): CFunctionPointer(.isolated = true)
+        \\worker := (.data: Payload) -> (): CFunction {}
+        \\main := () -> () { callback ::= Callback(.function = worker) }
+        }},
+        .diagnostic = .{ .message = "compositional safety does not yet support this foreign signature or access contract" },
+    });
+}

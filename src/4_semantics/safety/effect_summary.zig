@@ -4694,6 +4694,14 @@ pub const EffectSummary = struct {
         };
     }
 
+    pub fn isEntryDecision(self: *const EffectSummary, check: Check, input_count: usize) bool {
+        if (check.origin != null or check.other != null or check.consumes) return false;
+        return switch (self.nodes.items[@intFromEnum(check.operand)]) {
+            .input => |index| index < input_count and self.ports[index].kind.isControl(),
+            else => false,
+        };
+    }
+
     pub fn moduleRequirement(self: *const EffectSummary, check: Check) ?Property {
         if (!check.expected or check.other != null or check.origin == null) return null;
         return switch (self.nodes.items[@intFromEnum(check.operand)]) {

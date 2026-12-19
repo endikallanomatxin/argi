@@ -85,7 +85,7 @@ pub const Checker = struct {
             try self.cancellation.check();
             const function = self.graph.function(id);
             const source = self.graph.declaration(function.declaration).source;
-            if (function.input.len != 0 or function.safety_primitive != .none or function.flags.is_c_abi != (execution == .isolated))
+            if ((execution == .sequential and function.input.len != 0) or function.safety_primitive != .none or function.flags.is_c_abi != (execution == .isolated))
                 return self.reject(source, "external entry arguments or primitive entries");
             const publication = self.publisher.inferFlow(id) catch |err| {
                 const failure: Reduced.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
@@ -155,7 +155,12 @@ pub const Checker = struct {
                     error.RecursiveEffect => "recursive function effects",
                 });
             };
-            if (publication.inputs.len != 0) return error.InvalidClosedEffectInterface;
+            // The native caller can choose any data. Check every reachable
+            // alternative, including failures on paths without a normal exit.
+            for (publication.inputs) |port| {
+                if (execution != .isolated or !port.property.kind.isControl())
+                    return self.reject(source, "storage requirements at this execution boundary");
+            }
             // Only a sequential entry has ambient module authority.
             for (publication.effects.effects.items) |*effect| {
                 for (effect.checks.items) |check| {
@@ -194,6 +199,7 @@ pub const Checker = struct {
                         }
                         return error.Reported;
                     }
+                    if (execution == .isolated and effect.isEntryDecision(check, publication.inputs.len)) continue;
                     return self.reject(source, "unresolved control conditions at this entry");
                 }
             }

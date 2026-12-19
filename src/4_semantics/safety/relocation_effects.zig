@@ -200,11 +200,17 @@ pub const ReducedRelocations = struct {
             const results = graph.binding_refs.items[signature.output_bindings.start..][0..signature.output_bindings.len];
             if (signature.flags.is_c_abi) {
                 if (!signature.flags.has_declared_body) return self.foreignFlow(signature, input, results);
-                // Closed Argi bodies use ordinary flow. Imported functions
-                // have no such proof and still need an explicit contract.
-                if (signature.declared_access != null or signature.flags.is_c_function_pointer or input.len != 0)
+                // A native value boundary transports data, never implicit
+                // storage rights. Validate the full signature before projection
+                // can erase an unused capability or pointer.
+                if (signature.declared_access != null or signature.flags.is_c_function_pointer)
                     return error.UnsupportedForeign;
-                for (results) |result| if (!plainScalar(graph, graph.binding(result).ty)) return error.UnsupportedForeign;
+                for ([_][]const Graph.GlobalBindingId{ input, results }) |bindings| {
+                    for (bindings) |binding| {
+                        if (!value_shape.isPlainExecutionStorage(graph, graph.binding(binding).ty))
+                            return error.UnsupportedForeign;
+                    }
+                }
             }
             for (results) |result| {
                 const ty = graph.binding(result).ty;
