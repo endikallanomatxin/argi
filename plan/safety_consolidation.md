@@ -82,12 +82,25 @@ Inactive cleanup does not demand that authority.
 
 The graph test `compositional binding withholds` covers independent read
 and write grants. The frontend test `compositional owner views` exercises
-both argument orders and automatic cleanup. Neither establishes the
-authenticity of an execution receipt. A private temporary opened for a
-by-value argument still assumes exclusive access. Before supporting
-outstanding loans across such calls, prove that the source can hand off
-the value and that only matching completion restores access. Exercise
-a conflicting loan through cleanup and completion of an unrelated receipt.
+both argument orders and automatic cleanup. The two graph tests
+`compositional exclusive loan` check a full exclusive handoff. A movable
+execution receipt names one execution. Each lent place retains a matching
+identity that follows storage aliasing. Issuing the receipt and consuming
+it bracket the transfers so one execution can cover several places.
+Both grants must be present at handoff. Restoration requires the matching
+live receipt and both grants suspended. It changes neither occupancy nor
+generation. A pending place cannot be projected out of a retiring frame,
+even when the receipt remains visible.
+
+These are graph rules only. The frontend must still resolve and validate
+the entire captured footprint, including overlapping projections, before
+lending. A private temporary opened for a by-value argument still assumes
+exclusive access. Connect restoration only to a certified completion
+or a failed submission that never handed off its inputs. The native
+adapter in `core/memory/execution_access.rg` checks the accepted handle
+and performs the join. Receipt equality alone cannot certify that event.
+Keep shared loans and worker entry unsupported until their respective
+grant and payload obligations are represented.
 
 ### What the current binding proves
 

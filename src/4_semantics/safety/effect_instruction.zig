@@ -35,6 +35,8 @@ pub const Property = struct {
         generation_snapshot,
         acquisition_receipt,
         acquisition_origin,
+        execution_receipt,
+        pending_execution,
         reference_origin,
         custody,
         value_custody,
@@ -49,8 +51,16 @@ pub const Property = struct {
             };
         }
 
+        pub fn isReceipt(self: Kind) bool {
+            return self == .acquisition_receipt or self == .execution_receipt;
+        }
+
+        pub fn isReceiptIdentity(self: Kind) bool {
+            return self.isReceipt() or self == .acquisition_origin or self == .pending_execution;
+        }
+
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and self != .acquisition_receipt and self != .acquisition_origin and !self.isCustody() and self != .reference_origin;
+            return !self.isGeneration() and !self.isReceiptIdentity() and !self.isCustody() and self != .reference_origin;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -64,6 +74,7 @@ pub const Property = struct {
                 .variant_tag,
                 .generation_snapshot,
                 .acquisition_receipt,
+                .execution_receipt,
                 .backing_valid,
                 .reference_origin,
                 .value_custody,
@@ -77,7 +88,7 @@ pub const Property = struct {
         /// Dropping an interface result with a linear obligation needs an
         /// explicit transfer or disposal, even for properties of local slots.
         pub fn requiresDisposition(self: Kind) bool {
-            return self.isCustody() or self == .acquisition_receipt;
+            return self.isCustody() or self.isReceipt() or self == .pending_execution;
         }
 
         pub fn isCustody(self: Kind) bool {
@@ -91,6 +102,8 @@ pub const Property = struct {
         fn canCompareIdentity(self: Kind, other: Kind) bool {
             return (self.isGeneration() and other.isGeneration()) or
                 (self == .reference_origin and other == .reference_origin) or
+                ((self == .execution_receipt or self == .pending_execution) and
+                    (other == .execution_receipt or other == .pending_execution)) or
                 (self == .acquisition_receipt and other == .acquisition_receipt) or
                 (self == .acquisition_origin and other == .acquisition_origin);
         }
@@ -185,23 +198,51 @@ pub const Instruction = struct {
                     (self.other.?.kind != .generation and self.other.?.kind != .value_generation)) return error.InvalidProperty,
                 .require_identity => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
-                .fresh => if (target != source or (target != .generation and target != .value_generation and target != .acquisition_receipt)) return error.InvalidProperty,
-                .copy => if (target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
+                .fresh => if (target != source or (target != .generation and target != .value_generation and !target.isReceipt())) return error.InvalidProperty,
+                .copy => if (target == .pending_execution) {
+                    if (source != .execution_receipt) return error.InvalidProperty;
+                } else if (target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
                 .name_lexical_storage => if (source != target or target != .reference_origin or !Property.isLexicalRegion(self.target.region)) return error.InvalidProperty,
                 .issue_receipt_if => if (target != .acquisition_receipt or source != .control) return error.InvalidProperty,
-                .move_linear => if (!target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
-                .clear_receipt => if (source != target or (target != .acquisition_receipt and target != .acquisition_origin)) return error.InvalidProperty,
-                .require_available => if (source != target or (!target.isCustody() and target != .acquisition_receipt)) return error.InvalidProperty,
+                .move_linear => if (target == .pending_execution or !target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
+                .clear_receipt => if (source != target or !target.isReceiptIdentity()) return error.InvalidProperty,
+                .require_available => if (source != target or !target.requiresDisposition()) return error.InvalidProperty,
                 .destroy_custody => if (target != .custody or self.source != null) return error.InvalidProperty,
-                .consume_receipt => if (source != target or target != .acquisition_receipt) return error.InvalidProperty,
+                .consume_receipt => if (source != target or !target.isReceipt()) return error.InvalidProperty,
                 .acquire_custody, .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
                 .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
                 .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
             }
         }
     };
+
+    /// One receipt can cover several places. Issue it once before lending,
+    /// consume it once after all restores at certified completion. The
+    /// caller validates the selected observations before handing them off.
+    pub fn exclusiveLoan(region: u32, receipt: Property, phase: enum { lend, restore }, diagnostic: DiagnosticId) ![7]Instruction {
+        if (receipt.kind != .execution_receipt) return error.InvalidProperty;
+        const pending: Property = .{ .region = region, .kind = .pending_execution };
+        const read: Property = .{ .region = region, .kind = .read_authority };
+        const write: Property = .{ .region = region, .kind = .authority };
+        const restore = phase == .restore;
+        return .{
+            .{ .operation = .{ .property = .{ .target = receipt, .action = .{ .require_available = true } } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = if (restore)
+                .{ .target = pending, .other = receipt, .action = .{ .require_identity = true } }
+            else
+                .{ .target = pending, .action = .{ .require_available = false } } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = .{ .target = read, .action = .{ .require = !restore } } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = .{ .target = write, .action = .{ .require = !restore } } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = if (restore)
+                .{ .target = pending, .action = .clear_receipt }
+            else
+                .{ .target = pending, .source = receipt, .action = .copy } } },
+            .{ .operation = .{ .property = .{ .target = read, .action = .{ .set = restore } } } },
+            .{ .operation = .{ .property = .{ .target = write, .action = .{ .set = restore } } } },
+        };
+    }
 
     /// One possible outcome of an acquisition. The outcome remains
     /// observable after the receipt is consumed. Failure issues no token.

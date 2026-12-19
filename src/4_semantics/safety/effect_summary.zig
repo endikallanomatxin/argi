@@ -1106,7 +1106,7 @@ pub const EffectSummary = struct {
                     },
                     .input => |port| {
                         if (call) |options| {
-                            if (port >= options.input_count and source.ports[port].kind == .acquisition_receipt) {
+                            if (port >= options.input_count and source.ports[port].kind.isReceipt()) {
                                 // A result slot belongs to the callee until return.
                                 // Its caller destination is checked at publication.
                                 node = .absent_receipt;
@@ -1890,7 +1890,7 @@ pub const EffectSummary = struct {
                     const value: Id = switch (operation.action) {
                         .set => |value| if (value) .yes else .no,
                         .fresh => fresh: {
-                            if (property.kind != .acquisition_receipt) break :fresh try builder.fresh(allocator);
+                            if (!property.kind.isReceipt()) break :fresh try builder.fresh(allocator);
                             if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
                                 return builder.sealTerminal(allocator);
                             break :fresh try builder.freshIdentity(allocator, .fresh_receipt);
@@ -2069,7 +2069,7 @@ pub const EffectSummary = struct {
         }
         if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
         const has_linear_results = for (self.ports[input_count..]) |property| {
-            if (property.kind == .acquisition_receipt or property.kind == .acquisition_origin) break true;
+            if (property.kind.isReceipt() or property.kind == .acquisition_origin) break true;
         } else false;
         if (!has_linear_results and self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
@@ -2141,7 +2141,7 @@ pub const EffectSummary = struct {
             // two reads is safe, but taking the last output of a changed
             // pair would lose a renewal or consume one owner twice.
             switch (formal.kind) {
-                .acquisition_receipt, .value_custody, .value_generation => {
+                .acquisition_receipt, .execution_receipt, .value_custody, .value_generation => {
                     // Return destinations are written after argument consumption.
                     // A moved input can be its own result destination.
                     const result = ordinal >= input_count and (formal.kind == .value_custody or formal.kind == .value_generation);
@@ -2149,7 +2149,7 @@ pub const EffectSummary = struct {
                     const slot = try independent_slots.getOrPut(allocator, key);
                     const changed = self.exitEntryCoordinate(ordinal) != @as(u32, @intCast(ordinal));
                     if (slot.found_existing) switch (formal.kind) {
-                        .acquisition_receipt => return error.ConflictingReceiptBindings,
+                        .acquisition_receipt, .execution_receipt => return error.ConflictingReceiptBindings,
                         else => if (changed or slot.value_ptr.*) return error.UnsupportedProjection,
                     };
                     slot.value_ptr.* = changed;
@@ -2169,7 +2169,7 @@ pub const EffectSummary = struct {
             }
             // An observation slot binds independently of the storage its
             // entry value selects. Its origin and snapshot are value outputs.
-            if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .reference_origin or formal.kind == .acquisition_receipt) continue;
+            if (formal.kind.isControl() or formal.kind == .generation_snapshot or formal.kind == .reference_origin or formal.kind.isReceipt()) continue;
             const entry = try regions.getOrPut(allocator, formal.region);
             if (entry.found_existing and entry.value_ptr.* != ports[index].region) return error.InvalidInterface;
             entry.value_ptr.* = ports[index].region;
@@ -2261,9 +2261,9 @@ pub const EffectSummary = struct {
             var scratch: ?Coordinates = null;
             defer if (scratch) |*index| index.deinit(allocator);
             for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
-                if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) continue;
+                if (!formal.kind.isReceipt() and formal.kind != .acquisition_origin) continue;
                 const origin = results.diagnostic orelse return error.MissingReceiptVacancyDiagnostic;
-                if (formal.kind == .acquisition_receipt) {
+                if (formal.kind.isReceipt()) {
                     const entry = try builder.callEntry(allocator, prefix, &prior, actual);
                     if (!try builder.recordCheck(allocator, .{
                         .operand = entry,
@@ -4139,10 +4139,10 @@ pub const EffectSummary = struct {
                 .custody => if (!formal.kind.isCustody()) return error.InvalidInterface,
                 .unresolved_position => return error.InvalidInterface,
                 .reference_origin, .lifetime_root => if (formal.kind != .reference_origin) return error.InvalidInterface,
-                .absent_receipt => if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) return error.InvalidInterface,
+                .absent_receipt => if (!formal.kind.isReceiptIdentity()) return error.InvalidInterface,
                 .absent_observation => if (formal.kind != .reference_origin and formal.kind != .generation_snapshot) return error.InvalidInterface,
                 .generation => if (!formal.kind.isGeneration()) return error.InvalidInterface,
-                .acquisition_receipt => if (formal.kind != .acquisition_receipt and formal.kind != .acquisition_origin) return error.InvalidInterface,
+                .acquisition_receipt => if (!formal.kind.isReceiptIdentity()) return error.InvalidInterface,
             }
             if (formal.kind == .reference_origin and Property.isLexicalRegion(formal.region)) {
                 const origin = try lexical_regions.getOrPut(allocator, actual);
@@ -4152,12 +4152,12 @@ pub const EffectSummary = struct {
             if (value == .acquisition_receipt) {
                 const receipt = value.acquisition_receipt;
                 if (receipt.invocation == invocation) return error.InvalidInterface;
-                if (formal.kind == .acquisition_receipt) {
+                if (formal.kind.isReceipt()) {
                     const entry = try receipts.getOrPut(allocator, receipt);
                     if (entry.found_existing) return error.ConflictingReceiptBindings;
                 }
             }
-            if (!formal.kind.isControl() and formal.kind != .acquisition_receipt) {
+            if (!formal.kind.isControl() and !formal.kind.isReceipt()) {
                 const binding = try bindings.getOrPut(allocator, formal.region);
                 if (binding.found_existing and binding.value_ptr.* != actual) return error.InvalidInterface;
                 binding.value_ptr.* = actual;
@@ -4449,19 +4449,21 @@ pub const EffectSummary = struct {
     fn outstandingDisposition(self: *const EffectSummary, port: usize) ?error{
         OutstandingCustody,
         OutstandingAcquisitionReceipt,
+        OutstandingExecution,
     } {
         return switch (self.ports[port].kind) {
             .custody, .value_custody => if (self.nodes.items[@intFromEnum(self.outputs.items[port])] == .vacant_custody)
                 null
             else
                 error.OutstandingCustody,
+            .execution_receipt, .pending_execution => if (self.exitHasNoReceipt(port)) null else error.OutstandingExecution,
             .acquisition_receipt => if (self.exitHasNoReceipt(port)) null else error.OutstandingAcquisitionReceipt,
             else => null,
         };
     }
 
     fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
-        return self.has_normal_exit and self.ports[port].kind == .acquisition_receipt and
+        return self.has_normal_exit and self.ports[port].kind.isReceiptIdentity() and
             self.nodes.items[@intFromEnum(self.outputs.items[port])] == .absent_receipt;
     }
 
@@ -10576,4 +10578,86 @@ test "compositional binding withholds a view's write grant without modifying the
             }
         }
     }
+}
+
+test "compositional exclusive loan restores only the matching execution and preserves temporal state" {
+    const a = std.testing.allocator;
+    const I = elementary.Instruction;
+    const task: Property = .{ .region = 1, .kind = .execution_receipt };
+    const other: Property = .{ .region = 2, .kind = .execution_receipt };
+    const ports = [_]Property{
+        task,                                 other,                                     .{ .region = 0, .kind = .pending_execution },
+        .{ .region = 0, .kind = .authority }, .{ .region = 0, .kind = .read_authority }, .{ .region = 0, .kind = .generation },
+        .{ .region = 0, .kind = .occupancy },
+    };
+    const denied: DiagnosticId = @enumFromInt(0);
+    const start = [_]I{
+        .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
+        .{ .operation = .{ .property = .{ .target = other, .action = .fresh } }, .diagnostic = denied },
+    } ++ try I.exclusiveLoan(0, task, .lend, denied);
+    var begin: I.Cursor = .{ .remaining = &start };
+    var lent = try EffectSummary.publishInstructions(a, &ports, &begin);
+    defer lent.deinit(a);
+    const V = EffectSummary.Value;
+    const mapping = [_]u32{ 1, 2, 0, 0, 0, 0, 0 };
+    var input = [_]V{ .absent_receipt, .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
+    var output: [ports.len]V = undefined;
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try lent.executeChecked(a, &mapping, &input, &output, 1));
+    try std.testing.expect(!output[3].boolean and !output[4].boolean);
+    try std.testing.expectEqualDeep(output[0], output[2]);
+    for ([_]Property{ task, other }, 0..) |token, index| {
+        const finish = try I.exclusiveLoan(0, token, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied }};
+        var end: I.Cursor = .{ .remaining = &finish };
+        var restore = try EffectSummary.publishInstructions(a, &ports, &end);
+        defer restore.deinit(a);
+        var joined = try lent.then(a, &restore);
+        defer joined.deinit(a);
+        for (0..4) |flags| {
+            input[3].boolean = flags & 1 != 0;
+            input[4].boolean = flags & 2 != 0;
+            const allowed = index == 0 and flags == 3;
+            const expected: EffectSummary.Outcome = if (allowed) .normal else .{ .failure = denied };
+            try std.testing.expectEqualDeep(expected, try joined.executeChecked(a, &mapping, &input, &output, 1));
+            if (allowed) {
+                try std.testing.expectEqualDeep(input[2..].*, output[2..].*);
+                try std.testing.expect(output[0] == .absent_receipt);
+                var repeated = try joined.then(a, &restore);
+                defer repeated.deinit(a);
+                try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, try repeated.executeChecked(a, &mapping, &input, &output, 1));
+            }
+        }
+    }
+}
+
+test "compositional exclusive loan cannot escape a retired frame through its receipt" {
+    const a = std.testing.allocator;
+    const I = elementary.Instruction;
+    const task: Property = .{ .region = 0, .kind = .execution_receipt };
+    const place = Property.lexicalRegion(0);
+    const ports = [_]Property{
+        task,                                     .{ .region = place, .kind = .pending_execution },
+        .{ .region = place, .kind = .authority }, .{ .region = place, .kind = .read_authority },
+    };
+    const denied: DiagnosticId = @enumFromInt(0);
+    try std.testing.expectError(error.InvalidProperty, I.exclusiveLoan(place, .{ .region = 0, .kind = .acquisition_receipt }, .restore, denied));
+    const start = [_]I{
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_receipt } } },
+        .{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = true } } } },
+        .{ .operation = .{ .property = .{ .target = ports[3], .action = .{ .set = true } } } },
+    } ++ try I.exclusiveLoan(place, task, .lend, denied);
+    var flow: EffectSummary.Closure = .{};
+    defer flow.deinit(a);
+    try flow.effects.ensureUnusedCapacity(a, 1);
+    var begin: I.Cursor = .{ .remaining = &start };
+    flow.effects.appendAssumeCapacity(try EffectSummary.publishInstructions(a, &ports, &begin));
+    try std.testing.expectError(error.OutstandingExecution, flow.projectBoundary(a, ports[0..1], 1, &.{}));
+    const end = try I.exclusiveLoan(place, task, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied }};
+    var finish: I.Cursor = .{ .remaining = &end };
+    var complete = try EffectSummary.publishInstructions(a, &ports, &finish);
+    defer complete.deinit(a);
+    var closed = try flow.then(a, &.{&complete});
+    defer closed.deinit(a);
+    var published = try closed.projectBoundary(a, ports[0..1], 1, &.{});
+    defer published.deinit(a);
+    try std.testing.expect(published.effects.items[0].exitHasNoReceipt(0));
 }
