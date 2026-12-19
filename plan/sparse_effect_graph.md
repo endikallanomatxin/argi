@@ -24,6 +24,30 @@ selected cleanup and a verified contract. The lowering resolves operands
 in evaluation order. It must not infer the meaning of the same access
 again from an initializer after another argument has changed storage.
 
+### Reaching versions at a use
+
+Ordinary calls and selected cleanup use `CallTransition`. Evaluate the
+argument obligations against the incoming graph, substitute the callee
+interface, and run the continuation on normal returns. Even a call with
+a fixed coordinate map can have an argument that depends on a reaching
+observation. An empty origin map means all coordinates are fixed.
+
+A fixed access names a generation **port**. Its index identifies storage
+even after the generation term changes. A stored access reads a reference
+origin **value**. Both enter the same selection operation, paired with a
+separate observed version. Check backing and time before use. For a write,
+check the RHS before demanding commit authority. Staged operands must
+preserve the selection and cannot invalidate its backing. A future operand
+that can revoke the target needs a frozen selection and revalidation at
+commit. Never reload the pointer to approximate that proof.
+
+Instruction producers submit the same ordered obligations for constructor
+payloads, extracted variants, acquisition arguments and erased receiver
+access. Only the instruction stream determines whether evaluation needs
+the incoming storage versions. Acquisition outcomes issue a receipt on
+success and require vacancy on failure. The success bit outlives receipt
+consumption.
+
 ### Execution permissions
 
 A direct read or write of a supported mutable module scalar requires

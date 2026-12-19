@@ -5,7 +5,7 @@
 
 ## Cross-boundary evidence
 
-At `9e7c13157`, Debug object emission with one frontend worker gave the
+At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`
 or to the indicated category in `tests/feature_tests`. A blocked negative
 provides no evidence of detection. Object emission leaves runtime cleanup
@@ -14,12 +14,16 @@ unverified.
 | Boundary | Programs | Observed |
 | --- | --- | --- |
 | Borrow through a wrapper | ownership 170 / 171X | Live write compiled, stale write rejected at the expired generation |
-| Backing lifetime | array_view_live / array_view_stale | Live read compiled, stale read rejected at the backing check |
+| Backing lifetime | array_view_live / array_view_failed_growth / array_view_stale | Live read and read after refused growth compiled, stale read rejected at the backing check |
 | Hidden owner | array_owner_custody / array_owned_strings | Opaque transfer in MaybeUninit / earlier System dependency in File |
 | Erasure | contracts 03 / 05X / array_view_two_allocators | Associated Virtual compiled, escape blocked by unsupported body, distinct providers blocked at dispatch |
+| Control and custody | decision_custody / decision_custody_stale | Unsupported body / unsupported replacement |
+| System | allocation_outcome_forwarding / dynamic_array_growth | Both blocked in File.rg at line 118 |
+| Structural transfer | polymorphism 173 | Virtual relocation compiled |
 | Cyclic calls | polymorphism 41 | Recursive effects unsupported |
 | Outstanding loan | concurrency 01 / 06X | Both blocked at the execution boundary in future.rg |
-| Host entry | c_interop 134 / 142 | Both blocked before callback analysis |
+| Host entry | c_interop 134 / 142 | Unsupported callback type / external execution boundary |
+| Isolation | c_interop 141X / 143X | Rejected nonplain global storage / unknown native effects |
 
 Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries)
 to compare the obligations these probes expose. Revisit the table after a
@@ -57,6 +61,23 @@ the source field leaves that copy unchanged. Resolve projected borrows
 after connecting the copies so that a borrow through a copied parameter
 still depends on the selected owner's field generation. By-value parameters
 still use a temporary receiver when addressed.
+
+### Authority across an effect boundary
+
+The graph test `compositional fixed and stored selections` compares a
+fixed place with an observation copied from it. Across all combinations
+of backing validity, generation equality, read grant, write grant and
+occupancy, an RHS read precedes the write check. A grant supplied by the
+callee can authorize its continuation. It cannot authorize an argument
+already evaluated. This test assumes an authorized grant transition.
+
+Before admitting execution loans, replace any temporary grant produced
+from pointer mutability alone with a restriction of the reaching grant.
+A readonly view must leave the owner's grant intact and a writable view
+cannot restore suspended authority. Cleanup also needs the right to run
+the destructor. Check both cases with a conflicting outstanding loan and
+with a different receipt completing first. The graph test does not prove
+receipt authenticity, handoff or restoration.
 
 ### What the current binding proves
 
