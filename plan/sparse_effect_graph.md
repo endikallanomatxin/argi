@@ -130,24 +130,105 @@ decision in the graph. The table describes denotations, not new node kinds.
    cannot solve it. If folding discards a distinction, justify inclusion
    of both continuations above, including errors before divergence.
 
-### Implications for production
+### Interface for the next implementation
 
-At `85ed78843`, `value_shape.transport` classifies structural transport.
-It cannot express a residual population. `opaqueResult` accepts plain
-payloads, `requireErasedAccess` limits dispatch to access-only effects,
-and `Publisher.inferFlow` rejects a pending callee. `Closure.compose`
-still pairs alternatives before reduction. Extending each independently
-would choose four different answers to the same question about hiding.
+Keep the DAG and the typed paths. Replace the distinction between
+"owner operand", "reference operand" and "storage operand" at the point
+where the semantic graph has finished evaluating an expression. The
+following are semantic roles. They need no parallel heap or syntax tree.
 
-First compare the ordinary move and its projection through a call for
-the example above. Then derive the weakest information required by both
-cleanup continuations, the public contract and a pending loan. Try to
-falsify the proposed projection with repeated selection and aliasing
-before introducing storage for it. Reuse existing graph roots whenever
-they express that information. Replace specialized boundary checks once
-the shared projection subsumes them. Keep runtime cleanup flags only for
-choices the emitted program must still make. No runtime witness table
-or second abstract interpreter follows from this design.
+* A **place** selects a typed footprint in a live backing. The selection
+  can be conditional. Its identity is stable across writes. Read current
+  facts through the reaching memory version at each use.
+* A **value** is a snapshot of guarded structural leaves. A leaf can hold
+  an observation, an active tag or a linear token. A by-value parameter
+  starts with that snapshot in its own place. A temporary holding a token
+  is responsible for it even before assignment.
+* An **observation** freezes a selection and the versions it depends on.
+  A saved target can still be identified after its generation ends.
+  Dereferencing checks the saved dependencies against current versions
+  and demands the relevant grant. Copying preserves the saved versions.
+* A **resource** is identified by its token independently of the place
+  carrying it. Its destruction may use observations in the same value.
+  An acquisition receipt, a disposal obligation and a completion receipt
+  have different discharge rules. None implies a grant by itself.
+
+Resolve each expression once in language order. Return a selected place
+or a captured value and emit traversal checks immediately. A field projection
+on a place refines its footprint. The same projection on a value selects
+leaves without reloading memory. Dereference consumes a captured observation
+to select a place. A load through that place reads current contents.
+For example, evaluating the destination of a replacement before the RHS
+freezes its address. If the RHS retargets the pointer, commit still uses
+the captured address. If the RHS ends its backing, commit must fail.
+A test that only retargets the pointer cannot establish the second rule.
+
+Use three independent questions for every transfer.
+
+1. Which versions must be live and accessible at this step? Check them
+   before changing the affected facts. Account for overlap after binding.
+2. Which guarded leaves move or copy? A move changes the carrier of each
+   active token exactly once. Preserve all captures under the same guard.
+   A failed action retains its actual prefix, including any earlier moves.
+3. Which facts change at the source and destination? End the displaced
+   generation when required. Reuse the selected destructor effect and
+   emit cleanup activation changes for the same places and guards.
+   No backend may reconstruct this selection from the original expression.
+
+### Projection laws and refutation cases
+
+For a boundary B, compare the entry and exit relation projected to B,
+plus all reachable failures. Keep a private name if a surviving term can
+distinguish its identity. Before hiding a linear carrier prove discharge
+or a transfer to a visible carrier, including a domain or pending task.
+A lost proof blocks publication. Existential hiding alone cannot prove
+conservation. The following laws constrain different operations.
+
+| Boundary | Required comparison | Counterexample to a weaker rule |
+| --- | --- | --- |
+| Call | Inlining and binding the summary agree on observable effects and violations | Two formals become aliases after the first write was eliminated |
+| Virtual | Each implementation under public preconditions refines permitted outcomes, accesses and obligations | A temporary write restores the original value but violates a read-only bound |
+| Opaque storage | Selecting an owned member leaves a disjoint residual responsibility with the remaining captures | Extract twice under one occupancy promise, or destroy the remainder through the extracted member's loan |
+| Execution | Split grants at submission and rejoin only the matching outstanding grant on completion | An unrelated completion restores access, or a valid completion revives destroyed contents |
+| Cycle | Entry and every successor are included after abstraction, including errors without return | A later iteration uses an early stale observation while the most recent owner is valid |
+| Runtime | The emitted cleanup decisions realize the verified transition on each normal edge | An indirect move clears the reference slot flag and leaves its referent armed |
+
+Keep these comparisons distinct. Exact substitution, contract refinement,
+linear partition and abstract inclusion have different proof obligations.
+They share the same identities, guarded leaves and ordered checks.
+
+### Implementation order and deletion criteria
+
+The current publisher has one inference entry, `inferFlow`. A statement
+outside structured lowering fails explicitly. The relocation-only
+interpreter remains a test oracle. Structural classification in
+`value_shape.transport` still lacks a residual population, erased calls
+have limited access proofs, recursive calls can hit a pending publication,
+and pairing alternatives before reduction can still multiply work.
+
+Start with the same two owners in ordinary storage. Resolve a direct
+place, a loaded reference and a conditional call result to the same
+selection interface. Vary aliasing, retargeting and destruction between
+evaluation and use. Remove initializer chasing and separate read/write
+target discovery for the migrated path. A resolver must never ask which
+callee produced an already evaluated reference.
+
+Next transport the guarded leaves through construction, return, extraction
+and cleanup. Delete owner-specific provenance reconstruction when those
+transfers agree. Compare the same transfers with an erased contract and
+a pending loan before choosing the representation of anonymous members.
+Keep the library's trusted traversal premise local. It does not choose
+which observations an extracted member carries.
+
+For cycles, specify a finite vocabulary of observable path roles, alias
+relations, version comparisons, control predicates and residual obligations.
+Project at backedges and recursive interfaces. A new allocation may rename
+a role only after all surviving uses of the old identity have been accounted
+for. Require monotone transfer and a finite-height inclusion argument or
+a sound widening before admitting a new cyclic domain. Validate the final
+post-fixpoint independently of the worklist schedule. Until then, general
+convergence remains open. Do not equate passing a finite stress run with
+a termination argument.
 
 ## Structural operands
 
