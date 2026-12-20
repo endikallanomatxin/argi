@@ -243,6 +243,7 @@ pub const Checker = struct {
                             Reduced.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
                             Reduced.DiagnosticSite.slot_required_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires an available slot selection", .{}),
                             Reduced.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),
+                            Reduced.DiagnosticSite.result_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding owner or receipt with a result", .{}),
                             Reduced.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding receipt", .{}),
                             @import("relocation_semantics.zig").source_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate source is not fully initialized", .{}),
                             @import("relocation_semantics.zig").destination_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate destination is initialized", .{}),

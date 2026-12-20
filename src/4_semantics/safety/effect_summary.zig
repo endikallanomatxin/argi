@@ -1904,7 +1904,12 @@ pub const EffectSummary = struct {
                                 return builder.sealTerminal(allocator);
                             break :fresh try builder.intern(allocator, .{ .fresh_receipt = .{ .name = try builder.freshName() } });
                         },
-                        .acquire_custody => try builder.freshIdentity(allocator, .fresh_custody),
+                        .acquire_custody => acquire: {
+                            const diagnostic = instruction.diagnostic orelse return error.InvalidProperty;
+                            if (!try builder.checkAvailable(allocator, port, false, diagnostic))
+                                return builder.sealTerminal(allocator);
+                            break :acquire try builder.freshIdentity(allocator, .fresh_custody);
+                        },
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
                         .name_lexical_storage => try builder.intern(allocator, .{ .storage_identity = port }),
                         .clear_receipt => try builder.intern(allocator, .absent_receipt),
@@ -2068,8 +2073,8 @@ pub const EffectSummary = struct {
 
     pub const discarded_result = std.math.maxInt(u32) - 2;
 
-    pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, .{ .input_count = input_count, .diagnostic = receipt_vacancy });
+    pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, result_vacancy: ?DiagnosticId) !EffectSummary {
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, .{ .input_count = input_count, .diagnostic = result_vacancy });
     }
 
     fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, call: CallBinding) !EffectSummary {
@@ -2080,7 +2085,7 @@ pub const EffectSummary = struct {
         }
         if (binding.len != self.ports.len or input_count > binding.len) return error.InvalidInterface;
         const has_linear_results = for (self.ports[input_count..]) |property| {
-            if (property.kind.isReceipt() or property.kind == .acquisition_origin) break true;
+            if (property.kind.requiresVacantResult()) break true;
         } else false;
         if (call.worker != null and !has_linear_results) return error.InvalidInterface;
         if (!has_linear_results and self.owner != null and self.ports.len == ports.len) positional: {
@@ -2288,37 +2293,27 @@ pub const EffectSummary = struct {
             var scratch: ?Coordinates = null;
             defer if (scratch) |*index| index.deinit(allocator);
             for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
-                if (!formal.kind.isReceipt() and formal.kind != .acquisition_origin) continue;
-                const origin = results.diagnostic orelse return error.MissingReceiptVacancyDiagnostic;
-                if (formal.kind.isReceipt()) {
-                    const entry = try builder.callEntry(allocator, prefix, &prior, actual);
-                    if (!try builder.recordCheck(allocator, .{
-                        .operand = entry,
-                        .other = try builder.intern(allocator, .absent_receipt),
-                        .expected = true,
-                        .origin = origin,
-                    })) return builder.sealTerminal(allocator);
-                } else {
-                    const kinds = [_]Property.Kind{ .backing_valid, .occupancy, .custody };
-                    var terms: [kinds.len]Id = undefined;
-                    const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
-                        if (owner.coordinates == null)
-                            owner.coordinates = try indexPorts(owner.lifetime.allocator, ports);
-                        break :indexed &owner.coordinates.?;
-                    } else transient: {
-                        if (scratch == null) scratch = try indexPorts(allocator, ports);
-                        break :transient &scratch.?;
-                    };
-                    for (kinds, &terms) |kind, *term| {
-                        const port = coordinates.get(.{ .region = ports[actual].region, .kind = kind }) orelse return error.InvalidInterface;
-                        term.* = try builder.callEntry(allocator, prefix, &prior, port);
-                    }
-                    if (!try builder.requireVacantStorage(allocator, terms[0], terms[1], terms[2], origin))
-                        return builder.sealTerminal(allocator);
-                    if (results.origins.len != 0 and
-                        !try builder.requireSeparateBacking(allocator, &imported, prefix.?, &prior, results.origins, actual, origin))
-                        return builder.sealTerminal(allocator);
+                if (formal.kind != .acquisition_origin) continue;
+                const origin = results.diagnostic orelse return error.MissingResultVacancyDiagnostic;
+                const kinds = [_]Property.Kind{ .backing_valid, .occupancy, .custody };
+                var terms: [kinds.len]Id = undefined;
+                const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
+                    if (owner.coordinates == null)
+                        owner.coordinates = try indexPorts(owner.lifetime.allocator, ports);
+                    break :indexed &owner.coordinates.?;
+                } else transient: {
+                    if (scratch == null) scratch = try indexPorts(allocator, ports);
+                    break :transient &scratch.?;
+                };
+                for (kinds, &terms) |kind, *term| {
+                    const port = coordinates.get(.{ .region = ports[actual].region, .kind = kind }) orelse return error.InvalidInterface;
+                    term.* = try builder.callEntry(allocator, prefix, &prior, port);
                 }
+                if (!try builder.requireVacantStorage(allocator, terms[0], terms[1], terms[2], origin))
+                    return builder.sealTerminal(allocator);
+                if (results.origins.len != 0 and
+                    !try builder.requireSeparateBacking(allocator, &imported, prefix.?, &prior, results.origins, actual, origin))
+                    return builder.sealTerminal(allocator);
             }
         }
         const exits = try allocator.alloc(?Id, ports.len);
@@ -2327,6 +2322,17 @@ pub const EffectSummary = struct {
         for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (port == absent_input or port == discarded_result or boundControl(port) != null or (call != null and call.?.origin(formal) != null)) continue;
             if (self.ports[formal].kind == .generation_snapshot and ports[port].kind == .generation) continue;
+            // Input exits precede result installation. Returning into a
+            // moved argument is legal only if that argument left it vacant.
+            const kind = self.ports[formal].kind;
+            if (call) |results| {
+                if (formal >= results.input_count and (kind == .value_custody or kind.isReceipt())) {
+                    const previous = exits[port] orelse try builder.callEntry(allocator, prefix, &prior, port);
+                    const diagnostic = results.diagnostic orelse return error.MissingResultVacancyDiagnostic;
+                    if (!try builder.checkAvailability(allocator, previous, kind, false, diagnostic))
+                        return builder.sealTerminal(allocator);
+                }
+            }
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
             if (ports[port].kind == .generation_snapshot or ports[port].kind == .reference_origin) {
                 // Two formal observations can be copied from the same
@@ -3628,7 +3634,7 @@ pub const EffectSummary = struct {
         input_count: usize,
         arguments: []const elementary.Instruction = &.{},
         continuation: []const elementary.Instruction = &.{},
-        receipt_vacancy: ?DiagnosticId = null,
+        result_vacancy: ?DiagnosticId = null,
 
         fn retired(allocator: std.mem.Allocator, effect: *const EffectSummary, coordinates: *const Coordinates, region: u32) !bool {
             for ([_]Property.Kind{ .occupancy, .backing_valid, .custody }) |kind| {
@@ -3700,7 +3706,7 @@ pub const EffectSummary = struct {
             }
             var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, .{
                 .input_count = call.input_count,
-                .diagnostic = call.receipt_vacancy,
+                .diagnostic = call.result_vacancy,
                 .origins = if (has_symbolic) symbolic else &.{},
                 .worker = call.worker,
             });
@@ -4841,7 +4847,7 @@ const InstructionList = struct {
         try self.operations.append(allocator, .{
             .operation = .{ .property = .{ .target = target, .source = source, .other = other, .action = action } },
             .diagnostic = switch (action) {
-                .require, .require_identity, .require_available, .consume_receipt, .destroy_custody, .move_linear => @enumFromInt(self.operations.items.len),
+                .require, .require_identity, .require_available, .consume_receipt, .acquire_custody, .destroy_custody, .move_linear => @enumFromInt(self.operations.items.len),
                 else => null,
             },
         });
@@ -9655,7 +9661,7 @@ test "compositional storage publication checks separation from selected inputs" 
         .coordinates = &.{ 0, EffectSummary.discarded_result, 2, 3, 4, 5, 6, 7, 8, 9 },
         .origins = &.{ null, selected },
         .input_count = 2,
-        .receipt_vacancy = vacancy,
+        .result_vacancy = vacancy,
     };
     var publication = try call.apply(allocator, &reaching, &callee);
     defer publication.deinit(allocator);
@@ -10733,4 +10739,73 @@ test "execution receipt keeps its worker across calls and cannot be retargeted" 
     var output: [1]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try forwarded.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
     try std.testing.expectEqual(@as(FunctionId, @enumFromInt(1)), output[0].acquisition_receipt.worker.?);
+}
+
+test "compositional custody rejects overwrites at construction and repeated call exits" {
+    const a = std.testing.allocator;
+    const token: Property = .{ .kind = .value_custody, .region = 0 };
+    const ports = [_]Property{token};
+    const vacant = [_]EffectSummary.Value{.{ .custody = null }};
+    const live = [_]EffectSummary.Value{.{ .custody = 42 }};
+    var output: [1]EffectSummary.Value = undefined;
+    var create: InstructionList = .{};
+    defer create.deinit(a);
+    try create.emit(a, token, .acquire_custody);
+    var direct = try EffectSummary.publish(a, &create, &ports);
+    defer direct.deinit(a);
+    try std.testing.expect(try direct.executeChecked(a, &.{0}, &live, &output, 1) == .failure);
+
+    // The function's private result slot is vacant. Its caller's slot
+    // need not be, even if the previous iteration used the same producer.
+    var frame: InstructionList = .{};
+    defer frame.deinit(a);
+    try frame.emit(a, token, .clear_custody);
+    var empty = try EffectSummary.publish(a, &frame, &ports);
+    defer empty.deinit(a);
+    var producer = try empty.then(a, &direct);
+    defer producer.deinit(a);
+    const diagnostic: DiagnosticId = @enumFromInt(17);
+    var call = try producer.composeCall(a, &ports, &.{0}, null, null, 0, diagnostic);
+    defer call.deinit(a);
+    try std.testing.expectEqual(.normal, try call.executeChecked(a, &.{0}, &vacant, &output, 1));
+    try std.testing.expect(output[0].custody != null);
+    var repeated = try call.then(a, &call);
+    defer repeated.deinit(a);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = diagnostic }, try repeated.executeChecked(a, &.{0}, &vacant, &output, 1));
+    var cycle = try call.repeatForever(a);
+    defer cycle.deinit(a);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = diagnostic }, try cycle.executeChecked(a, &.{0}, &vacant, &output, 1));
+
+    const result: Property = .{ .kind = .value_custody, .region = 1 };
+    // Two instances from one producer remain distinct. Extracting one
+    // must not make it legal to project away the remaining obligation.
+    const members = [_]Property{ token, result };
+    var one = try producer.composeCall(a, &members, &.{0}, null, null, 0, diagnostic);
+    defer one.deinit(a);
+    var two = try producer.composeCall(a, &members, &.{1}, &one, null, 0, diagnostic);
+    defer two.deinit(a);
+    var take: InstructionList = .{};
+    defer take.deinit(a);
+    const extracted: Property = .{ .kind = .value_custody, .region = 2 };
+    try take.emitFrom(a, extracted, token, .move_linear);
+    var transfer = try EffectSummary.publish(a, &take, &.{ extracted, token, result });
+    defer transfer.deinit(a);
+    var populated = try two.composeBound(a, transfer.ports, &.{ 1, 2 }, null, null);
+    defer populated.deinit(a);
+    var partial = try populated.then(a, &transfer);
+    defer partial.deinit(a);
+    try std.testing.expect(try partial.exitProvesFreshCustody(a, 0, null));
+    try std.testing.expect(try partial.exitProvesVacantCustody(a, 1, null));
+    try std.testing.expect(try partial.exitProvesFreshCustody(a, 2, null));
+    try std.testing.expectError(error.OutstandingCustody, partial.checkLocalProjection(a, 1, 1, &.{}, null));
+
+    frame.operations.clearRetainingCapacity();
+    try frame.emit(a, result, .clear_custody);
+    try frame.emitFrom(a, result, token, .move_linear);
+    var moved = try EffectSummary.publish(a, &frame, &.{ token, result });
+    defer moved.deinit(a);
+    var restored = try moved.composeCall(a, &ports, &.{ 0, 0 }, null, null, 1, diagnostic);
+    defer restored.deinit(a);
+    try std.testing.expectEqual(.normal, try restored.executeChecked(a, &.{0}, &live, &output, 1));
+    try std.testing.expectEqualDeep(live, output);
 }

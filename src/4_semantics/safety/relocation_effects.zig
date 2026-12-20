@@ -35,6 +35,7 @@ pub const ReducedRelocations = struct {
         pub const output_required_step = std.math.maxInt(u32) - 31;
         pub const execution_required_step = std.math.maxInt(u32) - 29;
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
+        pub const result_vacancy_step = std.math.maxInt(u32) - 32;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
         pub const domain_required_step = std.math.maxInt(u32) - 28;
@@ -297,6 +298,8 @@ pub const ReducedRelocations = struct {
                 // Result slots start vacant. Binding the call checks the actual destination.
                 try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .clear_receipt } } });
                 for (outputs.items) |port| {
+                    if (port.property.kind == .value_custody)
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_custody } } });
                     const action: effect_instruction.Action = switch (port.property.kind) {
                         .value_occupied => .{ .set = true },
                         .value_custody => .acquire_custody,
@@ -1459,9 +1462,9 @@ pub const ReducedRelocations = struct {
                                     continuation = storage_start[0..length];
                                 }
                             };
-                            const receipt_vacancy = for (callee.outputs) |port| {
-                                if (port.property.kind.isReceipt() or port.property.kind == .acquisition_origin)
-                                    break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.receipt_vacancy_step);
+                            const result_vacancy = for (callee.outputs) |port| {
+                                if (port.property.kind.requiresVacantResult())
+                                    break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.result_vacancy_step);
                             } else null;
                             if (block.action == .condition) {
                                 storage_start[0] = guardInstruction(ports.items[write.?.target], edge.outcome == .matched);
@@ -1485,7 +1488,7 @@ pub const ReducedRelocations = struct {
                                 .origins = try arena.dupe(?Property, selected_origins.items),
                                 .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
                                 .continuation = try arena.dupe(effect_instruction.Instruction, continuation),
-                                .receipt_vacancy = receipt_vacancy,
+                                .result_vacancy = result_vacancy,
                                 .input_count = formal_inputs.len,
                             };
                             for (alternatives) |*alternative| {
@@ -4126,10 +4129,10 @@ pub const ReducedRelocations = struct {
                         if (node != null and (node.? == .move_value or node.? == .binding_use)) {
                             const origin = try source.?.property(allocator, graph, boundary, values, target.kind);
                             try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .source = origin, .action = .move_linear });
-                        } else try operations.append(allocator, .{ .operation = .{ .property = .{
+                        } else try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.result_vacancy_step, .{
                             .target = target,
-                            .action = if (source == null) .clear_custody else .acquire_custody,
-                        } } });
+                            .action = if (source == null) .{ .require_available = false } else .acquire_custody,
+                        });
                     },
                     .acquisition_receipt, .execution_receipt => {
                         const receipt: ?Property = if (source) |src| receipt: {

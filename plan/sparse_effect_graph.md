@@ -354,12 +354,32 @@ transporting inactive fields without manufacturing an owner. Plain copy
 rejects linear properties. Moving occupancy, retiring generations and
 consuming a token in a destructor remain separate effects.
 
+Fresh custody requires vacancy just like a move. An inactive constructor
+leaf must also leave a vacant slot rather than clear a surviving owner.
+A callee constructs results in private storage. On normal return, check
+the caller destination against the post-state of any argument mapped to
+that slot, or its entry state otherwise. This allows returning a moved
+argument to its old place without letting a new result overwrite it.
+A body that produces into the same occupied slot on the next iteration
+must retain that failure even if the loop has no normal exit.
+
 An opaque selection is permission to access a slot under the library's
 local premise. It cannot serve as the destination token itself. The
 selection is spent during insertion, while responsibility for the payload
 must survive in its containing domain. Extraction needs a corresponding
 transfer out of that domain. Keep these endpoints unsupported until the
 domain can retain the obligation through growth and partial cleanup.
+
+For a retention domain D, model insertion as transferring an obligation
+into D and extraction as splitting D into one selected value and a
+residual domain. The test for named members uses the same producer twice,
+moves one member out and checks that projection still rejects the other.
+This is the exact case against which an abstract domain must be compared.
+It does not justify allocating a port per iteration. For unknown members,
+an extraction cannot remove a possible dependency from the residual
+domain unless it proves that no remaining member carries it. In particular,
+a live selection alone proves neither uniqueness nor that the extracted
+element was the last one.
 
 ## Cyclic boundaries with dynamic storage
 

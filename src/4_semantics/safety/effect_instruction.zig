@@ -55,6 +55,12 @@ pub const Property = struct {
             return self == .acquisition_receipt or self == .execution_receipt;
         }
 
+        /// A callee creates results in its own vacant frame. Installing
+        /// them in the caller must preserve any outstanding obligation.
+        pub fn requiresVacantResult(self: Kind) bool {
+            return self.isReceipt() or self == .value_custody or self == .acquisition_origin;
+        }
+
         pub fn isReceiptIdentity(self: Kind) bool {
             return self.isReceipt() or self == .acquisition_origin or self == .pending_execution;
         }
