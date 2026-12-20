@@ -6930,7 +6930,9 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         \\    anchor: UInt8 = 0
         \\    root ::= erase_reference#(UInt8)(.base = &anchor)
         \\    slot ::= _execution_input#(LoanPacket)(.invocation = invocation, .anchor = root)
-        \\    value: Int32 = 42
+        \\    snapshot ::= slot&
+        \\    snapshot.first& = 41
+        \\    value: Int32 = snapshot.first&
         \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
         \\}
         \\lend_packet := (.packet: &LoanPacket) -> (.result: _ExecutionReceipt) {
@@ -7016,4 +7018,16 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
             }
         }.check,
     });
+    const read_other = try std.mem.replaceOwned(u8, a, source, "value: Int32 = snapshot.first&", "value: Int32 = snapshot.second&");
+    defer a.free(read_other);
+    const abort_after_read = try std.mem.replaceOwned(u8, a, source, "value: Int32 = snapshot.first&", "value: Int32 = snapshot.first&\n    if value == 41 { unused ::= snapshot.second& abort }");
+    defer a.free(abort_after_read);
+    for ([_][]const u8{ read_other, abort_after_read }) |variant| {
+        file.code = variant;
+        _ = try environment.check(.{
+            .name = "worker_unproven_read",
+            .files = &.{.{ .path = "main.rg", .code = "main := () -> () { loan_entry() }" }},
+            .diagnostic = .{ .origin = .bundled_core, .message = "execution handoff does not establish initialization for this worker read" },
+        });
+    }
 }

@@ -2666,6 +2666,82 @@ pub const ReducedRelocations = struct {
             };
         }
 
+        /// Evaluate the callback on a separate branch of the lend effect.
+        /// Its private buffers are fresh. Captures instead use the packet's
+        /// exact entry paths, including their original observation versions.
+        pub fn checkWorker(self: *Publisher, lend: *const FlowPublication, worker: *const FlowPublication) !?DiagnosticSite {
+            const allocator = self.allocator;
+            if (worker.worker == null or worker.outputs.len != 0 or lend.effects.effects.items.len != 1)
+                return error.UnsupportedExecution;
+            const loan = &lend.effects.effects.items[0];
+            const receipt = for (lend.outputs) |port| {
+                if (port.property.kind == .execution_receipt) break port.property;
+            } else return error.InvalidInterface;
+            const ingress = for (worker.inputs) |port| {
+                if (port.property.kind == .execution_receipt) break port.binding;
+            } else return error.InvalidInterface;
+
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const buffers = [_]u32{ Property.lexicalRegion(0), Property.lexicalRegion(1) };
+            const ports = try std.mem.concat(scratch, Property, &.{ loan.ports, &referentPorts(buffers[0]), &referentPorts(buffers[1]) });
+            const binding = try scratch.alloc(u32, worker.inputs.len);
+            for (worker.inputs, binding) |formal, *index| {
+                const kind = formal.property.kind;
+                const actual = if (kind == .execution_receipt) receipt else if (formal.projections.len == 0)
+                    Property{ .kind = kind, .region = buffers[@intFromBool(formal.binding != ingress)] }
+                else capture: {
+                    if (formal.binding != ingress) return error.UnsupportedExecution;
+                    const leaf = findValuePort(lend.inputs, lend.inputs[0].binding, formal.projections, kind) orelse return error.UnsupportedExecution;
+                    break :capture leaf.property;
+                };
+                index.* = try propertyCoordinate(ports, actual);
+            }
+
+            // Lend requirements remain on the submitter. Keep them separate
+            // from any new obligation that survives callback composition.
+            const Prior = struct {
+                const origin: DiagnosticId = @enumFromInt(std.math.maxInt(u32));
+                fn resolve(_: *anyopaque, _: std.mem.Allocator, _: DiagnosticId) !DiagnosticId {
+                    return origin;
+                }
+            };
+            const identity = try scratch.alloc(u32, loan.ports.len);
+            for (identity, 0..) |*slot, i| slot.* = @intCast(i);
+            var prior = try loan.composeBound(allocator, ports, identity, null, .{ .context = &arena, .resolve = Prior.resolve });
+            defer prior.deinit(allocator);
+            var grants: std.ArrayList(effect_instruction.Instruction) = .empty;
+            for (buffers, 0..) |region, i| {
+                try grants.appendSlice(scratch, &startLexicalStorage(region, true));
+                try grants.append(scratch, clearStorageCustody(region));
+                try grants.append(scratch, booleanWrite(.{ .region = region, .kind = .occupancy }, i == 0));
+                try grants.append(scratch, .{ .operation = .{ .property = .{
+                    .target = .{ .region = region, .kind = .generation_snapshot },
+                    .source = .{ .region = region, .kind = .generation },
+                    .action = .copy,
+                } } });
+            }
+            const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
+            for (lend.inputs) |port| {
+                if (port.property.kind != .pending_execution) continue;
+                try grants.appendSlice(scratch, &try effect_instruction.Instruction.exclusiveLoan(port.property.region, receipt, .restore, mismatch));
+            }
+            var entry = try prior.thenAccessInstructions(allocator, grants.items);
+            defer entry.deinit(allocator);
+            for (worker.effects.effects.items) |*alternative| {
+                var bound = try entry.thenBound(allocator, alternative, binding);
+                defer bound.deinit(allocator);
+                for (bound.checks.items) |check| {
+                    const origin = check.origin orelse return error.UnsupportedExecution;
+                    if (origin == Prior.origin) continue;
+                    if (origin == mismatch) return error.UnsupportedExecution;
+                    return worker.diagnostic_sites[@intFromEnum(origin)];
+                }
+            }
+            return null;
+        }
+
         fn foreignFlow(self: *Publisher, signature: Graph.Function, input: []const Graph.GlobalBindingId, results: []const Graph.GlobalBindingId) !FlowPublication {
             const graph = self.graph;
             const allocator = self.allocator;

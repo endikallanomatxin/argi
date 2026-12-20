@@ -173,7 +173,8 @@ pub const Checker = struct {
             break :blk graph.node(binding.initialization.?).content;
         } else address;
         if (target != .function_address) return self.reject(node.source, "an unresolved worker entry");
-        const worker = (try self.infer(target.function_address)).worker orelse
+        const publication = try self.infer(target.function_address);
+        const worker = publication.worker orelse
             return self.reject(node.source, "a worker without a typed input buffer");
         const input = graph.resolvedSemanticType(graph.fields.items[fields.start].ty) orelse return error.InvalidInterface;
         if (input != .pointer) return error.InvalidInterface;
@@ -191,7 +192,23 @@ pub const Checker = struct {
             try self.diagnostics.add(location, .semantic, "worker buffer types do not match the execution handoff", .{});
             return error.Reported;
         }
-        _ = try self.infer(call.callee);
+        const lend = try self.infer(call.callee);
+        const obligation = self.publisher.checkWorker(lend, publication) catch |err| switch (err) {
+            error.UnsupportedExecution => return self.reject(node.source, "these worker handoff obligations"),
+            else => return err,
+        };
+        if (obligation) |failure| {
+            const source = if (failure.operation orelse failure.call) |operation| graph.node(operation).source else node.source;
+            const location = @import("../global/source_location.zig").location(graph, self.diagnostics, source);
+            const message = switch (failure.step) {
+                Reduced.DiagnosticSite.read_occupancy_step => "execution handoff does not establish initialization for this worker read",
+                Reduced.DiagnosticSite.output_required_step => "worker can return without initializing its output",
+                Reduced.DiagnosticSite.output_vacancy_step => "worker cannot prove its output is vacant before publication",
+                else => "execution handoff cannot discharge this worker safety obligation",
+            };
+            try self.diagnostics.add(location, .semantic, "{s}", .{message});
+            return error.Reported;
+        }
     }
 
     fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: enum { sequential, isolated }) !void {

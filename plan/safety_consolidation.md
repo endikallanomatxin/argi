@@ -198,12 +198,23 @@ the corresponding entry identity. Binding both inputs to one receipt
 fails independently of the owners. This tests the helper summary inside
 a rejected program. Borrowed receipt mutation and completion remain open.
 
-The lend summary binds the captured places to a receipt. The next step
-is to instantiate the worker on that same snapshot and prove that the
-request preserves the entry and receipt together through submission.
-Check that a different request cannot reuse a matching signature as
-authorization. Discharge worker obligations before allowing withdrawal
-after certified completion.
+The checker now composes the worker with a private branch of the lend
+summary. The native adapter supplies fresh input and output buffers.
+Captured leaves bind by projection to the lend interface. Each pending
+place must match the receipt before the worker gets its grants. The
+submitter keeps the original suspended state. Occupancy of a capture
+remains symbolic. The two-field test writes and reads the first capture,
+then checks that a read of the second still needs initialization, even
+on a branch ending in abort.
+
+This checks the callback against the generic handoff. Residual worker
+obligations currently cause rejection, even if a particular caller could
+prove them. Carry those requirements to the actual arguments, keeping
+the worker's post-state separate until completion. Prove that submission
+preserves the entry, snapshot and receipt together. A different request
+must not reuse a matching signature as authorization. The standalone
+callback entry stays blocked until that use is accounted for.
+
 Prove the buffer lifetime through callback return, including the anchor
 after ingress. Keep it separate from generations and grants of captured
 places. Reject unbound, mismatched and repeated handoffs. Passing a
