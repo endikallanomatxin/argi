@@ -6768,7 +6768,7 @@ test "compositional worker publication initializes only the invocation output" {
                     for (graph.functions.items, 0..) |function, index| {
                         if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "publish_worker")) continue;
                         const flow = try publisher.inferFlow(@enumFromInt(index));
-                        try std.testing.expect(flow.execution_output_type != null);
+                        try std.testing.expect(flow.worker != null and flow.worker.?.output != null);
                         const invocation = graph.binding_refs.items[function.input_bindings.start];
                         var missing = false;
                         for (flow.effects.effects.items) |*alternative| {
@@ -6830,6 +6830,42 @@ test "compositional worker publication initializes only the invocation output" {
                     return error.MissingWorker;
                 }
             }.check,
+        });
+    }
+}
+
+test "compositional worker handoff checks types before erasure without granting access" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/execution_access.rg")) break candidate;
+    } else return error.MissingExecutionAccess;
+    const original = file.code;
+    inline for (.{ "Int32", "UInt32", "Int32" }, .{ "Int32", "Int32", "UInt32" }, 0..) |input, output, index| {
+        const source = try std.mem.concat(a, u8, &.{
+            original,
+            \\
+            \\handoff_worker := (.invocation: _ExecutionInvocation) -> (): CFunction {
+            \\    anchor: UInt8 = 0
+            \\    root ::= erase_reference#(UInt8)(.base = &anchor)
+            \\    slot ::= _execution_input#(Int32)(.invocation = invocation, .anchor = root)
+            \\    value: Int32 = 42
+            \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
+            \\}
+            \\handoff_entry := () -> () {
+            \\    entry := _TaskEntry(.function = handoff_worker)
+            ,
+            "\n    payload: " ++ input ++ " = 0\n",
+            "    receipt ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = &payload, .entry = entry)\n}\n",
+        });
+        defer a.free(source);
+        file.code = source;
+        defer file.code = original;
+        _ = try environment.check(.{
+            .name = "worker_signature",
+            .files = &.{.{ .path = "main.rg", .code = "main := () -> () { handoff_entry() }" }},
+            .diagnostic = .{ .origin = .bundled_core, .message = if (index == 0) "worker input without a verified execution handoff" else "worker buffer types do not match the execution handoff" },
         });
     }
 }

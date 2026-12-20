@@ -54,6 +54,9 @@ pub const Checker = struct {
         var nodes = unit.nodes.keyIterator();
         while (nodes.next()) |site| {
             const node = self.graph.node(site.*);
+            if (node.content == .function_call and node.content.function_call.callee_value == null and
+                self.graph.function(node.content.function_call.callee).safety_primitive == .execution_lend)
+                try self.checkLend(site.*);
             if (node.content != .function_address) continue;
             const prototype = once.isolatedPrototype(self.graph, node.ty) orelse return self.reject(node.source, "this callback type");
             if (self.graph.function(prototype).declared_access != null)
@@ -80,6 +83,116 @@ pub const Checker = struct {
         }
     }
 
+    fn infer(self: *Checker, id: Graph.GlobalFunctionId) !*const Reduced.FlowPublication {
+        return self.publisher.inferFlow(id) catch |err| {
+            const failure: Reduced.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
+            const failed = self.graph.function(failure.function);
+            const failure_source = if (failure.site) |site|
+                self.graph.node(site).source
+            else
+                self.graph.declaration(failed.declaration).source;
+            if (err == error.ConflictingReceiptBindings) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "cannot bind one storage acquisition receipt to multiple linear inputs", .{});
+                return error.Reported;
+            }
+            if (err == error.UnpublishedStorageIdentity) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "observation depends on storage that cannot escape this function", .{});
+                return error.Reported;
+            }
+            if (err == error.UninitializedLocalValue) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "compositional safety cannot prove that a local value is initialized", .{});
+                return error.Reported;
+            }
+            if (err == error.OutstandingCustody) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "storage may still have outstanding destruction obligations at this boundary", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualDependencyNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation returns a dependency outside the declared output contract", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualRelocationNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove relocates(destination, source)", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualInputNotPreserved) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation does not preserve input storage as required by the contract", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualTransferNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove transfers(output, input) preserves the input owner and its dependencies", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualOwnershipNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared output ownership", .{});
+                return error.Reported;
+            }
+            const reason = Reduced.unsupportedFlow(err) orelse return err;
+            return self.reject(failure_source, switch (reason) {
+                error.UnsupportedBody => "the effects in this function body",
+                error.UnsupportedExecution => "worker input without a verified execution handoff",
+                error.UnsupportedCleanup => "the reachable cleanup effects",
+                error.UnsupportedReplacement => "this replacement destination or cleanup plan",
+                error.UnsupportedVirtual => "this Virtual dispatch or contract",
+                error.UnsupportedForeign => "this foreign signature or access contract",
+                error.UnsupportedAcquisition => "transport of native storage acquisition receipts",
+                error.UnsupportedStorageEstablishment => "establishing storage through this primitive",
+                error.UnsupportedOpaquePayload => "transferring values with custody or dependencies through opaque storage",
+                error.UnsupportedProjection => "this projected storage access",
+                error.UnsupportedInheritedAccess => "access through a lifetime dependency without a distinct storage target",
+                error.UnsupportedResultType => "this function's result type",
+                error.RecursiveEffect => "recursive function effects",
+            });
+        };
+    }
+
+    // Validate the typed interface before erasure. Matching a callback does
+    // not discharge its receipt, captured grants or lifetime obligations.
+    fn checkLend(self: *Checker, site: Graph.GlobalNodeId) !void {
+        const graph = self.graph;
+        const node = graph.node(site);
+        const call = node.content.function_call;
+        const types = @import("../global/types.zig");
+        const fields = graph.function(call.callee).input;
+        const args = try Reduced.Publisher.selectedCallArguments(graph, call.input, fields);
+        if (args.len != 2) return error.InvalidInterface;
+        const address = graph.node(args[1].value).content;
+        const target = if (address == .binding_use) blk: {
+            const binding = graph.binding(address.binding_use);
+            if (binding.mutability != .constant or binding.initialization == null)
+                return self.reject(node.source, "a retargetable worker entry");
+            break :blk graph.node(binding.initialization.?).content;
+        } else address;
+        if (target != .function_address) return self.reject(node.source, "an unresolved worker entry");
+        const worker = (try self.infer(target.function_address)).worker orelse
+            return self.reject(node.source, "a worker without a typed input buffer");
+        const input = graph.resolvedSemanticType(graph.fields.items[fields.start].ty) orelse return error.InvalidInterface;
+        if (input != .pointer) return error.InvalidInterface;
+        const output = for (graph.generic_function_instances.items) |instance| {
+            if (instance.function != call.callee) continue;
+            if (instance.arguments.len != 2) return error.InvalidInterface;
+            const arg = graph.generic_arguments.items[instance.arguments.start + 1].value;
+            if (arg != .type) return error.InvalidInterface;
+            break arg.type;
+        } else return error.InvalidInterface;
+        if (!types.equal(graph, input.pointer.child, worker.input) or worker.output == null or
+            !types.equal(graph, output, worker.output.?))
+        {
+            const location = @import("../global/source_location.zig").location(graph, self.diagnostics, node.source);
+            try self.diagnostics.add(location, .semantic, "worker buffer types do not match the execution handoff", .{});
+            return error.Reported;
+        }
+    }
+
     fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: enum { sequential, isolated }) !void {
         for (roots) |id| {
             try self.cancellation.check();
@@ -87,80 +200,11 @@ pub const Checker = struct {
             const source = self.graph.declaration(function.declaration).source;
             if ((execution == .sequential and function.input.len != 0) or function.safety_primitive != .none or function.flags.is_c_abi != (execution == .isolated))
                 return self.reject(source, "external entry arguments or primitive entries");
-            const publication = self.publisher.inferFlow(id) catch |err| {
-                const failure: Reduced.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
-                const failed = self.graph.function(failure.function);
-                const failure_source = if (failure.site) |site|
-                    self.graph.node(site).source
-                else
-                    self.graph.declaration(failed.declaration).source;
-                if (err == error.ConflictingReceiptBindings) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "cannot bind one storage acquisition receipt to multiple linear inputs", .{});
-                    return error.Reported;
-                }
-                if (err == error.UnpublishedStorageIdentity) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "observation depends on storage that cannot escape this function", .{});
-                    return error.Reported;
-                }
-                if (err == error.UninitializedLocalValue) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "compositional safety cannot prove that a local value is initialized", .{});
-                    return error.Reported;
-                }
-                if (err == error.OutstandingCustody) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "storage may still have outstanding destruction obligations at this boundary", .{});
-                    return error.Reported;
-                }
-                if (err == error.VirtualDependencyNotProven) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "Virtual implementation returns a dependency outside the declared output contract", .{});
-                    return error.Reported;
-                }
-                if (err == error.VirtualRelocationNotProven) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove relocates(destination, source)", .{});
-                    return error.Reported;
-                }
-                if (err == error.VirtualInputNotPreserved) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "Virtual implementation does not preserve input storage as required by the contract", .{});
-                    return error.Reported;
-                }
-                if (err == error.VirtualTransferNotProven) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove transfers(output, input) preserves the input owner and its dependencies", .{});
-                    return error.Reported;
-                }
-                if (err == error.VirtualOwnershipNotProven) {
-                    const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                    try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared output ownership", .{});
-                    return error.Reported;
-                }
-                const reason = Reduced.unsupportedFlow(err) orelse return err;
-                return self.reject(failure_source, switch (reason) {
-                    error.UnsupportedBody => "the effects in this function body",
-                    error.UnsupportedExecution => "worker input without a verified execution handoff",
-                    error.UnsupportedCleanup => "the reachable cleanup effects",
-                    error.UnsupportedReplacement => "this replacement destination or cleanup plan",
-                    error.UnsupportedVirtual => "this Virtual dispatch or contract",
-                    error.UnsupportedForeign => "this foreign signature or access contract",
-                    error.UnsupportedAcquisition => "transport of native storage acquisition receipts",
-                    error.UnsupportedStorageEstablishment => "establishing storage through this primitive",
-                    error.UnsupportedOpaquePayload => "transferring values with custody or dependencies through opaque storage",
-                    error.UnsupportedProjection => "this projected storage access",
-                    error.UnsupportedInheritedAccess => "access through a lifetime dependency without a distinct storage target",
-                    error.UnsupportedResultType => "this function's result type",
-                    error.RecursiveEffect => "recursive function effects",
-                });
-            };
+            const publication = try self.infer(id);
             // The native caller can choose any data. Check every reachable
             // alternative, including failures on paths without a normal exit.
+            if (publication.worker != null) return self.reject(source, "worker input without a verified execution handoff");
             for (publication.inputs) |port| {
-                if (port.property.kind == .execution_receipt)
-                    return self.reject(source, "worker input without a verified execution handoff");
                 if (execution != .isolated or !port.property.kind.isControl())
                     return self.reject(source, "storage requirements at this execution boundary");
             }

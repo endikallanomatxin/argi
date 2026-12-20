@@ -1090,6 +1090,7 @@ pub const ReducedRelocations = struct {
                         }
                         if (resolved) |invocation| {
                             const callee = try self.inferFlow(invocation.callee);
+                            if (callee.worker != null) return error.UnsupportedExecution;
                             const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
@@ -1215,7 +1216,6 @@ pub const ReducedRelocations = struct {
                             var selected_origins: std.ArrayList(?Property) = .empty;
                             defer selected_origins.deinit(allocator);
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
-                                if (formal.property.kind == .execution_receipt) return error.UnsupportedExecution;
                                 const formal_name = graph.binding(formal.binding).name;
                                 var selection = formal;
                                 const argument = argument: {
@@ -2583,7 +2583,10 @@ pub const ReducedRelocations = struct {
             return .{
                 .effects = effects,
                 .diagnostic_sites = try compactDiagnostics(allocator, effects.effects.items, sites.keys()),
-                .execution_output_type = output_type,
+                .worker = if (ingress) |binding| .{
+                    .input = value_shape.describe(graph, graph.binding(binding).ty).reference.child,
+                    .output = output_type,
+                } else null,
                 .inputs = inputs,
                 .paths = paths,
                 .results = results,
@@ -5362,7 +5365,7 @@ pub const ReducedRelocations = struct {
             return error.UnsupportedBody;
         }
 
-        fn selectedCallArguments(graph: *const Graph.GlobalSemanticGraph, input: Site, signature: Graph.FieldRange) ![]const Graph.ValueField {
+        pub fn selectedCallArguments(graph: *const Graph.GlobalSemanticGraph, input: Site, signature: Graph.FieldRange) ![]const Graph.ValueField {
             const node = graph.node(input).content;
             if (node != .struct_value_literal) return error.UnsupportedBody;
             const literal = node.struct_value_literal;
@@ -5652,8 +5655,10 @@ pub const ReducedRelocations = struct {
             }
         };
 
+        // The native ABI erases both buffer types. Preserve them even when
+        // reduction removes every read of the payload.
+        worker: ?struct { input: Graph.GlobalTypeId, output: ?Graph.GlobalTypeId } = null,
         // Indexed in the same order as every alternative's interface.
-        execution_output_type: ?@import("../global/graph.zig").GlobalTypeId = null,
         inputs: []const Port,
         paths: std.heap.ArenaAllocator,
         results: []const Graph.GlobalBindingId,

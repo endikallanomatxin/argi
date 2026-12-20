@@ -45,9 +45,11 @@ async := #(.F: Function) (
 ) -> (.result: Errable#(Future#(result_of#(F)), (..task_start_failed, ..unsupported_task_value, ..executor_mismatch))) {
     prepared ::= ~args
     #if is_borrowable_data(.type = inputs_of#(F)) and is_plain_data(.type = result_of#(F)) {
-        entry ::= _TaskEntry(.function = _task_worker#(F))
+        entry := _TaskEntry(.function = _task_worker#(F))
+        snapshot := &prepared
         request ::= _prepare_task_request#(F)(.entry = entry, .output_slot = 0,
-            .input = erase_reference#(inputs_of#(F))(.base = &prepared), .access = _execution_lend(.inputs = prepared))
+            .input = snapshot,
+            .access = _execution_lend#(inputs_of#(F), result_of#(F))(.inputs = snapshot, .entry = entry))
         output_slot ::= request._output_slot
         task ::= Executor#().submit(.self = $&executor, .request = ~request)!
         -- A provider cannot substitute a task with a different typed worker.
@@ -64,10 +66,10 @@ async := #(.F: Function) (
 }
 
 _prepare_task_request := #(.F: Function) (
-    .entry: _TaskEntry, .output_slot: UIntNative, .input: &Any, .access: _ExecutionReceipt
+    .entry: _TaskEntry, .output_slot: UIntNative, .input: &inputs_of#(F), .access: _ExecutionReceipt
 ) -> (.result: TaskRequest) {
     result = (
-        ._output_slot = output_slot, ._entry = entry, ._input = input,
+        ._output_slot = output_slot, ._entry = entry, ._input = erase_reference#(inputs_of#(F))(.base = input),
         ._input_size = size_of(.type = inputs_of#(F)),
         ._output_size = size_of(.type = result_of#(F)),
         ._input_alignment = alignment_of(.type = inputs_of#(F)),
@@ -97,7 +99,7 @@ async_owned := #(.F: Function) (
     access ::= _execution_transfer#(.t: inputs_of#(F), .F = F)(.inputs = prepared)
     bound_slot ::= _bind_task_output(.slot = reservation._slot, .receipt = &access)
     request ::= _prepare_task_request#(F)(.entry = entry, .output_slot = reservation._slot,
-        .input = erase_reference#(inputs_of#(F))(.base = &prepared), .access = ~access)
+        .input = &prepared, .access = ~access)
     submitted ::= Executor#().submit(.self = $&executor, .request = ~request)
     accepted ::= _task_output_accepted(.slot = reservation._slot, .entry = entry, .ffi = ffi) != 0
     if accepted { _retire_task_input#(inputs_of#(F))(.value = ~prepared) }

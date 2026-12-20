@@ -165,13 +165,21 @@ remains unsupported.
 In the December 20 single-worker Debug rerun, concurrency 01 and 06X
 reach the unbound worker entry at `future.rg:22`. The other fourteen
 first results are unchanged. Neither case reaches the caller conflict.
-At submission, require a matching typed output even if the worker has no
-publication sites. Discharge the worker obligations with the actual
-handoff before allowing withdrawal after certified completion.
 
-Publication retains a worker requirement. Ordinary calls and isolated
-entry checks cannot supply it. Binding at submission still needs to
-connect the selected worker to its actual input snapshot and receipt.
+Borrowed submission now passes the same immutable entry and typed
+snapshot to the lend operation and request builder. Only the builder
+erases the input pointer. The checker compares the specialized lend
+signature against the cached worker interface, including an unused
+input and the presence and type of its output. The worker handoff test
+rejects same-width signedness substitutions on either side. An ordinary
+callback cannot supply this interface.
+
+This is a type check only. The existing worker entry rejection remains
+in force. The next step is to bind the actual snapshot, worker and
+linear receipt together and keep that association through request moves.
+Check that a different request cannot reuse a matching signature as
+authorization. Discharge worker obligations before allowing withdrawal
+after certified completion.
 Prove the buffer lifetime through callback return, including the anchor
 after ingress. Keep it separate from generations and grants of captured
 places. Reject unbound, mismatched and repeated handoffs. Passing a
