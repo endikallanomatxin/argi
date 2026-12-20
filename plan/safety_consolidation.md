@@ -215,7 +215,14 @@ read before initialization, even on a path that aborts. Derived checks,
 private buffer obligations and unresolved guards still fail closed.
 Worker writes do not reach the submitter through this projection.
 
-Next, prove that submission
+The fresh receipt term now binds the selected worker at the lend call.
+The primitive stays parametric. The returned receipt and pending captures
+share the same producer. Composition renames the fresh instance but keeps
+the function identity fixed. Contract comparison distinguishes callbacks
+with identical signatures. The worker identity exists only in the checker.
+
+This records which worker the loan authorized. It does not prove which
+entry and packet reach the native adapter. Next, prove that submission
 preserves the entry, snapshot and receipt together. A different request
 must not reuse a matching signature as authorization. The standalone
 callback entry stays blocked until that use is accounted for.

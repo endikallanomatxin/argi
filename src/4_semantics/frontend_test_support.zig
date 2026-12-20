@@ -7006,6 +7006,8 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             }
                             try std.testing.expect(outcome == .normal);
                             try std.testing.expect(exit[receipt] == .acquisition_receipt);
+                            const worker = exit[receipt].acquisition_receipt.worker orelse return error.MissingWorkerIdentity;
+                            try std.testing.expectEqualStrings("loan_worker", graph.text(graph.declarationSourceName(graph.function(worker).declaration)));
                             var suspended: usize = 0;
                             for (flow.inputs, 0..) |port, i| {
                                 switch (port.property.kind) {

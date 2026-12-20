@@ -1250,9 +1250,11 @@ pub const ReducedRelocations = struct {
                             } else null;
                             var requirements: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer requirements.deinit(allocator);
+                            var worker_id: ?Graph.GlobalFunctionId = null;
                             if (graph.function(invocation.callee).safety_primitive == .execution_lend) {
                                 if (arguments.len != 2) return error.InvalidInterface;
-                                const worker = try self.inferFlow(try workerTarget(graph, arguments[1].value));
+                                worker_id = try workerTarget(graph, arguments[1].value);
+                                const worker = try self.inferFlow(worker_id.?);
                                 if (try self.checkWorker(callee, worker, .{
                                     .operations = &requirements,
                                     .diagnostics = .{ .sites = &sites, .source_sites = worker.diagnostic_sites, .call = call_site },
@@ -1489,6 +1491,7 @@ pub const ReducedRelocations = struct {
                             try bindPlaces(allocator, graph, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items);
                             const arena = edge_arena.allocator();
                             const call_transition: EffectSummary.CallTransition = .{
+                                .worker = worker_id,
                                 .staging = staging,
                                 .coordinates = try arena.dupe(u32, mapping),
                                 .origins = try arena.dupe(?Property, selected_origins.items),

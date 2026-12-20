@@ -3,6 +3,7 @@ const std = @import("std");
 const elementary = @import("effect_instruction.zig");
 
 const Property = elementary.Property;
+const FunctionId = @import("../global/graph.zig").GlobalFunctionId;
 const DiagnosticId = elementary.DiagnosticId;
 const StorageRelation = @import("place.zig").StorageRelation;
 
@@ -11,6 +12,9 @@ const StorageRelation = @import("place.zig").StorageRelation;
 // enumerating partitions. Node indices are local to the published DAG.
 pub const EffectSummary = struct {
     const Id = enum(u32) { no = 0, yes = 1, _ };
+    // Only the fresh name is alpha-renamed. The selected callback is
+    // stable across calls and never grants execution by itself.
+    const FreshReceipt = struct { name: u32, worker: ?FunctionId = null };
     const Node = union(enum) {
         constant: bool,
         /// Fixed graph binding identity. Unlike a parameter, it is never
@@ -35,7 +39,7 @@ pub const EffectSummary = struct {
         /// opaque dependencies, the field has its own version and custody.
         projected: [2]Id,
         fresh: u32,
-        fresh_receipt: u32,
+        fresh_receipt: FreshReceipt,
         fresh_custody: u32,
         vacant_custody,
         absent_observation,
@@ -44,7 +48,8 @@ pub const EffectSummary = struct {
 
         fn identityName(node: *Node) ?*u32 {
             return switch (node.*) {
-                .fresh, .fresh_receipt, .fresh_custody => |*name| name,
+                .fresh, .fresh_custody => |*name| name,
+                .fresh_receipt => |*receipt| &receipt.name,
                 .dependent => |*selection| &selection.name,
                 else => null,
             };
@@ -666,7 +671,7 @@ pub const EffectSummary = struct {
             return self.freshIdentity(allocator, .fresh);
         }
 
-        fn freshIdentity(self: *Builder, allocator: std.mem.Allocator, comptime kind: enum { fresh, fresh_custody, fresh_receipt }) !Id {
+        fn freshIdentity(self: *Builder, allocator: std.mem.Allocator, comptime kind: enum { fresh, fresh_custody }) !Id {
             return self.intern(allocator, @unionInit(Node, @tagName(kind), try self.freshName()));
         }
 
@@ -1044,6 +1049,7 @@ pub const EffectSummary = struct {
             var copy: TermCopy = .{ .offset = @intCast(start - 2) };
             errdefer copy.deinit(allocator);
             const fresh_offset = self.next_fresh;
+            const issued = if (call) |context| try context.issuedReceipt(source) else null;
             try self.effect.nodes.ensureTotalCapacity(allocator, size);
             try self.uses.ensureTotalCapacity(allocator, size);
             try copy.translation.ensureTotalCapacity(allocator, source_count - 2);
@@ -1055,6 +1061,9 @@ pub const EffectSummary = struct {
                     }
                 }
                 var node = original;
+                if (issued) |receipt| {
+                    if (@intFromEnum(receipt.id) == index) node.fresh_receipt.worker = receipt.worker;
+                }
                 for (node.operands(), 0..) |maybe_producer, slot| {
                     if (maybe_producer) |producer|
                         node.operandPtr(@intCast(slot)).* = copy.root(producer);
@@ -1893,7 +1902,7 @@ pub const EffectSummary = struct {
                             if (!property.kind.isReceipt()) break :fresh try builder.fresh(allocator);
                             if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
                                 return builder.sealTerminal(allocator);
-                            break :fresh try builder.freshIdentity(allocator, .fresh_receipt);
+                            break :fresh try builder.intern(allocator, .{ .fresh_receipt = .{ .name = try builder.freshName() } });
                         },
                         .acquire_custody => try builder.freshIdentity(allocator, .fresh_custody),
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
@@ -1935,7 +1944,7 @@ pub const EffectSummary = struct {
                         .control = true,
                         .read = success,
                         .write = success,
-                        .value = try builder.freshIdentity(allocator, .fresh_receipt),
+                        .value = try builder.intern(allocator, .{ .fresh_receipt = .{ .name = try builder.freshName() } }),
                         .fallback = try builder.intern(allocator, .absent_receipt),
                     } });
                     try builder.write(allocator, port, property.kind, value);
@@ -2051,7 +2060,7 @@ pub const EffectSummary = struct {
     }
 
     pub fn composeBound(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, self.ports.len, null, &.{});
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, .{ .input_count = self.ports.len, .diagnostic = null });
     }
 
     pub const absent_input = std.math.maxInt(u32) - 4;
@@ -2060,10 +2069,12 @@ pub const EffectSummary = struct {
     pub const discarded_result = std.math.maxInt(u32) - 2;
 
     pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId) !EffectSummary {
-        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, input_count, receipt_vacancy, &.{});
+        return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, .{ .input_count = input_count, .diagnostic = receipt_vacancy });
     }
 
-    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, receipt_vacancy: ?DiagnosticId, origins: []const ?Property) !EffectSummary {
+    fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, call: CallBinding) !EffectSummary {
+        const input_count = call.input_count;
+        const origins = call.origins;
         if (prefix) |effect| {
             if (!sameInterface(effect.ports, ports)) return error.InvalidInterface;
         }
@@ -2071,6 +2082,7 @@ pub const EffectSummary = struct {
         const has_linear_results = for (self.ports[input_count..]) |property| {
             if (property.kind.isReceipt() or property.kind == .acquisition_origin) break true;
         } else false;
+        if (call.worker != null and !has_linear_results) return error.InvalidInterface;
         if (!has_linear_results and self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
@@ -2199,17 +2211,32 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_linear_results or origins.len != 0) .{
-            .input_count = input_count,
-            .diagnostic = receipt_vacancy,
-            .origins = origins,
-        } else null);
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_linear_results or origins.len != 0) call else null);
     }
 
     const CallBinding = struct {
+        worker: ?FunctionId = null,
         input_count: usize,
         diagnostic: ?DiagnosticId,
         origins: []const ?Property = &.{},
+
+        const Issued = struct { id: Id, worker: FunctionId };
+
+        // Bind exactly the primitive's result producer. All aliases of
+        // this term (including pending loans) see the same specialization.
+        fn issuedReceipt(self: CallBinding, source: *const EffectSummary) !?Issued {
+            const worker = self.worker orelse return null;
+            if (!source.has_normal_exit) return null;
+            var result: ?Issued = null;
+            for (source.ports[self.input_count..], self.input_count..) |property, port| {
+                if (property.kind != .execution_receipt) continue;
+                const id = source.outputs.items[port];
+                const term = source.nodes.items[@intFromEnum(id)];
+                if (result != null or term != .fresh_receipt or term.fresh_receipt.worker != null) return error.InvalidInterface;
+                result = .{ .id = id, .worker = worker };
+            }
+            return result orelse error.InvalidInterface;
+        }
 
         fn origin(self: CallBinding, port: usize) ?Property {
             return if (port < self.origins.len) self.origins[port] else null;
@@ -3454,7 +3481,8 @@ pub const EffectSummary = struct {
             .lifetime_root => |base| std.hash.autoHash(&hash, hashes[@intFromEnum(base)]),
             .input, .storage_identity => |port| std.hash.autoHash(&hash, port),
             // The exact comparison checks the identity relation.
-            .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
+            .fresh_receipt => |receipt| std.hash.autoHash(&hash, receipt.worker),
+            .fresh, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             .dependent, .restricted, .borrowed, .projected => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
@@ -3593,6 +3621,7 @@ pub const EffectSummary = struct {
     }
 
     pub const CallTransition = struct {
+        worker: ?FunctionId = null,
         staging: ?u32 = null,
         coordinates: []const u32,
         origins: []const ?Property,
@@ -3669,7 +3698,12 @@ pub const EffectSummary = struct {
                         slot.* = coordinates.get(.{ .region = temporary, .kind = output.kind }) orelse return error.InvalidInterface;
                 }
             }
-            var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, call.input_count, call.receipt_vacancy, if (has_symbolic) symbolic else &.{});
+            var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, .{
+                .input_count = call.input_count,
+                .diagnostic = call.receipt_vacancy,
+                .origins = if (has_symbolic) symbolic else &.{},
+                .worker = call.worker,
+            });
             defer bound.deinit(allocator);
             if (bound.has_normal_exit) if (displaced) |previous| {
                 const temporary = call.staging.?;
@@ -3958,7 +3992,8 @@ pub const EffectSummary = struct {
                 .input => |port| if (port != right.input) return false,
                 .lifetime_root => |base| try pending.append(allocator, .{ .left = base, .right = right.lifetime_root }),
                 .storage_identity => |port| if (port != right.storage_identity) return false,
-                .fresh, .fresh_receipt, .fresh_custody => {},
+                .fresh, .fresh_custody => {},
+                .fresh_receipt => |receipt| if (receipt.worker != right.fresh_receipt.worker) return false,
                 .dependent, .restricted, .borrowed, .projected => for (left.operands(), right.operands()) |a, b|
                     try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
@@ -4023,7 +4058,7 @@ pub const EffectSummary = struct {
         generation: struct { invocation: u64, name: u64 },
         acquisition_receipt: Receipt,
 
-        const Receipt = struct { invocation: u64, name: u64 };
+        const Receipt = struct { invocation: u64, name: u64, worker: ?FunctionId = null };
     };
 
     fn readEntry(input: anytype, port: u32, property: Property) Value {
@@ -4051,7 +4086,7 @@ pub const EffectSummary = struct {
             },
             .storage_identity => |port| .{ .reference_origin = mapping[port] },
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
-            .fresh_receipt => |name| .{ .acquisition_receipt = .{ .invocation = invocation, .name = name } },
+            .fresh_receipt => |receipt| .{ .acquisition_receipt = .{ .invocation = invocation, .name = receipt.name, .worker = receipt.worker } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
             .select => unreachable,
         };
@@ -4481,7 +4516,7 @@ pub const EffectSummary = struct {
         lifetime_root: Property,
         boolean: bool,
         fresh: u32,
-        fresh_receipt: u32,
+        fresh_receipt: FreshReceipt,
         fresh_custody: u32,
         vacant_custody,
         absent_observation,
@@ -10672,4 +10707,30 @@ test "compositional exclusive loan cannot escape a retired frame through its rec
     var published = try closed.projectBoundary(a, ports[0..1], 1, &.{});
     defer published.deinit(a);
     try std.testing.expect(published.effects.items[0].exitHasNoReceipt(0));
+}
+
+test "execution receipt keeps its worker across calls and cannot be retargeted" {
+    const allocator = std.testing.allocator;
+    const receipt: Property = .{ .region = 0, .kind = .execution_receipt };
+    const ports = [_]Property{receipt};
+    const diagnostic: DiagnosticId = @enumFromInt(0);
+    var instructions: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+        .operation = .{ .property = .{ .target = receipt, .action = .fresh } },
+        .diagnostic = diagnostic,
+    }} };
+    var template = try EffectSummary.publishInstructions(allocator, &ports, &instructions);
+    defer template.deinit(allocator);
+    var call: EffectSummary.CallBinding = .{ .input_count = 0, .diagnostic = diagnostic, .worker = @enumFromInt(1) };
+    var first = try template.composeBoundPorts(allocator, &ports, &.{0}, null, null, call);
+    defer first.deinit(allocator);
+    call.worker = @enumFromInt(2);
+    var second = try template.composeBoundPorts(allocator, &ports, &.{0}, null, null, call);
+    defer second.deinit(allocator);
+    try std.testing.expect(!try first.matchesContract(allocator, &second));
+    try std.testing.expectError(error.InvalidInterface, first.composeBoundPorts(allocator, &ports, &.{0}, null, null, call));
+    var forwarded = try first.composeCall(allocator, &ports, &.{0}, null, null, 0, diagnostic);
+    defer forwarded.deinit(allocator);
+    var output: [1]EffectSummary.Value = undefined;
+    try std.testing.expectEqual(.normal, try forwarded.executeChecked(allocator, &.{0}, &.{.absent_receipt}, &output, 1));
+    try std.testing.expectEqual(@as(FunctionId, @enumFromInt(1)), output[0].acquisition_receipt.worker.?);
 }
