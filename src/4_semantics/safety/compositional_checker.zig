@@ -93,7 +93,7 @@ pub const Checker = struct {
                 self.graph.declaration(failed.declaration).source;
             if (err == error.ConflictingReceiptBindings) {
                 const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "cannot bind one storage acquisition receipt to multiple linear inputs", .{});
+                try self.diagnostics.add(location, .semantic, "cannot bind one receipt to multiple linear inputs", .{});
                 return error.Reported;
             }
             if (err == error.UnpublishedStorageIdentity) {
@@ -231,7 +231,7 @@ pub const Checker = struct {
                             Reduced.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
                             Reduced.DiagnosticSite.slot_required_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires an available slot selection", .{}),
                             Reduced.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),
-                            Reduced.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding storage acquisition receipt", .{}),
+                            Reduced.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding receipt", .{}),
                             @import("relocation_semantics.zig").source_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate source is not fully initialized", .{}),
                             @import("relocation_semantics.zig").destination_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate destination is initialized", .{}),
                             Reduced.DiagnosticSite.separation_step => try self.diagnostics.add(location, .semantic, "operands alias the same storage", .{}),

@@ -1048,7 +1048,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_alias(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference)
         \\}
         }},
-        .diagnostic = .{ .origin = .bundled_core, .message = "cannot bind one storage acquisition receipt to multiple linear inputs" },
+        .diagnostic = .{ .origin = .bundled_core, .message = "cannot bind one receipt to multiple linear inputs" },
     });
     _ = try environment.check(.{
         .name = "retain",
@@ -1149,7 +1149,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_overwrite_receipt(.ffi = $&ffi)
         \\}
         }},
-        .diagnostic = .{ .origin = .bundled_core, .message = "cannot overwrite an outstanding storage acquisition receipt" },
+        .diagnostic = .{ .origin = .bundled_core, .message = "cannot overwrite an outstanding receipt" },
     });
 }
 
@@ -6853,11 +6853,15 @@ test "compositional worker handoff checks types before erasure without granting 
             \\    value: Int32 = 42
             \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
             \\}
+            \\Carrier := (.first: _ExecutionReceipt, .second: _ExecutionReceipt)
+            \\pack_access := (.a: _ExecutionReceipt, .b: _ExecutionReceipt) -> (.result: Carrier) { result = (.first = ~b, .second = ~a) }
+            \\relay_access := (.a: _ExecutionReceipt, .b: _ExecutionReceipt) -> (.result: Carrier) { result = pack_access(~a, ~b) }
             \\handoff_entry := () -> () {
             \\    entry := _TaskEntry(.function = handoff_worker)
             ,
             "\n    payload: " ++ input ++ " = 0\n",
-            "    receipt ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = &payload, .entry = entry)\n}\n",
+            "    receipt ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = &payload, .entry = entry)\n",
+            "    second ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = &payload, .entry = entry)\n    carrier ::= relay_access(~receipt, ~second)\n}\n",
         });
         defer a.free(source);
         file.code = source;
@@ -6866,6 +6870,46 @@ test "compositional worker handoff checks types before erasure without granting 
             .name = "worker_signature",
             .files = &.{.{ .path = "main.rg", .code = "main := () -> () { handoff_entry() }" }},
             .diagnostic = .{ .origin = .bundled_core, .message = if (index == 0) "worker input without a verified execution handoff" else "worker buffer types do not match the execution handoff" },
+            .check_graph = if (index != 0) null else struct {
+                fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                    const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                    var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                    defer publisher.deinit();
+                    for (graph.functions.items, 0..) |function, id| {
+                        if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relay_access")) continue;
+                        const flow = try publisher.inferFlow(@enumFromInt(id));
+                        var returned = false;
+                        for (flow.effects.effects.items) |*effect| {
+                            if (!effect.has_normal_exit) continue;
+                            returned = true;
+                            var transferred: usize = 0;
+                            for (flow.outputs, flow.inputs.len..) |port, i| {
+                                if (port.property.kind != .execution_receipt) continue;
+                                const source_port = effect.exitEntryCoordinate(i) orelse return error.MissingInputReceipt;
+                                const source_leaf = flow.inputs[source_port];
+                                try std.testing.expect(effect.exitHasNoReceipt(source_port));
+                                const name = graph.text(graph.binding(source_leaf.binding).name);
+                                try std.testing.expectEqualStrings(if (port.projections[0].field == 0) "b" else "a", name);
+                                transferred += 1;
+                            }
+                            try std.testing.expectEqual(2, transferred);
+                            // Rebinding both arguments to one receipt must fail
+                            // even when their enclosing owners stay distinct.
+                            const mapping = try std.testing.allocator.alloc(u32, effect.ports.len);
+                            defer std.testing.allocator.free(mapping);
+                            var first: ?u32 = null;
+                            for (mapping, 0..) |*slot, n| {
+                                slot.* = @intCast(n);
+                                if (n >= flow.inputs.len or flow.inputs[n].property.kind != .execution_receipt) continue;
+                                if (first) |shared| slot.* = shared else first = slot.*;
+                            }
+                            try std.testing.expectError(error.ConflictingReceiptBindings, effect.composeCall(std.testing.allocator, effect.ports, mapping, null, null, flow.inputs.len, null));
+                        }
+                        return std.testing.expect(returned);
+                    }
+                    return error.MissingRelay;
+                }
+            }.check,
         });
     }
 }

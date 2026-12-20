@@ -174,8 +174,19 @@ input and the presence and type of its output. The worker handoff test
 rejects same-width signedness substitutions on either side. An ordinary
 callback cannot supply this interface.
 
-This is a type check only. The existing worker entry rejection remains
-in force. The next step is to bind the actual snapshot, worker and
+The signature check grants no authority. The worker entry rejection
+remains in force.
+
+A by-value execution receipt now has a linear leaf in addition to
+custody. The selected primitive signature identifies its type. Packing
+and forwarding use the same move and vacancy rules as storage receipts.
+The worker handoff test inspects a helper that reverses two receipts
+through a call. Both sources must be empty and each field must retain
+the corresponding entry identity. Binding both inputs to one receipt
+fails independently of the owners. This tests the helper summary inside
+a rejected program. Borrowed receipt mutation and completion remain open.
+
+The next step is to bind the actual snapshot, worker and
 linear receipt together and keep that association through request moves.
 Check that a different request cannot reuse a matching signature as
 authorization. Discharge worker obligations before allowing withdrawal

@@ -4462,7 +4462,7 @@ pub const EffectSummary = struct {
         };
     }
 
-    fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
+    pub fn exitHasNoReceipt(self: *const EffectSummary, port: usize) bool {
         return self.has_normal_exit and self.ports[port].kind.isReceiptIdentity() and
             self.nodes.items[@intFromEnum(self.outputs.items[port])] == .absent_receipt;
     }
