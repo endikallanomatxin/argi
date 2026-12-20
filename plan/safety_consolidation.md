@@ -207,10 +207,15 @@ remains symbolic. The two-field test writes and reads the first capture,
 then checks that a read of the second still needs initialization, even
 on a branch ending in abort.
 
-This checks the callback against the generic handoff. Residual worker
-obligations currently cause rejection, even if a particular caller could
-prove them. Carry those requirements to the actual arguments, keeping
-the worker's post-state separate until completion. Prove that submission
+Direct occupancy predicates on captured entry cells now become ordinary
+requirements before the lend transition. A wrapper carries them to its
+caller with the worker diagnostic. The same summary accepts a vacant
+first capture written before use and rejects a vacant second capture
+read before initialization, even on a path that aborts. Derived checks,
+private buffer obligations and unresolved guards still fail closed.
+Worker writes do not reach the submitter through this projection.
+
+Next, prove that submission
 preserves the entry, snapshot and receipt together. A different request
 must not reuse a matching signature as authorization. The standalone
 callback entry stays blocked until that use is accounted for.

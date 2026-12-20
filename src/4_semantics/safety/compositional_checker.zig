@@ -165,15 +165,9 @@ pub const Checker = struct {
         const fields = graph.function(call.callee).input;
         const args = try Reduced.Publisher.selectedCallArguments(graph, call.input, fields);
         if (args.len != 2) return error.InvalidInterface;
-        const address = graph.node(args[1].value).content;
-        const target = if (address == .binding_use) blk: {
-            const binding = graph.binding(address.binding_use);
-            if (binding.mutability != .constant or binding.initialization == null)
-                return self.reject(node.source, "a retargetable worker entry");
-            break :blk graph.node(binding.initialization.?).content;
-        } else address;
-        if (target != .function_address) return self.reject(node.source, "an unresolved worker entry");
-        const publication = try self.infer(target.function_address);
+        const target = Reduced.Publisher.workerTarget(graph, args[1].value) catch
+            return self.reject(node.source, "an unresolved or retargetable worker entry");
+        const publication = try self.infer(target);
         const worker = publication.worker orelse
             return self.reject(node.source, "a worker without a typed input buffer");
         const input = graph.resolvedSemanticType(graph.fields.items[fields.start].ty) orelse return error.InvalidInterface;
@@ -193,7 +187,7 @@ pub const Checker = struct {
             return error.Reported;
         }
         const lend = try self.infer(call.callee);
-        const obligation = self.publisher.checkWorker(lend, publication) catch |err| switch (err) {
+        const obligation = self.publisher.checkWorker(lend, publication, null) catch |err| switch (err) {
             error.UnsupportedExecution => return self.reject(node.source, "these worker handoff obligations"),
             else => return err,
         };

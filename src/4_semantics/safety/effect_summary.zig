@@ -4737,16 +4737,20 @@ pub const EffectSummary = struct {
 
     pub const EntryRequirement = struct { property: Property, expected: bool };
 
+    pub fn entryRequirement(self: *const EffectSummary, check: Check) ?EntryRequirement {
+        if (check.origin == null or check.other != null or check.consumes) return null;
+        const operand = self.nodes.items[@intFromEnum(check.operand)];
+        if (operand != .input) return null;
+        return .{ .property = self.ports[operand.input], .expected = check.expected };
+    }
+
     /// Compare a legacy boundary's ordered requirements with the publication.
     /// A guard, derived predicate or generation check requires a richer boundary.
     pub fn matchesEntryRequirements(self: *const EffectSummary, expected: []const EntryRequirement) bool {
         if (self.checks.items.len != expected.len) return false;
         for (self.checks.items, expected) |check, requirement| {
-            if (check.origin == null or check.other != null or check.expected != requirement.expected)
-                return false;
-            const operand = self.nodes.items[@intFromEnum(check.operand)];
-            if (operand != .input or !std.meta.eql(self.ports[operand.input], requirement.property))
-                return false;
+            const actual = self.entryRequirement(check) orelse return false;
+            if (!std.meta.eql(actual, requirement)) return false;
         }
         return true;
     }

@@ -1248,6 +1248,16 @@ pub const ReducedRelocations = struct {
                                 if (result_index >= callee.results.len) return error.UnsupportedBody;
                                 break :blk callee.results[result_index];
                             } else null;
+                            var requirements: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer requirements.deinit(allocator);
+                            if (graph.function(invocation.callee).safety_primitive == .execution_lend) {
+                                if (arguments.len != 2) return error.InvalidInterface;
+                                const worker = try self.inferFlow(try workerTarget(graph, arguments[1].value));
+                                if (try self.checkWorker(callee, worker, .{
+                                    .operations = &requirements,
+                                    .diagnostics = .{ .sites = &sites, .source_sites = worker.diagnostic_sites, .call = call_site },
+                                }) != null) return error.UnsupportedExecution;
+                            }
                             var alternatives = callee.effects.effects.items;
                             var contracted: std.ArrayList(EffectSummary) = .empty;
                             defer {
@@ -1517,8 +1527,18 @@ pub const ReducedRelocations = struct {
                                     }
                                 }
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
+                                var effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve });
+                                errdefer effect.deinit(allocator);
+                                if (requirements.items.len != 0) {
+                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = requirements.items };
+                                    var entry = try effect.publishOnInterface(allocator, &stream);
+                                    defer entry.deinit(allocator);
+                                    const checked = try entry.then(allocator, &effect);
+                                    effect.deinit(allocator);
+                                    effect = checked;
+                                }
                                 row.transitions.appendAssumeCapacity(.{
-                                    .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
+                                    .effect = effect,
                                     .call_transition = call_transition,
                                     .target = edge.destination,
                                 });
@@ -2669,7 +2689,10 @@ pub const ReducedRelocations = struct {
         /// Evaluate the callback on a separate branch of the lend effect.
         /// Its private buffers are fresh. Captures instead use the packet's
         /// exact entry paths, including their original observation versions.
-        pub fn checkWorker(self: *Publisher, lend: *const FlowPublication, worker: *const FlowPublication) !?DiagnosticSite {
+        pub fn checkWorker(self: *Publisher, lend: *const FlowPublication, worker: *const FlowPublication, submit: ?struct {
+            operations: *std.ArrayList(effect_instruction.Instruction),
+            diagnostics: DiagnosticProjection,
+        }) !?DiagnosticSite {
             const allocator = self.allocator;
             if (worker.worker == null or worker.outputs.len != 0 or lend.effects.effects.items.len != 1)
                 return error.UnsupportedExecution;
@@ -2736,7 +2759,21 @@ pub const ReducedRelocations = struct {
                     const origin = check.origin orelse return error.UnsupportedExecution;
                     if (origin == Prior.origin) continue;
                     if (origin == mismatch) return error.UnsupportedExecution;
-                    return worker.diagnostic_sites[@intFromEnum(origin)];
+                    const failure = worker.diagnostic_sites[@intFromEnum(origin)];
+                    // Only direct predicates on shared entry cells can cross
+                    // this boundary. Private buffers and guards stay local.
+                    const requirement = bound.entryRequirement(check) orelse return failure;
+                    if (requirement.property.kind != .occupancy) return failure;
+                    for (lend.inputs) |input| {
+                        if (input.projections.len != 0 and std.meta.eql(input.property, requirement.property)) break;
+                    } else return failure;
+                    if (submit) |destination| {
+                        var diagnostics = destination.diagnostics;
+                        try destination.operations.append(allocator, .{
+                            .operation = .{ .property = .{ .target = requirement.property, .action = .{ .require = requirement.expected } } },
+                            .diagnostic = try DiagnosticProjection.resolve(&diagnostics, allocator, origin),
+                        });
+                    }
                 }
             }
             return null;
@@ -5531,6 +5568,17 @@ pub const ReducedRelocations = struct {
                 if (std.meta.eql(property, candidate)) return @intCast(index);
             }
             return error.UnsupportedBody;
+        }
+
+        pub fn workerTarget(graph: *const Graph.GlobalSemanticGraph, argument: Site) !Graph.GlobalFunctionId {
+            const address = graph.node(argument).content;
+            const target = if (address == .binding_use) blk: {
+                const binding = graph.binding(address.binding_use);
+                if (binding.mutability != .constant) return error.UnsupportedExecution;
+                break :blk graph.node(binding.initialization orelse return error.UnsupportedExecution).content;
+            } else address;
+            if (target != .function_address) return error.UnsupportedExecution;
+            return target.function_address;
         }
 
         pub fn selectedCallArguments(graph: *const Graph.GlobalSemanticGraph, input: Site, signature: Graph.FieldRange) ![]const Graph.ValueField {
