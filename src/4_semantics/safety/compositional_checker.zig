@@ -182,6 +182,8 @@ pub const Checker = struct {
                         const failure = site.operation orelse site.call;
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
                         switch (site.step) {
+                            Reduced.DiagnosticSite.output_vacancy_step => try self.diagnostics.add(location, .semantic, "task output is already initialized", .{}),
+                            Reduced.DiagnosticSite.output_required_step => try self.diagnostics.add(location, .semantic, "worker returns without initializing its output", .{}),
                             Reduced.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
                             Reduced.DiagnosticSite.slot_required_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires an available slot selection", .{}),
                             Reduced.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),

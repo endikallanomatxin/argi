@@ -31,6 +31,8 @@ pub const ReducedRelocations = struct {
         pub const write_backing_step = std.math.maxInt(u32) - 12;
         pub const choice_payload_step = std.math.maxInt(u32) - 13;
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
+        pub const output_vacancy_step = std.math.maxInt(u32) - 30;
+        pub const output_required_step = std.math.maxInt(u32) - 31;
         pub const execution_required_step = std.math.maxInt(u32) - 29;
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
@@ -344,7 +346,7 @@ pub const ReducedRelocations = struct {
 
             // The output belongs to the invocation, independently of the
             // input payload. All publication sites address the same slot.
-            if (output_type != null) {
+            const output_slot: ?Property = if (output_type != null) blk: {
                 if (ingress == null or input.len != 1) return error.UnsupportedExecution;
                 const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
                 next_region += 1;
@@ -352,7 +354,8 @@ pub const ReducedRelocations = struct {
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = input[0], .property = property });
                 }
-            }
+                break :blk .{ .region = region, .kind = .occupancy };
+            } else null;
 
             const value_inputs = if (ingress) |binding|
                 try std.mem.concat(paths.allocator(), Graph.GlobalBindingId, &.{ input, &.{binding} })
@@ -895,7 +898,7 @@ pub const ReducedRelocations = struct {
                 if (port.property.kind == .generation and try isAddressPort(graph, port))
                     try snapshots.checked_inputs.append(allocator, port.property.region);
             }
-            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1);
+            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1 + @as(usize, @intFromBool(output_slot != null)));
             defer allocator.free(edges);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
@@ -1758,19 +1761,19 @@ pub const ReducedRelocations = struct {
                                     if (primitive == .execution_input) {
                                         _ = try observeReference(allocator, graph, boundary.items, &snapshots, arguments[1].value, statement, &sites, &reads);
                                     } else {
-                                        if (node != .function_call or output_type == null) return error.UnsupportedExecution;
+                                        if (node != .function_call) return error.UnsupportedExecution;
                                         try self.lowerArgument(allocator, graph, arguments[1].value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
-                                        const slot = findValuePort(boundary.items, input[0], &.{}, .occupancy) orelse return error.InvalidInterface;
-                                        const region = slot.property.region;
+                                        const slot = output_slot orelse return error.InvalidInterface;
+                                        const region = slot.region;
                                         try requireObservationAccess(allocator, .{
                                             .region = region,
                                             .observation = .{ .region = region, .kind = .generation_snapshot },
                                         }, statement, .backing_write, &sites, &reads);
-                                        try appendAccessCheck(allocator, &sites, &reads, statement, semantics.destination_occupancy_step, .{
-                                            .target = slot.property,
+                                        try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.output_vacancy_step, .{
+                                            .target = slot,
                                             .action = .{ .require = false },
                                         });
-                                        try reads.append(allocator, booleanWrite(slot.property, true));
+                                        try reads.append(allocator, booleanWrite(slot, true));
                                     }
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                     continue;
@@ -2431,12 +2434,31 @@ pub const ReducedRelocations = struct {
                 try entry_operations.appendSlice(allocator, &startLexicalStorage(region, graph.binding(binding).mutability != .constant));
                 try entry_operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, true));
             }
+            // A normal exit joins fallthrough and explicit returns after cleanup.
+            // Check the contract on that edge so a divergent path retains its
+            // earlier violations without acquiring a publication obligation.
+            var post: [1]effect_instruction.Instruction = undefined;
+            var exit_edge: [1]EffectSummary.FlowEdge = undefined;
+            const exit = if (output_slot) |slot| blk: {
+                try appendAccessCheck(allocator, &sites, &entry_operations, null, DiagnosticSite.output_vacancy_step, .{
+                    .target = slot,
+                    .action = .{ .require = false },
+                });
+                post[0] = .{
+                    .operation = .{ .property = booleanCheck(slot.region, slot.kind) },
+                    .diagnostic = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.output_required_step),
+                };
+                const terminal = edges.len - 1;
+                exit_edge[0] = .{ .target = terminal, .accesses = &post };
+                edges[flow.normal_exit] = &exit_edge;
+                break :blk terminal;
+            } else flow.normal_exit;
             var entry_stream: effect_instruction.Instruction.Cursor = .{ .remaining = entry_operations.items };
             var entry_effect = try identity.publishOnInterface(allocator, &entry_stream);
             defer entry_effect.deinit(allocator);
             const entry = [_]EffectSummary.FlowEdge{.{ .effect = &entry_effect, .target = flow.entry }};
             edges[flow.blocks.len] = &entry;
-            var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.blocks.len, flow.normal_exit);
+            var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.blocks.len, exit);
             errdefer effects.deinit(allocator);
             // Owner arguments are transferred into the callee. A
             // published normal return must account for their disposal.

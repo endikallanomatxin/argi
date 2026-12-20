@@ -156,14 +156,18 @@ according to its ordinary lowering, requires the execution receipt, checks
 backing, generation, write access and vacancy, then sets occupancy.
 The worker test executes the inferred graph with distinct buffers and
 rejects a second write, stale generation, missing receipt, expired
-backing and denied write access. Output carrying dependencies or custody
+backing and denied write access. For workers declaring an output through the primitive, the graph requires
+vacancy at entry and occupancy on the common normal exit after cleanup.
+An early return that skips publication retains a failing obligation.
+An abort does not owe an output. Output carrying dependencies or custody
 remains unsupported.
 
 In the December 20 single-worker Debug rerun, concurrency 01 and 06X
 reach the unbound worker entry at `future.rg:22`. The other fourteen
 first results are unchanged. Neither case reaches the caller conflict.
-At submission, match the output type and prove the slot initialized on
-every normal return before allowing withdrawal after certified completion.
+At submission, require a matching typed output even if the worker has no
+publication sites. Discharge the worker obligations with the actual
+handoff before allowing withdrawal after certified completion.
 
 Publication retains a worker requirement. Ordinary calls and isolated
 entry checks cannot supply it. Binding at submission still needs to
