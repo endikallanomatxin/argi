@@ -49,6 +49,22 @@ a statically resolved call. It leaves dispatch through the public effect
 alone, hidden membership and pending loans open. Keep the two cleanup
 sites distinguishable when selection hides the other member.
 
+### Moving a subtree between known places
+
+Relocation and initialization of a vacant owner field use the same
+structural transfer. Each owned child moves its custody and changes
+the versions of the two places. Stored references carry their original
+observations. The transfer does not move the referents. The nested
+replacement test repeats the call in a loop and checks the surviving
+sibling, an old child view and expiration of the new referent separately.
+
+An opaque selection currently proves access to a slot for one operation.
+It cannot supply the source subtree for a later extraction. The missing
+relation is membership of the stored value in the retention domain,
+including its dependencies and outstanding custody. Repeated insertions
+must preserve prior members even when the selection handle is consumed.
+Do not infer that the domain is empty from one extraction.
+
 ## Next integration slice
 
 **A place keeps one current state across direct access, borrowing, calls

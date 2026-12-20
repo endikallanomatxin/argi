@@ -5409,6 +5409,59 @@ test "compositional replacement transports the new field observation inline and 
     }
 }
 
+test "compositional replacement moves nested custody and observations together" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Leaf := (.ptr: &Int32, .digit: Int32)
+        \\implement Deinit#(Leaf) (.deinit = (.self: $&Leaf) -> () {})
+        \\Item := (.child: Leaf)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {
+        \\    deinit(.self = $&self&.child)
+        \\})
+        \\Pair := (.left: Item, .right: Item)
+        \\renew := (.self: $&Pair, .fresh: &Int32) -> () {
+        \\    current ::= $&self&.left
+        \\    deinit(.self = current)
+        \\    current&= (.child = (.ptr = fresh, .digit = 42))
+        \\}
+        \\implement Deinit#(Pair) (.deinit = (.self: $&Pair) -> () {
+        \\    next :: Int32 = 42
+        \\    previous ::= &self&.left.child
+        \\    renew(.self = self, .fresh = &next)
+        \\    i :: Int32 = 0
+        \\    while i < 3 {
+        \\        renew(.self = self, .fresh = &next)
+        \\        i = i + 1
+        \\    }
+    ;
+    const suffix =
+        \\    if self&.left.child.ptr& != 42 { abort }
+        \\    if self&.right.child.ptr& != 1 { abort }
+        \\    deinit(.self = $&self&.left)
+        \\    deinit(.self = $&self&.right)
+        \\})
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    old :: Int32 = 1
+        \\    pair: Pair = (.left = (.child = (.ptr = &old, .digit = 1)), .right = (.child = (.ptr = &old, .digit = 1)))
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "nested_owner_transfer",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "nested_previous_generation",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    stale ::= previous&.digit\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+    _ = try environment.check(.{
+        .name = "nested_owner_expired",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    other :: Int32\n    relocate($&next, $&other)\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "compositional replacement renews only the selected field observation" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

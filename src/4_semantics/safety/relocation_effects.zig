@@ -1055,21 +1055,10 @@ pub const ReducedRelocations = struct {
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 } },
                             } } });
-                            // checkSelection proved the exact destination. Install
-                            // the prepared value's dependencies, never its referents.
-                            for (value_ports.items) |leaf| {
-                                if (leaf.binding != binding) continue;
-                                switch (leaf.property.kind) {
-                                    .occupancy, .custody, .value_occupied, .value_custody => if (leaf.projections.len != 0) return error.UnsupportedReplacement,
-                                    .generation_snapshot, .backing_valid => continue,
-                                    .reference_origin => {
-                                        const path = try std.mem.concat(edge_arena.allocator(), Projection, &.{ destination.projections, leaf.projections });
-                                        const target = findValuePort(boundary.items, destination.binding, path, .reference_origin) orelse return error.UnsupportedReplacement;
-                                        try transportObservation(allocator, target.property.region, .stored(leaf.property.region), prepared, &sites, &operations);
-                                    },
-                                    else => return error.UnsupportedReplacement,
-                                }
-                            }
+                            try moveContents(allocator, value_ports.items, binding, boundary.items, destination.binding, destination.projections, .{
+                                .source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
+                                .destination = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
+                            }, &operations);
                             try vacate(allocator, &operations, source[1]);
                             if (self.annotations) |annotations| try annotations.recordInitialization(allocator, write_site, true);
                         }
@@ -3103,30 +3092,59 @@ pub const ReducedRelocations = struct {
             const child = value_shape.projectedType(graph, graph.binding(source).ty, .dereference) orelse return error.UnsupportedProjection;
             const recipe = semantics.observedRelocation(regions, observations, value_shape.containsCustody(graph, child));
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
-            for (layout) |port| {
+            try moveContents(allocator, layout, source, layout, destination, &.{}, .{
+                .source = @enumFromInt(semantics.source_occupancy_step),
+                .destination = @enumFromInt(semantics.destination_occupancy_step),
+            }, operations);
+        }
+
+        // The enclosing move handles root occupancy, authority and generation.
+        // Transfer only the contents below it. A reference moves its snapshot,
+        // never the state of the storage it observes.
+        fn moveContents(
+            allocator: std.mem.Allocator,
+            inputs: []const FlowPublication.Port,
+            source: Graph.GlobalBindingId,
+            outputs: []const FlowPublication.Port,
+            destination: Graph.GlobalBindingId,
+            prefix: []const Projection,
+            diagnostics: struct { source: DiagnosticId, destination: DiagnosticId },
+            operations: *std.ArrayList(effect_instruction.Instruction),
+        ) !void {
+            var path: std.ArrayList(Projection) = .empty;
+            defer path.deinit(allocator);
+            try path.appendSlice(allocator, prefix);
+            for (inputs) |port| {
                 if (port.binding != source or port.projections.len == 0) continue;
-                if (port.stored_observation) {
-                    const target = findValuePort(layout, destination, port.projections, port.property.kind) orelse return error.UnsupportedProjection;
-                    try operations.appendSlice(allocator, &.{
-                        .{ .operation = .{ .property = .{ .target = target.property, .source = port.property, .action = .copy } } },
-                        .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_observation } } },
-                    });
-                    continue;
-                }
-                // The selected storage keeps its own state when the
-                // observation naming it moves between fields.
-                if (findValuePort(layout, source, port.projections, .reference_origin) != null) {
-                    if (try isAddressPort(graph, port)) return error.UnsupportedProjection;
-                    continue;
-                }
-                switch (port.property.kind) {
-                    .value_generation => try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .fresh } } }),
-                    .value_custody => {
-                        const target = findValuePort(layout, destination, port.projections, .value_custody) orelse return error.UnsupportedProjection;
+                path.shrinkRetainingCapacity(prefix.len);
+                try path.appendSlice(allocator, port.projections);
+                const property = port.property;
+                if (property.kind == .reference_origin) {
+                    const target = findValuePort(outputs, destination, path.items, .reference_origin) orelse return error.UnsupportedProjection;
+                    if (!target.stored_observation) return error.UnsupportedProjection;
+                    for (referencePorts(property.region)[0..2], referencePorts(target.property.region)[0..2]) |from, to| {
                         try operations.appendSlice(allocator, &.{
-                            .{ .operation = .{ .property = .{ .target = port.property, .action = .{ .require_available = true } } }, .diagnostic = @enumFromInt(semantics.source_occupancy_step) },
-                            .{ .operation = .{ .property = .{ .target = target.property, .source = port.property, .action = .move_linear } }, .diagnostic = @enumFromInt(semantics.destination_occupancy_step) },
+                            .{ .operation = .{ .property = .{ .target = to, .source = from, .action = .copy } } },
+                            .{ .operation = .{ .property = .{ .target = from, .action = .clear_observation } } },
                         });
+                    }
+                    continue;
+                }
+                switch (property.kind) {
+                    // Versions belong to places. They change with the custody
+                    // transfer even when private versions have no public port.
+                    .value_generation => continue,
+                    .value_custody => {
+                        const target = findValuePort(outputs, destination, path.items, .value_custody) orelse return error.UnsupportedProjection;
+                        try operations.appendSlice(allocator, &.{
+                            .{ .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } }, .diagnostic = diagnostics.source },
+                            .{ .operation = .{ .property = .{ .target = target.property, .source = property, .action = .move_linear } }, .diagnostic = diagnostics.destination },
+                            .{ .operation = .{ .property = .{ .target = fieldVersion(property.region), .action = .fresh } } },
+                            .{ .operation = .{ .property = .{ .target = fieldVersion(target.property.region), .action = .fresh } } },
+                        });
+                    },
+                    .generation_snapshot, .backing_valid, .generation, .authority, .read_authority, .occupancy, .custody => {
+                        if (findValuePort(inputs, source, port.projections, .reference_origin) == null) return error.UnsupportedProjection;
                     },
                     else => return error.UnsupportedProjection,
                 }
