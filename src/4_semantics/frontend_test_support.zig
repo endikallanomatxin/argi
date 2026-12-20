@@ -833,6 +833,13 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    _require_storage_capability(.address = address) -- The receipt was moved into owner.
         \\    abort
         \\}
+        \\test_duplicate_pack := (.ffi: $&ForeignFunctionInterface) -> () {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { return }
+        \\    first: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
+        \\    second: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8) -- Duplicate pack.
+        \\    abort
+        \\}
         \\test_overwrite_receipt := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
@@ -1140,6 +1147,16 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\}
         }},
         .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "_require_storage_capability(.address = address) -- The receipt was moved into owner." },
+    });
+    _ = try environment.check(.{
+        .name = "duplicate_pack",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    test_duplicate_pack(.ffi = $&ffi)
+        \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "(._address = address, ._size = 8, ._alignment = 8) -- Duplicate pack." },
     });
     _ = try environment.check(.{
         .name = "overwrite_live_receipt",

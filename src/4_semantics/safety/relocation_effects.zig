@@ -565,8 +565,9 @@ pub const ReducedRelocations = struct {
             }
             // The producer can assign into a local declared before a
             // branch. Its outcome and receipt follow the destination slot.
-            var acquisition_sources: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure) = .empty;
-            defer acquisition_sources.deinit(allocator);
+            const first_leaf = value_ports.items.len;
+            var acquisitions: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition) = .empty;
+            defer acquisitions.deinit(allocator);
             for (flow.blocks) |block| {
                 const write = block.bindingWrite(graph) orelse continue;
                 const binding = write.binding;
@@ -589,14 +590,27 @@ pub const ReducedRelocations = struct {
                     }
                 }
                 const producer = nativeAcquisition(graph, value) orelse continue;
-                const entry = try acquisition_sources.getOrPut(allocator, binding);
-                if (entry.found_existing and entry.value_ptr.* != producer.failure) return error.UnsupportedAcquisition;
-                entry.value_ptr.* = producer.failure;
+                const entry = try acquisitions.getOrPut(allocator, binding);
+                if (entry.found_existing) {
+                    if (entry.value_ptr.failure != producer.failure) return error.UnsupportedAcquisition;
+                    continue;
+                }
+                // A native producer seeds the same structural worklist as a
+                // returned capability. Only the outcome belongs to the producer.
+                if (std.mem.indexOfScalar(Graph.GlobalBindingId, results, binding) != null or
+                    std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null or
+                    (uses.get(binding) orelse Uses{}).address != .none) return error.UnsupportedAcquisition;
+                try appendReceiptPort(.acquisition_receipt, allocator, paths.allocator(), binding, &.{}, &next_region, &ports, &value_ports);
+                const receipt = (findValuePort(value_ports.items, binding, &.{}, .acquisition_receipt) orelse return error.InvalidInterface).property;
+                entry.value_ptr.* = .{
+                    .outcome = .{ .region = receipt.region, .kind = .local_control },
+                    .receipt = receipt,
+                    .failure = producer.failure,
+                };
             }
             // Discover linear paths before freezing the result boundary. A
             // typed move substitutes a path prefix and preserves the suffix.
             // Every derived path is a subobject of a finite by-value type.
-            const first_leaf = value_ports.items.len;
             var routes: std.ArrayList(ValueRoute) = .empty;
             defer routes.deinit(allocator);
             for (flow.blocks) |block| {
@@ -621,7 +635,7 @@ pub const ReducedRelocations = struct {
                 if (!value_shape.transport(graph, graph.binding(binding).ty).movesOwner()) continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
-                try discoverReceiptLeaves(graph, allocator, paths.allocator(), &acquisition_sources, value, binding, &path, &routes, &next_region, &ports, &value_ports);
+                try discoverValueRoutes(graph, allocator, paths.allocator(), value, binding, &path, &routes);
                 try self.appendCallReceiptPorts(&snapshots, paths.allocator(), value, binding, &next_region, &ports, &value_ports);
             }
             // Appended ports form the worklist. Copy the port before growing
@@ -706,8 +720,9 @@ pub const ReducedRelocations = struct {
                 try appendStoragePorts(allocator, &ports, region);
                 try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
             }
-            var acquisitions: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition) = .empty;
-            defer acquisitions.deinit(allocator);
+
+            var producers = acquisitions.valueIterator();
+            while (producers.next()) |producer| try ports.append(allocator, producer.outcome);
             var captured_results: std.AutoHashMapUnmanaged(Site, u32) = .empty;
             defer captured_results.deinit(allocator);
             for (flow.blocks) |block| {
@@ -770,21 +785,6 @@ pub const ReducedRelocations = struct {
                         }
                     }
                     continue;
-                }
-                if (acquisition_sources.get(node.binding_declaration)) |failure| {
-                    const local = node.binding_declaration;
-                    if (use.address != .none) return error.UnsupportedAcquisition;
-                    if (!acquisitions.contains(local)) {
-                        const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
-                        next_region += 1;
-                        const acquisition: Acquisition = .{
-                            .outcome = .{ .region = region, .kind = .local_control },
-                            .receipt = .{ .region = region, .kind = .acquisition_receipt },
-                            .failure = failure,
-                        };
-                        try acquisitions.put(allocator, local, acquisition);
-                        try ports.appendSlice(allocator, &.{ acquisition.outcome, acquisition.receipt });
-                    }
                 }
                 const initializer = if (block.bindingWrite(graph)) |write| write.value else null;
                 if (snapshots.coordinates.get(node.binding_declaration)) |slot| {
@@ -1353,7 +1353,7 @@ pub const ReducedRelocations = struct {
                                     slot.* = EffectSummary.absent_input;
                                     continue;
                                 }
-                                if (formal.property.kind == .value_custody or formal.property.kind == .value_generation or formal.property.kind == .value_occupied or formal.property.kind == .execution_receipt) {
+                                if (formal.property.kind == .value_custody or formal.property.kind == .value_generation or formal.property.kind == .value_occupied) {
                                     const through = formal.projections.len != 0 and formal.projections[0] == .dereference;
                                     const local = if (through) ownerBorrow(graph, &snapshots, boundary.items, argument) else null;
                                     const binding = if (local) |owner| @as(Graph.GlobalBindingId, @enumFromInt(Property.lexicalOrdinal(owner.region))) else if (through) try relocation.forwardedBinding(graph, argument) else try moveBinding(graph, argument);
@@ -1368,11 +1368,10 @@ pub const ReducedRelocations = struct {
                                         return error.UnsupportedBody;
                                     continue;
                                 }
-                                if (formal.property.kind == .acquisition_receipt) {
-                                    const actual = try resolveCapability(graph, allocator, argument, formal.projections, &acquisitions, boundary.items, value_ports.items);
-                                    slot.* = for (ports.items, 0..) |property, coordinate| {
-                                        if (std.meta.eql(property, actual)) break @intCast(coordinate);
-                                    } else return error.InvalidInterface;
+                                if (formal.property.kind.isReceipt()) {
+                                    const source: ValueSource = .{ .site = argument, .path = formal.projections };
+                                    const actual = try source.property(allocator, graph, boundary.items, value_ports.items, formal.property.kind);
+                                    slot.* = try propertyCoordinate(ports.items, actual);
                                     continue;
                                 }
                                 if (formal.property.kind != .control) {
@@ -1482,7 +1481,7 @@ pub const ReducedRelocations = struct {
                             if (result.path.len != 0) {
                                 // Only normal returns finish the surrounding constructor.
                                 // The call has already populated the selected subtree.
-                                try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, write.?.binding orelse return error.InvalidInterface, site, .{ .destination = result.path }, &sites, &close_borrows);
+                                try self.transferValue(allocator, graph, boundary.items, &snapshots, write.?.binding orelse return error.InvalidInterface, site, .{ .destination = result.path }, &sites, &close_borrows);
                             }
                             if (close_borrows.items.len != 0) {
                                 try close_borrows.appendSlice(allocator, continuation);
@@ -1960,7 +1959,8 @@ pub const ReducedRelocations = struct {
                                     if (payload_result) |target| try reads.append(allocator, booleanWrite(target, true));
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
-                                        const receipt = try resolveCapability(graph, allocator, demand, &.{}, &acquisitions, boundary.items, value_ports.items);
+                                        const source: ValueSource = .{ .site = demand, .path = &.{} };
+                                        const receipt = try source.property(allocator, graph, boundary.items, value_ports.items, .acquisition_receipt);
                                         if (fresh) {
                                             const site = if (write) |update| callProjection(graph, update.operand).site else statement;
                                             const region = try privateBacking(graph, site);
@@ -2055,7 +2055,7 @@ pub const ReducedRelocations = struct {
                                         .target = occupied,
                                         .action = .{ .require = false },
                                     });
-                                    try self.evaluateOwner(allocator, graph, update.operand, binding, input, boundary.items, &snapshots, &acquisitions, &locals, ports.items, &sites, &operations);
+                                    try self.evaluateOwner(allocator, graph, update.operand, binding, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     try operations.append(allocator, booleanWrite(occupied, true));
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
                                     continue;
@@ -2095,7 +2095,7 @@ pub const ReducedRelocations = struct {
                                             try transportObservation(allocator, leaf.property.region, reference, update.operand, &sites, &operations);
                                         } else {
                                             const first = operations.items.len;
-                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, source, .whole, &sites, &operations);
+                                            try self.transferValue(allocator, graph, boundary.items, &snapshots, binding, source, .whole, &sites, &operations);
                                             if (graph.node(statement).content == .assignment) {
                                                 for (operations.items[first..]) |*instruction| {
                                                     if (instruction.operation == .property and instruction.operation.property.target.kind.isReceipt())
@@ -2437,7 +2437,7 @@ pub const ReducedRelocations = struct {
                                     if (property) |guard| try operations.append(allocator, guardInstruction(guard, tag));
                                     if (value_shape.transport(graph, payload_ty).carriesState()) {
                                         if (active == null or variantCount(graph, payload_ty) != 0) return error.UnsupportedBody;
-                                        try self.transferValue(allocator, graph, boundary.items, &snapshots, &acquisitions, binding, selection.expression, .{ .source = &.{.{ .variant = variant }} }, &sites, &operations);
+                                        try self.transferValue(allocator, graph, boundary.items, &snapshots, binding, selection.expression, .{ .source = &.{.{ .variant = variant }} }, &sites, &operations);
                                     } else {
                                         if (valueFact(graph, payload_ty) != .initialization) return error.UnsupportedBody;
                                         try operations.append(allocator, booleanWrite(ports.items[target], true));
@@ -3413,7 +3413,6 @@ pub const ReducedRelocations = struct {
             inputs: []const Graph.GlobalBindingId,
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
-            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
             sites: *Sites,
@@ -3469,7 +3468,7 @@ pub const ReducedRelocations = struct {
                 }
                 try self.lowerArgument(allocator, graph, value, inputs, boundary, snapshots, locals, ports, sites, operations);
             }
-            try self.transferValue(allocator, graph, boundary, snapshots, acquisitions, destination, root, .whole, sites, operations);
+            try self.transferValue(allocator, graph, boundary, snapshots, destination, root, .whole, sites, operations);
             try operations.appendSlice(allocator, postconditions.items);
         }
 
@@ -3915,30 +3914,22 @@ pub const ReducedRelocations = struct {
             destination: []const Projection = &.{},
         };
 
-        fn discoverReceiptLeaves(
+        fn discoverValueRoutes(
             graph: *const Graph.GlobalSemanticGraph,
             allocator: std.mem.Allocator,
             paths: std.mem.Allocator,
-            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, AcquisitionFailure),
             value: Site,
             binding: Graph.GlobalBindingId,
             path: *std.ArrayList(Projection),
             routes: *std.ArrayList(ValueRoute),
-            next_region: *usize,
-            ports: *std.ArrayList(Property),
-            values: *std.ArrayList(FlowPublication.Port),
         ) anyerror!void {
             const node = graph.node(value);
             switch (node.content) {
-                .move_value => try routes.append(allocator, .{
-                    .from = moveBinding(graph, value) catch return,
+                .move_value, .binding_use => try routes.append(allocator, .{
+                    .from = if (node.content == .binding_use) node.content.binding_use else moveBinding(graph, value) catch return,
                     .to = binding,
                     .destination = try paths.dupe(Projection, path.items),
                 }),
-                .binding_use => |source| {
-                    if (acquisitions.contains(source))
-                        try appendReceiptPort(.acquisition_receipt, allocator, paths, binding, path.items, next_region, ports, values);
-                },
                 .struct_value_literal => {
                     const ty = node.ty orelse return;
                     const shape = value_shape.describe(graph, ty);
@@ -3948,14 +3939,14 @@ pub const ReducedRelocations = struct {
                         const child = literalField(graph, value, projection) catch continue;
                         try path.append(allocator, projection);
                         defer _ = path.pop();
-                        try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, routes, next_region, ports, values);
+                        try discoverValueRoutes(graph, allocator, paths, child, binding, path, routes);
                     }
                 },
                 .choice_literal => |choice| {
                     const child = choice.payload orelse return;
                     try path.append(allocator, .{ .variant = try literalVariant(graph, value) });
                     defer _ = path.pop();
-                    try discoverReceiptLeaves(graph, allocator, paths, acquisitions, child, binding, path, routes, next_region, ports, values);
+                    try discoverValueRoutes(graph, allocator, paths, child, binding, path, routes);
                 },
                 else => {},
             }
@@ -4037,8 +4028,9 @@ pub const ReducedRelocations = struct {
                 var fields: std.ArrayList(Projection) = .empty;
                 defer fields.deinit(allocator);
                 const path = if (kind.isCustody()) custodyPath(source.path) else source.path;
-                const binding = try structuralPlace(graph, allocator, source.site, path, &fields) orelse return error.UnsupportedBody;
-                const port = findValuePort(values, binding, fields.items, kind.valueKind()) orelse findValuePort(boundary, binding, fields.items, kind.valueKind()) orelse return error.UnsupportedBody;
+                const unsupported = if (kind == .acquisition_receipt) error.UnsupportedAcquisition else error.UnsupportedBody;
+                const binding = try structuralPlace(graph, allocator, source.site, path, &fields) orelse return unsupported;
+                const port = findValuePort(values, binding, fields.items, kind.valueKind()) orelse findValuePort(boundary, binding, fields.items, kind.valueKind()) orelse return unsupported;
                 return port.property;
             }
         };
@@ -4056,7 +4048,6 @@ pub const ReducedRelocations = struct {
             graph: *const Graph.GlobalSemanticGraph,
             boundary: []const FlowPublication.Port,
             snapshots: *const Snapshots,
-            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
             binding: Graph.GlobalBindingId,
             root: Site,
             route: TransferProjection,
@@ -4124,16 +4115,15 @@ pub const ReducedRelocations = struct {
                     },
                     .acquisition_receipt, .execution_receipt => {
                         const receipt: ?Property = if (source) |src| receipt: {
-                            if (target.kind == .acquisition_receipt and node.? == .binding_use and src.path.len == 0) {
-                                if (acquisitions.get(node.?.binding_use)) |acquisition| {
-                                    try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_required_step, .{
-                                        .target = acquisition.receipt,
-                                        .action = .{ .require_available = true },
-                                    });
-                                    break :receipt acquisition.receipt;
-                                }
-                            }
-                            break :receipt try src.property(allocator, graph, boundary, values, target.kind);
+                            const origin = try src.property(allocator, graph, boundary, values, target.kind);
+                            // Packing a bare address must present a live receipt.
+                            // Moving an aggregate may transport inactive leaves.
+                            if (target.kind == .acquisition_receipt and node.? == .binding_use and src.path.len == 0)
+                                try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_required_step, .{
+                                    .target = origin,
+                                    .action = .{ .require_available = true },
+                                });
+                            break :receipt origin;
                         } else null;
                         try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_vacancy_step, .{
                             .target = target,
@@ -5151,26 +5141,6 @@ pub const ReducedRelocations = struct {
                 },
                 else => return null,
             };
-        }
-
-        fn resolveCapability(
-            graph: *const Graph.GlobalSemanticGraph,
-            allocator: std.mem.Allocator,
-            operand: Site,
-            suffix: []const Projection,
-            acquisitions: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition),
-            inputs: []const FlowPublication.Port,
-            values: []const FlowPublication.Port,
-        ) !Property {
-            var path: std.ArrayList(Projection) = .empty;
-            defer path.deinit(allocator);
-            const binding = (try structuralPlace(graph, allocator, operand, suffix, &path)) orelse return error.UnsupportedAcquisition;
-            if (path.items.len == 0) {
-                if (acquisitions.get(binding)) |acquisition| return acquisition.receipt;
-            }
-            const port = findValuePort(values, binding, path.items, .acquisition_receipt) orelse
-                findValuePort(inputs, binding, path.items, .acquisition_receipt) orelse return error.UnsupportedAcquisition;
-            return port.property;
         }
 
         const AcquisitionFailure = @import("../primitives/schema.zig").AcquisitionFailure;

@@ -449,6 +449,13 @@ to any payload with custody or retained dependencies.
 * Keep the acquisition success test tied to the native provider's failure
   sentinel. The receipt belongs to that acquisition. An integer comparison
   on an unrelated address cannot authorize establishment.
+  The native producer seeds a private receipt leaf at the address slot.
+  Packing, forwarding and extraction follow structural paths. Acquisition
+  and execution receipts share operand resolution and linear moves, while
+  their issuance and discharge remain distinct. The deferred acquisition
+  test rejects packing one address into a second owner even before abort.
+  This finite worklist discovers paths in by-value types only. It does
+  not bound the number of owners retained in an opaque region.
 * Trust opaque traversal locally for the selected slot's occupancy and
   separation. The active transfer path covers plain payloads. Extending it
   to owners requires preserving their obligations across partial transfers
