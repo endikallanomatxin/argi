@@ -92,10 +92,22 @@ live receipt and both grants suspended. It changes neither occupancy nor
 generation. A pending place cannot be projected out of a retiring frame,
 even when the receipt remains visible.
 
-These are graph rules only. The frontend must still resolve and validate
-the entire captured footprint, including overlapping projections, before
-lending. A private temporary opened for a by-value argument still assumes
-exclusive access. Connect restoration only to a certified completion
+The frontend publishes a typed lend effect and composes it at ordinary
+call boundaries. The packet must remain readable for the synchronous
+copy. Each unconditional mutable reference to plain storage supplies an
+observed generation and two grants. One fresh receipt suspends the grants
+and identifies the pending execution on each selected place. The
+`compositional worker lend` test inspects a real Argi wrapper and executes
+its summary on two captures. It checks preserved occupancy and generations,
+the common token, revoked access, missing authority, stale observations,
+an existing loan and late aliasing.
+
+This first protocol requires separation between the packet and loans and
+among exclusive loans. Pairwise obligations cost quadratic space in the
+number of captured references. Coalescing identical loans for a single
+worker still needs a proof that their uses are compatible. Shared,
+conditional and indexed captures remain unsupported. A private temporary
+opened for a by-value argument still assumes exclusive access. Connect restoration only to a certified completion
 or a failed submission that never handed off its inputs. The native
 adapter in `core/memory/execution_access.rg` checks the accepted handle
 and performs the join. Receipt equality alone cannot certify that event.
@@ -186,8 +198,9 @@ the corresponding entry identity. Binding both inputs to one receipt
 fails independently of the owners. This tests the helper summary inside
 a rejected program. Borrowed receipt mutation and completion remain open.
 
-The next step is to bind the actual snapshot, worker and
-linear receipt together and keep that association through request moves.
+The lend summary binds the captured places to a receipt. The next step
+is to instantiate the worker on that same snapshot and prove that the
+request preserves the entry and receipt together through submission.
 Check that a different request cannot reuse a matching signature as
 authorization. Discharge worker obligations before allowing withdrawal
 after certified completion.

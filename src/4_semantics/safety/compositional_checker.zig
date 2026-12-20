@@ -191,6 +191,7 @@ pub const Checker = struct {
             try self.diagnostics.add(location, .semantic, "worker buffer types do not match the execution handoff", .{});
             return error.Reported;
         }
+        _ = try self.infer(call.callee);
     }
 
     fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: enum { sequential, isolated }) !void {

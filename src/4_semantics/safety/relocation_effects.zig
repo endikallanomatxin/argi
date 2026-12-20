@@ -256,6 +256,63 @@ pub const ReducedRelocations = struct {
             var paths: std.heap.ArenaAllocator = .init(allocator);
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
+            if (signature.safety_primitive == .execution_lend) {
+                if (input.len != 2 or storage_formals.items.len != 1 or results.len != 1) return error.InvalidInterface;
+                const payload = value_shape.describe(graph, graph.binding(input[0]).ty).reference.child;
+                try appendValuePorts(graph, allocator, paths.allocator(), input[0], payload, &next_region, &ports, &boundary, .lend);
+                var sites: Sites = .empty;
+                defer sites.deinit(allocator);
+                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                defer operations.deinit(allocator);
+                // The native copy reads the packet synchronously. Only its
+                // captured places remain lent after submission.
+                const packet: ReferenceOperand = .{ .region = 0, .observation = .{ .region = 0, .kind = .generation_snapshot } };
+                try requireLiveObservation(allocator, packet, null, &sites, &operations);
+                try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(0, .occupancy));
+                try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_authority_step, booleanCheck(0, .read_authority));
+                const count = boundary.items.len;
+                for (0..count) |i| {
+                    const leaf = boundary.items[i];
+                    if (leaf.property.kind != .generation or leaf.projections.len == 0) continue;
+                    const region = leaf.property.region;
+                    try requireLiveObservation(allocator, .{ .region = region, .observation = .{ .region = region, .kind = .generation_snapshot } }, null, &sites, &operations);
+                    // The submitter can still copy the packet. Its bytes and
+                    // each exclusive loan must be disjoint during that copy.
+                    for (boundary.items[0..i]) |prior| {
+                        if (prior.property.kind != .generation) continue;
+                        try operations.append(allocator, .{
+                            .operation = .{ .require_separation = .{ .relation = .overlap, .operands = .{ prior.property, leaf.property } } },
+                            .diagnostic = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step),
+                        });
+                    }
+                    const pending: Property = .{ .region = region, .kind = .pending_execution };
+                    try ports.append(allocator, pending);
+                    try boundary.append(allocator, .{ .binding = leaf.binding, .projections = leaf.projections, .property = pending });
+                }
+                var outputs: std.ArrayList(FlowPublication.Port) = .empty;
+                defer outputs.deinit(allocator);
+                try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
+                const denied = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_required_step);
+                const receipt = findValuePort(outputs.items, results[0], &.{}, .execution_receipt) orelse return error.InvalidInterface;
+                // Result slots start vacant. Binding the call checks the actual destination.
+                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .clear_receipt } } });
+                for (outputs.items) |port| {
+                    const action: effect_instruction.Action = switch (port.property.kind) {
+                        .value_occupied => .{ .set = true },
+                        .value_custody => .acquire_custody,
+                        .execution_receipt => .fresh,
+                        else => return error.InvalidInterface,
+                    };
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
+                }
+                for (boundary.items[count..]) |pending|
+                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.exclusiveLoan(pending.property.region, receipt.property, .lend, denied));
+                const inputs = try boundary.toOwnedSlice(allocator);
+                errdefer allocator.free(inputs);
+                const published = try outputs.toOwnedSlice(allocator);
+                errdefer allocator.free(published);
+                return publishInstructions(allocator, ports.items, inputs, results, published, paths, sites.keys(), operations.items);
+            }
             if (signature.safety_primitive == .relocate) {
                 if (input.len != 2 or storage_formals.items.len != 2 or results.len != 0) return error.InvalidInterface;
                 for (input) |binding| {
@@ -397,7 +454,7 @@ pub const ReducedRelocations = struct {
                 const callee = graph.function(call.callee);
                 const transfer = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
                 const demand = transfer.requires_storage_input orelse transfer.consumes_storage_input;
-                if (demand == null and callee.safety_primitive != .none) continue;
+                if (demand == null and callee.safety_primitive != .none and callee.safety_primitive != .execution_lend) continue;
                 const arguments = selectedCallArguments(graph, call.input, callee.input) catch continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
@@ -418,15 +475,27 @@ pub const ReducedRelocations = struct {
                     // Pull only demanded linear leaves through the actual argument.
                     // A plain scalar copy does not itself mint a receipt.
                     const ty = graph.node(argument.value).ty orelse continue;
-                    if (value_shape.describe(graph, ty) == .reference) continue;
+                    const indirect = value_shape.describe(graph, ty) == .reference;
+                    if (indirect and !traversed.contains(binding)) continue;
                     if (publication == null) publication = try self.discoverFlow(call.callee) orelse break;
                     const prefix = path.items.len;
                     for (publication.?.inputs) |formal| {
-                        if (formal.property.kind != .acquisition_receipt) continue;
+                        const kind = formal.property.kind;
+                        if (kind != (if (indirect) Property.Kind.pending_execution else Property.Kind.acquisition_receipt)) continue;
                         if (!std.mem.eql(u8, graph.text(graph.binding(formal.binding).name), graph.text(argument.name))) continue;
                         path.shrinkRetainingCapacity(prefix);
                         try path.appendSlice(allocator, formal.projections);
-                        try appendReceiptPort(.acquisition_receipt, allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
+                        if (!indirect) {
+                            try appendReceiptPort(.acquisition_receipt, allocator, paths.allocator(), binding, path.items, &next_region, &ports, &boundary);
+                            continue;
+                        }
+                        // A pending loan follows the referent, never the slot
+                        // holding its address or the receipt owner.
+                        if (findValuePort(boundary.items, binding, path.items, kind) != null) continue;
+                        const place = findValuePort(boundary.items, binding, path.items, .generation) orelse return error.UnsupportedExecution;
+                        const pending: Property = .{ .region = place.property.region, .kind = kind };
+                        try ports.append(allocator, pending);
+                        try boundary.append(allocator, .{ .binding = binding, .projections = place.projections, .property = pending });
                     }
                 }
             }
@@ -2820,7 +2889,7 @@ pub const ReducedRelocations = struct {
 
         // A contents boundary transports a borrowed value without
         // traversing the references stored inside it.
-        const ReferenceBoundary = union(enum) { input, through: usize, contents, result, local: enum { stable, movable } };
+        const ReferenceBoundary = union(enum) { input, through: usize, contents, lend, result, local: enum { stable, movable } };
 
         fn ownerRecordLiteral(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
             const literal = graph.node(initializer).content;
@@ -3041,13 +3110,13 @@ pub const ReducedRelocations = struct {
                 owned_field: bool = false,
 
                 fn borrowed(self: @This()) bool {
-                    return self.side == .through or self.side == .contents;
+                    return self.side == .through or self.side == .contents or self.side == .lend;
                 }
 
                 fn project(self: @This(), path: []const Projection) ![]const Projection {
                     const depth: usize = switch (self.side) {
                         .input, .result, .local => 0,
-                        .contents => 1,
+                        .contents, .lend => 1,
                         .through => |count| count,
                     };
                     const projections = try self.paths.alloc(Projection, path.len + depth);
@@ -3058,6 +3127,17 @@ pub const ReducedRelocations = struct {
 
                 pub fn visit(self: *@This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     const leaf = value_shape.Value.fromType(self.graph, leaf_ty);
+                    if (self.side == .lend) {
+                        // Only unconditional exclusive leaves have a restoration
+                        // rule. Plain subtrees need no individual coordinates.
+                        if (shape == .reference) {
+                            if (shape.reference.mutability != .read_write or !value_shape.isPlainExecutionStorage(self.graph, shape.reference.child))
+                                return error.UnsupportedExecution;
+                        } else if (shape == .record and !leaf.carries_address and value_shape.independentFields(self.graph, leaf_ty)) {
+                            if (@import("../global/types.zig").hasDestructor(self.graph, leaf_ty)) return error.UnsupportedExecution;
+                            return true;
+                        } else if (value_shape.isPlainExecutionStorage(self.graph, leaf_ty)) return false else return error.UnsupportedExecution;
+                    }
                     // A borrowed layout currently names independent fields.
                     // Never collapse indexed or conditional child custody
                     // into an unconditional token on the enclosing place.
@@ -4904,7 +4984,7 @@ pub const ReducedRelocations = struct {
         fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, formals: []const Graph.GlobalBindingId, traversed: *std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
             if (target) |id| {
                 const function = graph.function(id);
-                if (function.safety_primitive != .relocate and (function.safety_primitive != .none or function.body == null)) return;
+                if (function.safety_primitive != .relocate and function.safety_primitive != .execution_lend and (function.safety_primitive != .none or function.body == null)) return;
             }
             const packet = graph.node(input).content;
             if (packet != .struct_value_literal) return;
@@ -5103,7 +5183,7 @@ pub const ReducedRelocations = struct {
 
                     else => {},
                 }
-                if (primitive != .none and primitive != .relocate) return null;
+                if (primitive != .none and primitive != .relocate and primitive != .execution_lend) return null;
                 return .{ .callee = call.callee, .input = call.input };
             }
             if (node != .virtual_call) return null;

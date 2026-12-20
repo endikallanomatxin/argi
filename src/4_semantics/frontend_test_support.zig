@@ -6913,3 +6913,107 @@ test "compositional worker handoff checks types before erasure without granting 
         });
     }
 }
+
+test "compositional worker lend carries an exclusive capture through a wrapper" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/execution_access.rg")) break candidate;
+    } else return error.MissingExecutionAccess;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{
+        original,
+        \\
+        \\LoanPacket := (.first: $&Int32, .second: $&Int32)
+        \\loan_worker := (.invocation: _ExecutionInvocation) -> (): CFunction {
+        \\    anchor: UInt8 = 0
+        \\    root ::= erase_reference#(UInt8)(.base = &anchor)
+        \\    slot ::= _execution_input#(LoanPacket)(.invocation = invocation, .anchor = root)
+        \\    value: Int32 = 42
+        \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
+        \\}
+        \\lend_packet := (.packet: &LoanPacket) -> (.result: _ExecutionReceipt) {
+        \\    entry := _TaskEntry(.function = loan_worker)
+        \\    result = _execution_lend#(LoanPacket, Int32)(.inputs = packet, .entry = entry)
+        \\}
+        \\loan_entry := () -> () {
+        \\    number :: Int32 = 1
+        \\    other :: Int32 = 2
+        \\    packet: LoanPacket = (.first = $&number, .second = $&other)
+        \\    receipt ::= lend_packet(&packet)
+        \\}
+        \\
+        ,
+    });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    _ = try environment.check(.{
+        .name = "worker_loan",
+        .files = &.{.{ .path = "main.rg", .code = "main := () -> () { loan_entry() }" }},
+        .diagnostic = .{ .origin = .bundled_core, .message = "worker input without a verified execution handoff" },
+        .check_graph = struct {
+            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
+                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
+                var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                defer publisher.deinit();
+                for (graph.functions.items, 0..) |function, id| {
+                    if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "lend_packet")) continue;
+                    const flow = try publisher.inferFlow(@enumFromInt(id));
+                    const Effect = @import("safety/effect_summary.zig").EffectSummary;
+                    const alloc = std.testing.allocator;
+                    const effect = for (flow.effects.effects.items) |*candidate| {
+                        if (candidate.has_normal_exit) break candidate;
+                    } else return error.MissingNormalExit;
+                    const mapping = try alloc.alloc(u32, effect.ports.len);
+                    defer alloc.free(mapping);
+                    const entry = try alloc.alloc(Effect.Value, mapping.len);
+                    defer alloc.free(entry);
+                    const exit = try alloc.alloc(Effect.Value, mapping.len);
+                    defer alloc.free(exit);
+                    const receipt = for (flow.outputs, flow.inputs.len..) |port, i| {
+                        if (port.property.kind == .execution_receipt) break i;
+                    } else return error.MissingReceipt;
+                    const Scenario = enum { valid, alias, pending, expired, denied };
+                    for (std.enums.values(Scenario)) |scenario| {
+                        for (effect.ports, 0..) |property, i| {
+                            const field = i < flow.inputs.len and flow.inputs[i].projections.len != 0;
+                            mapping[i] = if (field and scenario == .alias) 1 else property.region;
+                            entry[i] = switch (property.kind) {
+                                .execution_receipt => .absent_receipt,
+                                .pending_execution => if (scenario == .pending) .{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } } else .absent_receipt,
+                                .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = if (scenario == .expired and field and property.kind == .generation_snapshot) 99 else mapping[i] } },
+                                .custody, .value_custody => .{ .custody = null },
+                                .value_occupied => .{ .boolean = false },
+                                .authority, .read_authority, .occupancy, .backing_valid => .{ .boolean = !(scenario == .denied and field and property.kind == .authority) },
+                                else => return error.UnexpectedLoanPort,
+                            };
+                        }
+                        const outcome = try effect.executeChecked(alloc, mapping, entry, exit, 1);
+                        if (scenario != .valid) {
+                            try std.testing.expect(outcome == .failure);
+                            continue;
+                        }
+                        try std.testing.expect(outcome == .normal);
+                        try std.testing.expect(exit[receipt] == .acquisition_receipt);
+                        var suspended: usize = 0;
+                        for (flow.inputs, 0..) |port, i| {
+                            switch (port.property.kind) {
+                                .pending_execution => {
+                                    try std.testing.expectEqualDeep(exit[receipt], exit[i]);
+                                    suspended += 1;
+                                },
+                                .authority, .read_authority => try std.testing.expectEqual(port.projections.len == 0, exit[i].boolean),
+                                else => try std.testing.expectEqualDeep(entry[i], exit[i]),
+                            }
+                        }
+                        try std.testing.expectEqual(2, suspended);
+                    }
+                    return;
+                }
+                return error.MissingLend;
+            }
+        }.check,
+    });
+}
