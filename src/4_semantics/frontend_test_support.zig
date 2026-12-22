@@ -7197,3 +7197,41 @@ test "compositional standard streams retain the foreign capability through recor
         .diagnostic = .{ .origin = .bundled_core, .marker = "_standard_stream(.descriptor = descriptor", .message = "cannot read an uninitialized value" },
     });
 }
+
+test "compositional projected result storage requires every sibling and preserves each referent" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.value: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Cell := (.view: &Item)
+        \\Pair := (.left: Cell, .right: Cell)
+        \\put := (.destination: $&Cell, .value: &Item) -> () { destination&= (.view = value) }
+        \\make := (.a: &Item, .b: &Item) -> (.result: Pair) {
+        \\    put($&result.left, a)
+    ;
+    const caller =
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x ::= Item(42)
+        \\    y ::= Item(13)
+        \\    pair ::= make(&x, &y)
+        \\    deinit($&x)
+    ;
+    const complete = prefix ++ "\nput($&result.right, b)\n" ++ caller;
+    const right = "\nstatus_code = pair.right.view&.value\n}";
+    try std.testing.expectEqual(@as(i128, 13), try environment.execute(.{
+        .name = "projected_live",
+        .files = &.{.{ .path = "main.rg", .code = complete ++ right }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "projected_stale",
+        .files = &.{.{ .path = "main.rg", .code = complete ++ "\nstatus_code = pair.left.view&.value\n}" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+    _ = try environment.check(.{
+        .name = "projected_missing",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ caller ++ right }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}

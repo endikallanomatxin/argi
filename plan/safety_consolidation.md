@@ -22,12 +22,15 @@ retain the old referent in a distinct record holding the same address.
 This covers matching paths on same-typed root borrows. General subobject
 overlap and opaque element identity remain open.
 
-The matrix has four object builds, three intended rejections and 22
-blockers including the new projected_init control. All 13 System cases
-reach the native network initialization boundary. Terminal now assembles
-three complete File values. This leaves projected field initialization
-untested by System itself. The independent projected_init case still
-stops on the first field address.
+The matrix has five object builds, three intended rejections and 21
+blockers. All 13 System cases reach the native network initialization
+boundary. The independent projected_init case also ran natively on Linux.
+Borrowing immediate fields of a copyable result record across calls
+materializes private lexical places. Every field must be occupied on
+normal return. A stored observation written into a detached result
+takes its backing validity from the selected storage at call exit.
+Tests destroy one referent and distinguish sibling reads, stale reads
+and incomplete publication.
 
 The three stream initializers and process argument acquisition ran
 natively on Linux. Startup queries retain FFI obligations. Their audited
@@ -35,9 +38,11 @@ empty footprint covers Argi memory only. Windows can configure the
 console or prepare a process-wide argument cache. Neither operation
 establishes isolation or grants reference validity to an integer address.
 
-Exercise call binding on projected result storage next. Publishing one
-field must preserve sibling observations and must not establish whole
-record occupancy until all required fields are initialized.
+Unify direct field stores and call-mediated writes on the same place
+versions next. Mixed construction can still fail when an ordinary
+assignment only updates the value ports. Whole-record replacement,
+nested paths and opaque element access must preserve the same distinction
+between a place's occupancy and its contents' temporal dependencies.
 
 At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`

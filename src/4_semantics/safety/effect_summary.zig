@@ -1632,6 +1632,15 @@ pub const EffectSummary = struct {
         }
     }
 
+    fn portIndex(self: *const EffectSummary, allocator: std.mem.Allocator, scratch: *?Coordinates) !*const Coordinates {
+        if (self.interface_owner) |owner| {
+            if (owner.coordinates == null) owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
+            return &owner.coordinates.?;
+        }
+        if (scratch.* == null) scratch.* = try indexPorts(allocator, self.ports);
+        return &scratch.*.?;
+    }
+
     fn indexPorts(allocator: std.mem.Allocator, ports: []const Property) !Coordinates {
         var coordinates: Coordinates = .empty;
         errdefer coordinates.deinit(allocator);
@@ -1664,16 +1673,9 @@ pub const EffectSummary = struct {
         var builder = try Builder.init(allocator, ports, interface);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
-        var scratch: Coordinates = .empty;
-        defer scratch.deinit(allocator);
-        const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
-            if (owner.coordinates == null)
-                owner.coordinates = try indexPorts(owner.lifetime.allocator, ports);
-            break :indexed &owner.coordinates.?;
-        } else transient: {
-            scratch = try indexPorts(allocator, ports);
-            break :transient &scratch;
-        };
+        var scratch: ?Coordinates = null;
+        defer if (scratch) |*index| index.deinit(allocator);
+        const coordinates = try builder.effect.portIndex(allocator, &scratch);
         var copies: ParallelCopy = .{};
         defer copies.pending.deinit(allocator);
         while (try instructions.next(allocator)) |instruction| {
@@ -2250,7 +2252,7 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, if (has_linear_results or origins.len != 0) call else null);
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, call);
     }
 
     const CallBinding = struct {
@@ -2323,22 +2325,15 @@ pub const EffectSummary = struct {
             }
             return builder.seal(allocator);
         };
+        var scratch: ?Coordinates = null;
+        defer if (scratch) |*index| index.deinit(allocator);
         if (call) |results| {
-            var scratch: ?Coordinates = null;
-            defer if (scratch) |*index| index.deinit(allocator);
             for (self.ports[results.input_count..], binding[results.input_count..]) |formal, actual| {
                 if (formal.kind != .acquisition_origin) continue;
                 const origin = results.diagnostic orelse return error.MissingResultVacancyDiagnostic;
                 const kinds = [_]Property.Kind{ .backing_valid, .occupancy, .custody };
                 var terms: [kinds.len]Id = undefined;
-                const coordinates = if (builder.effect.interface_owner) |owner| indexed: {
-                    if (owner.coordinates == null)
-                        owner.coordinates = try indexPorts(owner.lifetime.allocator, ports);
-                    break :indexed &owner.coordinates.?;
-                } else transient: {
-                    if (scratch == null) scratch = try indexPorts(allocator, ports);
-                    break :transient &scratch.?;
-                };
+                const coordinates = try builder.effect.portIndex(allocator, &scratch);
                 for (kinds, &terms) |kind, *term| {
                     const port = coordinates.get(.{ .region = ports[actual].region, .kind = kind }) orelse return error.InvalidInterface;
                     term.* = try builder.callEntry(allocator, prefix, &prior, port);
@@ -2446,6 +2441,31 @@ pub const EffectSummary = struct {
             }
             try builder.appendOutput(allocator, output);
         }
+        // A stored observation has no independent backing bit. When
+        // installed into a detached value, select that bit from the
+        // reaching storage versions, never from the previous occupant.
+        if (call) |options| {
+            for (binding[0..options.input_count], 0..) |actual, formal| {
+                if (actual >= ports.len or self.ports[formal].kind != .reference_origin or
+                    self.exitPreservesEntry(formal) or ports[actual].kind != .reference_origin) continue;
+                const coordinates = try builder.effect.portIndex(allocator, &scratch);
+                const region = ports[actual].region;
+                if (coordinates.contains(.{ .region = region, .kind = .generation })) continue;
+                const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse continue;
+                if (exits[backing] != null) continue;
+                const outputs = builder.effect.outputs.items;
+                const validity = try mapTerms(&builder, allocator, outputs[actual], StorageSelection{
+                    .selection = .{ .read = .backing_valid },
+                    .versions = .{ .exits = outputs },
+                    .coordinates = coordinates,
+                    .missing = .no,
+                }, &selection_cache);
+                selection_cache.clearRetainingCapacity();
+                builder.removeRoot(outputs[backing]);
+                outputs[backing] = validity;
+                builder.addRoot(validity);
+            }
+        }
         return builder.seal(allocator);
     }
 
@@ -2496,10 +2516,10 @@ pub const EffectSummary = struct {
     /// A location with no storage version yields the supplied missing value.
     const StorageVersions = struct {
         exits: []const Id,
-        copy: *const Builder.TermCopy,
+        copy: ?*const Builder.TermCopy = null,
 
         fn at(self: StorageVersions, port: usize) Id {
-            return self.copy.root(self.exits[port]);
+            return if (self.copy) |copy| copy.root(self.exits[port]) else self.exits[port];
         }
     };
 

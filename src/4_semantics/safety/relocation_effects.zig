@@ -453,6 +453,23 @@ pub const ReducedRelocations = struct {
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
             }
 
+            const Uses = struct {
+                address: enum { none, read, write } = .none,
+                field_address: bool = false,
+                projected_borrow: bool = false,
+                moved: bool = false,
+                assigned: bool = false,
+
+                fn mutated(usage: @This()) bool {
+                    return usage.moved or usage.assigned;
+                }
+
+                fn stable(usage: @This()) bool {
+                    return usage.address == .none and !usage.field_address and !usage.mutated();
+                }
+            };
+            var uses: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Uses) = .empty;
+            defer uses.deinit(allocator);
             var receipt_nodes = body_nodes.keyIterator();
             while (receipt_nodes.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -467,6 +484,17 @@ pub const ReducedRelocations = struct {
                 defer path.deinit(allocator);
                 var publication: ?*const FlowPublication = null;
                 arguments_loop: for (arguments, 0..) |argument, index| {
+                    // An address created to implement an assignment does
+                    // not itself expose a place across a call boundary.
+                    const actual = graph.node(argument.value).content;
+                    if (actual == .address_of) {
+                        const base = try peelFields(graph, actual.address_of, null);
+                        const root = graph.node(base).content;
+                        if (base != actual.address_of and root == .binding_use) {
+                            const use = try uses.getOrPutValue(allocator, root.binding_use, .{});
+                            use.value_ptr.projected_borrow = true;
+                        }
+                    }
                     if (demand != null and demand.? != index) continue;
                     path.clearRetainingCapacity();
                     const binding = (try structuralPlace(graph, allocator, argument.value, &.{}, &path)) orelse continue;
@@ -528,22 +556,6 @@ pub const ReducedRelocations = struct {
             }
             var snapshots: Snapshots = .{};
             defer snapshots.deinit(allocator);
-            const Uses = struct {
-                address: enum { none, read, write } = .none,
-                field_address: bool = false,
-                moved: bool = false,
-                assigned: bool = false,
-
-                fn mutated(usage: @This()) bool {
-                    return usage.moved or usage.assigned;
-                }
-
-                fn stable(usage: @This()) bool {
-                    return usage.address == .none and !usage.field_address and !usage.mutated();
-                }
-            };
-            var uses: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Uses) = .empty;
-            defer uses.deinit(allocator);
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -850,6 +862,27 @@ pub const ReducedRelocations = struct {
                 try ports.append(allocator, property);
             }
 
+            // Addressed result fields have independent storage versions.
+            // Their contents already have structural result ports. Only the
+            // place is private, including its definite-initialization proof.
+            const place_start = value_ports.items.len;
+            for (results) |result| {
+                const use = uses.get(result) orelse continue;
+                const ty = graph.binding(result).ty;
+                if (!use.projected_borrow or !value_shape.supportsRecordStore(graph, ty)) continue;
+                const fields = value_shape.describe(graph, ty).record;
+                for (0..fields.len) |index| {
+                    const ordinal = @as(usize, graph.bindings.items.len) + graph.nodes.items.len + 2 + value_ports.items.len - place_start;
+                    const region = Property.lexicalRegion(std.math.cast(u31, ordinal) orelse return error.GraphTooLarge);
+                    try appendStoragePorts(allocator, &ports, region);
+                    try value_ports.append(allocator, .{
+                        .binding = result,
+                        .projections = try paths.allocator().dupe(Projection, &.{.{ .field = @intCast(index) }}),
+                        .property = .{ .region = region, .kind = .generation },
+                    });
+                }
+            }
+            const result_places = value_ports.items[place_start..];
             snapshots.aggregate_ports = value_ports.items;
             // Blocks need not follow definition order. Link copies to their
             // immediate producers and share the root place of each chain
@@ -974,7 +1007,7 @@ pub const ReducedRelocations = struct {
                 if (port.property.kind == .generation and try isAddressPort(graph, port))
                     try snapshots.checked_inputs.append(allocator, port.property.region);
             }
-            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1 + @as(usize, @intFromBool(output_slot != null)));
+            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1 + @as(usize, @intFromBool(output_slot != null or result_places.len != 0)));
             defer allocator.free(edges);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
@@ -1184,6 +1217,7 @@ pub const ReducedRelocations = struct {
                                 if (operand.content == .address_of and graph.node(operand.content.address_of).content == .struct_field_access) {
                                     const pointer = value_shape.describe(graph, operand.ty orelse return error.UnsupportedBody);
                                     if (pointer != .reference) return error.UnsupportedBody;
+                                    if (try projectedPlace(graph, allocator, &snapshots, operand.content.address_of) != null) continue;
                                     const base = try borrowFootprint(graph, argument.value, pointer.reference.mutability);
                                     if (base == argument.value or !try callee.permitsEnclosingFootprint(allocator, graph, argument.name)) return error.UnsupportedBody;
                                     try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, if (pointer.reference.mutability == .read_write) .write else .read, &sites, &reads);
@@ -2546,19 +2580,26 @@ pub const ReducedRelocations = struct {
             // A normal exit joins fallthrough and explicit returns after cleanup.
             // Check the contract on that edge so a divergent path retains its
             // earlier violations without acquiring a publication obligation.
-            var post: [1]effect_instruction.Instruction = undefined;
-            var exit_edge: [1]EffectSummary.FlowEdge = undefined;
-            const exit = if (output_slot) |slot| blk: {
+            var post: std.ArrayList(effect_instruction.Instruction) = .empty;
+            defer post.deinit(allocator);
+            for (result_places) |place| {
+                const region = place.property.region;
+                try entry_operations.appendSlice(allocator, &startLexicalStorage(region, true));
+                try entry_operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, false));
+                try appendAccessCheck(allocator, &sites, &post, null, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+                try post.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = region, .cause = .scope } } });
+            }
+            if (output_slot) |slot| {
                 try appendAccessCheck(allocator, &sites, &entry_operations, null, DiagnosticSite.output_vacancy_step, .{
                     .target = slot,
                     .action = .{ .require = false },
                 });
-                post[0] = .{
-                    .operation = .{ .property = booleanCheck(slot.region, slot.kind) },
-                    .diagnostic = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.output_required_step),
-                };
+                try appendAccessCheck(allocator, &sites, &post, null, DiagnosticSite.output_required_step, booleanCheck(slot.region, slot.kind));
+            }
+            var exit_edge: [1]EffectSummary.FlowEdge = undefined;
+            const exit = if (post.items.len != 0) blk: {
                 const terminal = edges.len - 1;
-                exit_edge[0] = .{ .target = terminal, .accesses = &post };
+                exit_edge[0] = .{ .target = terminal, .accesses = post.items };
                 edges[flow.normal_exit] = &exit_edge;
                 break :blk terminal;
             } else flow.normal_exit;
@@ -3671,11 +3712,21 @@ pub const ReducedRelocations = struct {
             return .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
         }
 
+        fn projectedPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, snapshots: *const Snapshots, target: Site) !?ReferenceOperand {
+            var path: std.ArrayList(Projection) = .empty;
+            defer path.deinit(allocator);
+            const binding = try structuralPlace(graph, allocator, target, &.{}, &path) orelse return null;
+            const port = findValuePort(snapshots.aggregate_ports, binding, path.items, .generation) orelse return null;
+            if (!Property.isLexicalRegion(port.property.region)) return null;
+            return .{ .region = port.property.region, .observation = port.property };
+        }
+
         fn resolveArgumentReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const FlowPublication.Port, snapshots: *const Snapshots, argument: Site, formal: FlowPublication.Port, borrow: ?ReferenceOperand) !ReferenceOperand {
             if (borrow) |reference| if (formal.projections.len == 0) return reference;
             if (formal.projections.len == 0 and graph.node(argument).content == .address_of and
                 graph.node(graph.node(argument).content.address_of).content == .struct_field_access)
             {
+                if (try projectedPlace(graph, allocator, snapshots, graph.node(argument).content.address_of)) |place| return place;
                 const pointer = value_shape.describe(graph, graph.node(argument).ty orelse return error.UnsupportedBody);
                 if (pointer != .reference) return error.UnsupportedBody;
                 return resolveReference(graph, allocator, boundary, snapshots, try borrowFootprint(graph, argument, pointer.reference.mutability), &.{});
