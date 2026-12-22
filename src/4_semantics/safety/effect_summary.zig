@@ -3176,30 +3176,70 @@ pub const EffectSummary = struct {
         /// Factor complementary returns while keeping each branch's
         /// obligations ordered and conditional on its original decision.
         fn factorComplementaryReturns(self: *Closure, allocator: std.mem.Allocator) !void {
-            var returning: [2]usize = undefined;
-            var count: usize = 0;
-            for (self.effects.items, 0..) |effect, index| {
-                if (!effect.has_normal_exit or effect.checks.items.len == 0) continue;
-                if (count == returning.len) return;
-                returning[count] = index;
-                count += 1;
+            if (self.effects.items.len < 2) return;
+            var pairs: EffectIndex = .empty;
+            defer pairs.deinit(allocator);
+            var removed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.effects.items.len);
+            defer removed.deinit(allocator);
+            while (true) {
+                pairs.clearRetainingCapacity();
+                removed.unsetAll();
+                for (self.effects.items, 0..) |*effect, index| {
+                    const guard = lastDecision(effect) orelse continue;
+                    var key: EffectKey = .{ .hash = decisionHash(effect, guard) };
+                    while (pairs.get(key)) |prior| : (key.collision += 1) {
+                        const first = &self.effects.items[prior];
+                        // The index only proposes siblings. Compare the full
+                        // ordered prefix before removing either decision.
+                        if (lastDecision(first) != guard or commonEntryChecks(first, effect) != guard) continue;
+                        const combined = try factorPair(allocator, first, effect, guard) orelse continue;
+                        first.deinit(allocator);
+                        first.* = combined;
+                        removed.set(index);
+                        break;
+                    } else try pairs.put(allocator, key, index);
+                }
+                if (removed.count() == 0) return;
+                // Each merge removes a return. Its parent decision can
+                // participate in the next round regardless of input order.
+                self.removeMarked(allocator, removed);
             }
-            if (count != returning.len) return;
-            const first = &self.effects.items[returning[0]];
-            const second = &self.effects.items[returning[1]];
-            const common = commonEntryChecks(first, second);
-            if (common == @min(first.checks.items.len, second.checks.items.len)) return;
+        }
+
+        fn lastDecision(effect: *const EffectSummary) ?usize {
+            if (!effect.has_normal_exit) return null;
+            var end = effect.checks.items.len;
+            while (end != 0) {
+                end -= 1;
+                const check = effect.checks.items[end];
+                if (check.other != null and !check.expected) return null;
+                if (check.origin != null) continue;
+                if (check.other != null) return null;
+                const term = effect.nodes.items[@intFromEnum(check.operand)];
+                if (term != .input or !effect.ports[term.input].kind.isControl()) return null;
+                return end;
+            }
+            return null;
+        }
+
+        fn decisionHash(effect: *const EffectSummary, guard: usize) u64 {
+            var hash = std.hash.Wyhash.init(0);
+            for (effect.checks.items[0..guard]) |check| {
+                std.hash.autoHash(&hash, check.origin);
+                std.hash.autoHash(&hash, check.expected);
+                std.hash.autoHash(&hash, effect.nodes.items[@intFromEnum(check.operand)]);
+                if (check.other) |other| std.hash.autoHash(&hash, effect.nodes.items[@intFromEnum(other)]);
+            }
+            std.hash.autoHash(&hash, effect.nodes.items[@intFromEnum(effect.checks.items[guard].operand)].input);
+            return hash.final();
+        }
+
+        fn factorPair(allocator: std.mem.Allocator, first: *const EffectSummary, second: *const EffectSummary, common: usize) !?EffectSummary {
             const a = first.checks.items[common];
             const b = second.checks.items[common];
-            if (a.origin != null or b.origin != null or a.other != null or b.other != null or a.expected == b.expected) return;
             const left = first.nodes.items[@intFromEnum(a.operand)];
             const right = second.nodes.items[@intFromEnum(b.operand)];
-            if (left != .input or right != .input or left.input != right.input or !first.ports[left.input].kind.isControl()) return;
-
-            for ([_]*const EffectSummary{ first, second }) |effect| {
-                for (effect.checks.items[common + 1 ..]) |check|
-                    if (check.other != null and !check.expected) return;
-            }
+            if (a.expected == b.expected or left.input != right.input) return null;
 
             var builder = try Builder.init(allocator, first.ports, first);
             errdefer builder.effect.deinit(allocator);
@@ -3267,11 +3307,7 @@ pub const EffectSummary = struct {
                 };
                 try builder.appendOutput(allocator, value);
             }
-            const combined = try builder.seal(allocator);
-            first.deinit(allocator);
-            second.deinit(allocator);
-            self.effects.items[returning[0]] = combined;
-            _ = self.effects.orderedRemove(returning[1]);
+            return try builder.seal(allocator);
         }
 
         // A terminal path contributes only its reachable failures. A
@@ -3310,6 +3346,10 @@ pub const EffectSummary = struct {
                     }
                 }
             }
+            self.removeMarked(allocator, removed);
+        }
+
+        fn removeMarked(self: *Closure, allocator: std.mem.Allocator, removed: std.DynamicBitSetUnmanaged) void {
             var kept: usize = 0;
             for (self.effects.items, 0..) |*effect, index| {
                 if (removed.isSet(index)) {
@@ -10808,4 +10848,56 @@ test "compositional custody rejects overwrites at construction and repeated call
     defer restored.deinit(a);
     try std.testing.expectEqual(.normal, try restored.executeChecked(a, &.{0}, &live, &output, 1));
     try std.testing.expectEqualDeep(live, output);
+}
+
+test "sparse compositional graph factors nested custody decisions before another transfer" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .kind = .control, .region = 0 },
+        .{ .kind = .control, .region = 1 },
+        .{ .kind = .value_custody, .region = 2 },
+        .{ .kind = .value_custody, .region = 3 },
+        .{ .kind = .value_custody, .region = 4 },
+        .{ .kind = .value_custody, .region = 5 },
+        .{ .kind = .value_custody, .region = 6 },
+    };
+    var closure: EffectSummary.Closure = .{};
+    defer closure.deinit(a);
+    try closure.effects.ensureTotalCapacity(a, 4);
+    // Interleave siblings. Each leaf extracts a different member.
+    for (0..4) |member| {
+        var block: InstructionList = .{};
+        defer block.deinit(a);
+        for (0..2) |bit| {
+            try block.emit(a, ports[bit], .{ .require = member & (@as(usize, 1) << @intCast(bit)) != 0 });
+            block.operations.items[bit].diagnostic = null;
+        }
+        try block.emitFrom(a, ports[6], ports[2 + member], .move_linear);
+        block.operations.items[2].diagnostic = @enumFromInt(member);
+        closure.effects.appendAssumeCapacity(try EffectSummary.publish(a, &block, &ports));
+    }
+    try closure.reduceAlternatives(a);
+    try std.testing.expectEqual(@as(usize, 1), closure.effects.items.len);
+    const combined = &closure.effects.items[0];
+    var repeated = try combined.then(a, combined);
+    defer repeated.deinit(a);
+    const vacant: EffectSummary.Value = .{ .custody = null };
+    for (0..4) |member| {
+        var input = [_]EffectSummary.Value{
+            .{ .boolean = member & 1 != 0 }, .{ .boolean = member & 2 != 0 },
+            .{ .custody = 10 },              .{ .custody = 11 },
+            .{ .custody = 12 },              .{ .custody = 13 },
+            vacant,
+        };
+        var output: [ports.len]EffectSummary.Value = undefined;
+        const mapping = [_]u32{ 0, 1, 2, 3, 4, 5, 6 };
+        try std.testing.expectEqual(.normal, try combined.executeChecked(a, &mapping, &input, &output, 1));
+        var expected = input;
+        std.mem.swap(EffectSummary.Value, &expected[2 + member], &expected[6]);
+        try std.testing.expectEqualDeep(expected, output);
+        const failure = EffectSummary.Outcome{ .failure = @enumFromInt(member) };
+        try std.testing.expectEqualDeep(failure, try repeated.executeChecked(a, &mapping, &input, &output, 1));
+        input[6] = .{ .custody = 99 };
+        try std.testing.expectEqualDeep(failure, try combined.executeChecked(a, &mapping, &input, &output, 1));
+    }
 }

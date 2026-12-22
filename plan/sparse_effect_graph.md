@@ -431,6 +431,15 @@ generation snapshots and reject exchanges that change entry dependencies.
 This handles one replacement at a time. It cannot represent many live
 elements retained by a container.
 
+At a join, index normal returns by their last eligible control decision
+and ordered prefix. Verify the prefix and opposite polarities before
+combining siblings. Repeat on the reduced returns. Each merge removes
+one alternative, so this reduction terminates for a finite input. It
+does not bound the number of incoming paths or prove a loop invariant.
+The nested custody test selects one of four named members, checks the
+other three and repeats the transfer into an occupied destination.
+A negative identity test in a branch suffix still prevents factoring.
+
 Test alternative factoring against concrete enumeration over small domains.
 Track independent branches, repeated interacting updates and overwritten
 dependencies. Demand a finite support and a termination argument before
