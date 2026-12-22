@@ -1655,6 +1655,47 @@ test "safety relocation rejects overlapping union fields" {
     });
 }
 
+test "compositional call arguments remain observable before divergence" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\ignore := (.x: Int32) -> () {}
+        \\wrapper := (.value: &Int32) -> () {
+        \\    ignore(value&)
+    ;
+    const caller =
+        \\}
+        \\main := () -> () {
+        \\    value :: Int32
+    ;
+    const use = "\n    wrapper(&value)\n}";
+    inline for (.{ "while true { continue }", "abort", "return" }, 0..) |ending, index| {
+        const code = prefix ++ "\n    " ++ ending ++ "\n" ++ caller;
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("ignored_empty_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = code ++ use }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("ignored_full_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = code ++ " = 42" ++ use }},
+        });
+    }
+    inline for (.{ "while true { continue }", "abort" }, 0..) |ending, index| {
+        const code = "halt := (.x: Int32) -> () { " ++ ending ++ " }\n" ++
+            "wrapper := (.value: &Int32) -> () { halt(value&)\n" ++ caller;
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("halt_empty_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = code ++ use }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("halt_full_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = code ++ " = 42" ++ use }},
+        });
+    }
+}
+
 test "sparse compositional graph publishes divergence after a real relocation call" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

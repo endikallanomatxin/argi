@@ -3062,6 +3062,15 @@ pub const EffectSummary = struct {
     pub const Closure = struct {
         effects: std.ArrayList(EffectSummary) = .empty,
 
+        /// A call to a function with no outcomes still evaluates its
+        /// arguments. Keep one terminal edge for that invocation. Ordinary
+        /// unions can use the empty set to represent the same relation.
+        pub fn retainInvocation(self: *Closure, allocator: std.mem.Allocator, ports: []const Property) !void {
+            if (self.effects.items.len != 0) return;
+            try self.effects.ensureUnusedCapacity(allocator, 1);
+            self.effects.appendAssumeCapacity(try disabledEffect(allocator, ports));
+        }
+
         pub fn then(self: *const Closure, allocator: std.mem.Allocator, suffixes: []const *const EffectSummary) !Closure {
             return self.compose(allocator, suffixes, null);
         }
@@ -3950,6 +3959,10 @@ pub const EffectSummary = struct {
                 try result.appendDistinct(allocator, &results, prefix.share());
                 continue;
             }
+            if (edges[visit.block].len == 0) {
+                try result.appendDistinct(allocator, &results, try prefix.thenCompatible(allocator, &stop, null));
+                continue;
+            }
             for (edges[visit.block]) |edge| {
                 var next = if (edge.effect) |effect| next: {
                     if (edge.call_transition) |call| break :next try call.apply(allocator, &prefix, effect);
@@ -3961,18 +3974,19 @@ pub const EffectSummary = struct {
                     try result.appendDistinct(allocator, &results, next.share());
                     continue;
                 }
-                // Earlier failures were already published at the edge
-                // that introduced them. A pure successor cannot add one.
-                if (edge.target != exit) for (if (edge.effect) |effect| effect.checks.items else next.checks.items) |check| {
-                    if (check.origin == null) continue;
-                    try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
-                    break;
-                };
                 const target = &headers[edge.target];
                 const index = target.effects.effects.items.len;
                 try target.effects.appendDistinct(allocator, &target.index, next.share());
-                if (solving_cycles and target.effects.effects.items.len != index)
+                if (!solving_cycles) continue;
+                if (target.effects.effects.items.len != index) {
                     try work.append(allocator, .{ .block = edge.target, .alternative = index });
+                } else {
+                    // This path stops expanding at a covered state. Even if
+                    // the cycle never exits, the full prefix can fail. The
+                    // callee alone cannot describe argument, binding or
+                    // continuation checks. Project the composed path here.
+                    try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
+                }
             }
         }
         try result.reduceAlternatives(allocator);
@@ -4856,9 +4870,30 @@ pub const EffectSummary = struct {
         };
     }
 
+    // At an entry or a contract we can supply a grant on every branch.
+    // Peel only the neutral arms inserted by factorPair. An arbitrary
+    // choice of obligations still needs both proofs. This query does
+    // not change the guard or make a conditional consumption definite.
+    fn sufficientOperand(self: *const EffectSummary, check: Check) Node {
+        var term = self.nodes.items[@intFromEnum(check.operand)];
+        if (check.consumes or !check.expected) return term;
+        const bypass = check.other orelse Id.yes;
+        while (term == .select) {
+            const branch = term.select;
+            const child = if (branch.value == bypass)
+                branch.fallback
+            else if (branch.fallback == bypass)
+                branch.value
+            else
+                break;
+            term = self.nodes.items[@intFromEnum(child)];
+        }
+        return term;
+    }
+
     pub fn moduleRequirement(self: *const EffectSummary, check: Check) ?Property {
         if (!check.expected or check.other != null or check.origin == null) return null;
-        return switch (self.nodes.items[@intFromEnum(check.operand)]) {
+        return switch (self.sufficientOperand(check)) {
             .module_access => |permission| permission,
             else => null,
         };
@@ -4870,7 +4905,7 @@ pub const EffectSummary = struct {
         for (self.checks.items) |check| {
             if (check.origin == null) continue;
             if (!check.expected) return false;
-            const term = self.nodes.items[@intFromEnum(check.operand)];
+            const term = self.sufficientOperand(check);
             if (term != .input) return false;
             const property = self.ports[term.input];
             if (term.input >= writable.capacity()) return false;
@@ -6614,6 +6649,57 @@ test "sparse compositional graph removes covered failures while preserving diver
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, effect.execute(&.{0}, &[_]bool{false}, &output, 0));
         const expected: EffectSummary.Outcome = if (len == 1) .disabled else .normal;
         try std.testing.expectEqualDeep(expected, effect.execute(&.{0}, &[_]bool{true}, &output, 0));
+    }
+}
+
+test "compositional flow keeps argument and continuation checks before a divergent cycle" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .authority },
+    };
+    var idle = try EffectSummary.publishIdentity(allocator, &ports);
+    defer idle.deinit(allocator);
+    var stop = try EffectSummary.disabledEffect(allocator, &ports);
+    defer stop.deinit(allocator);
+    const before: DiagnosticId = @enumFromInt(17);
+    const after: DiagnosticId = @enumFromInt(23);
+    const call: EffectSummary.CallTransition = .{
+        .coordinates = &.{ 0, 1 },
+        .origins = &.{},
+        .input_count = 2,
+        .arguments = &.{.{
+            .operation = .{ .property = .{ .target = ports[0], .action = .{ .require = true } } },
+            .diagnostic = before,
+        }},
+        .continuation = &.{.{
+            .operation = .{ .property = .{ .target = ports[1], .action = .{ .require = true } } },
+            .diagnostic = after,
+        }},
+    };
+    for ([_]*const EffectSummary{ &idle, &stop }) |callee| {
+        const flow = [_][]const EffectSummary.FlowEdge{
+            &.{.{ .target = 1, .effect = callee, .call_transition = call }},
+            &.{.{ .target = 1, .effect = &idle }},
+            &.{},
+        };
+        var closed = try EffectSummary.closeFlow(allocator, &ports, &flow, 0, 2);
+        defer closed.deinit(allocator);
+        try std.testing.expectEqual(1, closed.effects.items.len);
+        const effect = &closed.effects.items[0];
+        try std.testing.expect(!effect.has_normal_exit);
+        for ([_]bool{ false, true }) |initialized| {
+            for ([_]bool{ false, true }) |authorized| {
+                var output: [2]bool = undefined;
+                const expected: EffectSummary.Outcome = if (!initialized)
+                    .{ .failure = before }
+                else if (callee.has_normal_exit and !authorized)
+                    .{ .failure = after }
+                else
+                    .disabled;
+                try std.testing.expectEqualDeep(expected, effect.execute(&.{ 0, 1 }, &[_]bool{ initialized, authorized }, &output, 0));
+            }
+        }
     }
 }
 
@@ -10684,6 +10770,40 @@ test "compositional custody moves preserve identity across storage and value bou
                 try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(0) }, try move.executeChecked(a, &.{ 0, 1 }, &.{ input, other }, &output, 1));
             }
         }
+    }
+}
+
+test "compositional access bounds cover a guarded permission only when the grant is sufficient" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .control },
+        .{ .region = 1, .kind = .authority },
+        .{ .region = 2, .kind = .authority },
+    };
+    var writable = try std.DynamicBitSetUnmanaged.initEmpty(a, ports.len);
+    defer writable.deinit(a);
+    const Edge = EffectSummary.FlowEdge;
+    for ([_]bool{ false, true }) |other_grant| {
+        var arms: [2]EffectSummary = undefined;
+        var initialized: usize = 0;
+        defer for (arms[0..initialized]) |*arm| arm.deinit(a);
+        for (&arms, 0..) |*arm, i| {
+            var block: InstructionList = .{};
+            defer block.deinit(a);
+            try block.emit(a, ports[0], .{ .require = i == 0 });
+            if (i == 0 or other_grant) try block.emit(a, ports[1 + i], .{ .require = true });
+            arm.* = try EffectSummary.publishBlock(a, &block, &ports, 0);
+            initialized += 1;
+        }
+        const branches = [_]Edge{ .{ .effect = &arms[0], .target = 1 }, .{ .effect = &arms[1], .target = 1 } };
+        var closed = try EffectSummary.closeFlow(a, &ports, &.{ &branches, &.{} }, 0, 1);
+        defer closed.deinit(a);
+        try std.testing.expectEqual(1, closed.effects.items.len);
+        const effect = &closed.effects.items[0];
+        writable.unset(1);
+        try std.testing.expect(!effect.requiresOnlyAccess(&writable));
+        writable.set(1);
+        try std.testing.expectEqual(!other_grant, effect.requiresOnlyAccess(&writable));
     }
 }
 

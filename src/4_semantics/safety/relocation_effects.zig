@@ -2700,7 +2700,9 @@ pub const ReducedRelocations = struct {
             // Reduce the published boundary once, before any caller binds
             // it. Projected fields and observation bundles retain only
             // what the effect uses. Explicit results keep their coordinates.
-            if (effects.effects.items.len != 0) reduce: {
+            if (effects.effects.items.len == 0) {
+                try effects.retainInvocation(allocator, ports.items[0..public_count]);
+            } else reduce: {
                 for (boundary.items) |port| {
                     if (port.projections.len != 0 or port.property.kind == .reference_origin) break;
                 } else break :reduce;

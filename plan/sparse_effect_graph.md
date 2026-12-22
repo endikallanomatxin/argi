@@ -32,6 +32,15 @@ interface, and run the continuation on normal returns. Even a call with
 a fixed coordinate map can have an argument that depends on a reaching
 observation. An empty origin map means all coordinates are fixed.
 
+An invocation always has a transition, even when the callee has neither
+a normal return nor a diagnostic. In that case the transition evaluates
+the arguments and stops before the continuation. Within a function, carry
+the ordered obligations along the whole path. Publish them at exits, at
+dead ends and when a cycle stops expanding because a previous state
+covers the successor. This accounts for a failure in argument evaluation
+or result installation followed by an infinite loop through a pure body.
+Inspecting the callee's checks alone would miss both failures.
+
 A fixed access names a generation **port**. Its index identifies storage
 even after the generation term changes. A stored access reads a reference
 origin **value**. Both enter the same selection operation, paired with a
