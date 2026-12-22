@@ -7,20 +7,22 @@
 
 **The graph is the production checker. The open question is whether one
 evaluated value can keep its identity, dependencies and obligations when
-its original place stops being visible.** A named lexical owner can now
-move through a saved observation, a call and a replacement. A hidden
-member or a submitted worker still cannot complete the same lifecycle.
+its original place stops being visible.** Two independently created
+owners can reach a selector without local bindings. The survivor retains
+the capture used by its destructor. A hidden member or a submitted worker
+still cannot complete the same lifecycle.
 
-The Linux Debug [matrix](safety_repros/check.sh) with one frontend
-worker and `--run-positives` has 31 programs. Seven returned zero and
-five failed at the intended use. Fourteen positives and five negatives
-stopped at unsupported semantics. None had an unexpected result.
+The Linux Debug [matrix](safety_repros/check.sh) at compiler revision
+`0b9287a1b` with one frontend worker and `--run-positives` has 33
+programs. Eight returned zero and six failed at the intended use.
+Fourteen positives and five negatives stopped at unsupported semantics.
+None had an unexpected result.
 The default object-only run checks less. Neither mode substitutes for
 the release suite.
 
 | Question | Evidence | Missing proof |
 | --- | --- | --- |
-| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control | `decision_outcome` stops at a decision read from a call result |
+| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 and 426X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
@@ -28,11 +30,10 @@ the release suite.
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | Thirteen programs stop at the same network import, including four negatives | Audit the native footprint once. Repeat the independent controls even after System builds |
 
-On the original 29 programs, two outcomes changed since `2b6a8d7c0`.
-The two custody controls now reach their intended use. Types 432 and
-433X are new evidence. Report changes on the common set separately from
-new cases. Moving a first diagnostic past a shared dependency can change
-many rows without proving another safety property.
+The 31 cases shared with `1f8c43043` kept the same classifications.
+One first diagnostic changed in `decision_outcome`. Ownership 425 and
+426X are new controls. Report these separately. A shared dependency
+can change many rows without proving another safety property.
 
 ### What to change next
 
@@ -50,19 +51,22 @@ list of reachable roots cannot answer those questions.
 | Hide the number of transfers | Extracting one member leaves the others live. A further iteration adds no uncovered transition or failure | Minting an owner on extraction or equating historical membership with validity |
 | Hide the executing thread | The actual submitted packet, entry and receipt refer to the same transfer. Refusal and matching completion have different effects | Treating a signature, a receipt or a join as proof of all three |
 
-Start with the selected value and its remainder at an ordinary boundary.
-Carry that same distinction through erasure, hidden storage and handoff
-before adding further forms of operands. If a change only advances a
-shared prerequisite, classify it as integration work. If it introduces
-another way of recovering an evaluated operand, revisit the representation.
-A safety violation observed on any path takes precedence.
+Use the ordinary boundary as the control. Preserve the same distinction
+between a selected value and its remainder through hidden storage,
+erasure and handoff before adding further forms of operands. If a change
+only advances a shared prerequisite, classify it as integration work.
+Revisit the representation if a change introduces another way of
+recovering an evaluated operand. A safety violation observed on any
+path takes precedence.
 
 Keep [design and deletion criteria](sparse_effect_graph.md#implementation-order-and-deletion-criteria)
 separate from release coverage. Removing old solvers reduced the repository
-size. The active `compileFlow` still plans storage, resolves operands,
-emits transfers and projects the interface. Retire those repeated routes
-as each crossing acquires a single producer. Measure live working memory
-and retained publications separately with the
+size. The operand change in `0b9287a1b` removed three evaluation paths
+but grew the three production files by 72 lines in total. The active
+`compileFlow` still plans storage, resolves operands, emits transfers and
+projects the interface. Next, have the graph select the current contents
+of a place and remove the code that recovers it from a stable initializer.
+Measure live working memory and retained publications with the
 [frontend benchmark](../docs/compiler-performance.md).
 
 ### What is already established
@@ -70,18 +74,23 @@ and retained publications separately with the
 * **Storage.** A parent write commits its descendants. A subtree read
   checks every covered leaf even for an unused argument. Publication on
   normal return requires the complete result. `projected_init` borrows
-  sibling result fields across calls. Simultaneous exposure of a parent
-  and a descendant still needs typed overlap.
+  sibling result fields across calls. Reading `values().items[1]` also
+  works under closed evaluation. Creating an observation of a field in a
+  plain local record (`&result.sum`) can still require an unavailable
+  place. Simultaneous exposure of a parent and a descendant needs typed
+  overlap.
 * **Observations.** Direct and call-mediated writes update same-typed
   views of an enclosing record under an identity test. The origin and
   saved generation of the new observation follow the same guard. A
   detached copy keeps its previous referent. The tests retire alternate
   referents to distinguish retargeting from stale reads.
 * **Selection.** `compositional cleanup follows the surviving owner`
-  covers eight combinations of direct and forwarded calls, selected
-  owner and aliased captures. The first owner is destroyed before return,
-  the second after the caller retires a capture. The storage publication
-  test independently retires either of two regions or returns both.
+  covers sixteen combinations of direct, forwarded and nested calls,
+  selected owner and aliased captures. Two anonymous inputs can come
+  from separate calls to the same producer. The unselected owner is
+  destroyed before return, the survivor after the caller retires a
+  capture. The storage publication test independently retires either
+  of two regions or returns both.
   Aliasing those results must make a repeated retirement fail. Permuting
   the ports must preserve any outstanding destruction obligation.
 * **Replacement.** With a known lexical destination the plan freezes
@@ -99,8 +108,10 @@ and retained publications separately with the
 * **Execution order.** An embedded block result executes once before
   trailing cleanup. A detached result runs after the statements. The
   `compositional sequence` tests cover both positions, empty packed
-  arguments and a failing read. Checks during argument evaluation and
-  before divergence survive even without a normal result.
+  arguments and a failing read. In `compositional indexing`, evaluating
+  the index moves the array. Loading the destination succeeds. Loading
+  the vacated source or following its old observation fails. A receiver
+  computed by an earlier call retains its own value.
 * **System startup.** The three stream initializers and process argument
   acquisition ran natively on Linux. Their audited empty footprint covers
   Argi memory only. Windows can configure the console or prepare a
@@ -128,8 +139,8 @@ temporary receiver when addressed.
 
 ### A name should be optional
 
-The smallest failing comparison uses a live scalar and a vacant one.
-At `4963d7d53`, with a fresh frontend on Linux, this program builds.
+Compare a live scalar and a vacant one. The example uses a call result
+through a local binding.
 
 ```argi
 select := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
@@ -144,28 +155,36 @@ main := () -> (.status_code: Int32) {
 ```
 
 Replace the last two statements with
-`status_code = select(&live, &empty, true)&`. The checker stops at
-unsupported lowering. Swap the actual places. The named version now
-rejects the empty read and the direct one still stops before the check.
-Neither version extends the lifetime of a referent. The decision,
-evaluation order and read are identical.
+`status_code = select(&live, &empty, true)&`. Both forms must read 42.
+Swap the arguments and both must reject the read, even if it supplies
+an unused argument. Repeat with a function that always returns its
+first input and one returning a record with the selected observation.
 
-Repeat with a function that always returns its first input and one
-returning a record with the selected reference in a field. For all
-three producers, also pass the loaded scalar to an unused parameter.
-Across these 24 independent compile-only checks, six named cases built
-and six rejected the uninitialized read. All twelve direct forms were
-unsupported. Keep these observations separate from the 31-program matrix.
+On Linux with a fresh frontend, all twelve initialized inputs built and
+all twelve vacant inputs failed at the read. At `4963d7d53` all twelve
+unnamed forms stopped at unsupported lowering. These are compile-only
+checks, separate from the program matrix.
 
-This identifies a missing producer at the point of use. Connect the
-ordinary call's output ports to the consumer, including guards, before
-projecting out private identities. Evaluate the call once. A named
-binding can store the same value. Only a use requiring an address needs
-a place for the result itself. Preserve the checks for an unused
-argument. A nested call can fail or change storage during evaluation.
-Do not replace it by chasing a forwarded formal or by recursively
-interpreting its body. Retire the syntax-dependent resolution when the
-two forms agree on both the read and its obligations.
+The [frontend tests](../src/4_semantics/frontend_test_support.zig) also
+put a call that moves the referent in a later argument. A scalar loaded
+earlier survives. An earlier observation used by the callee expires.
+When a record mixes plain fields and observations, evaluate each source
+once and publish all its leaves together. The move of a plain field
+prevents reusing the source. Keep a negative test for that reuse.
+
+The [cleanup program](../tests/feature_tests/ownership/425_anonymous_owner_cleanup/main.rg)
+counts destructions before and after consuming the selected result.
+The [negative control](../tests/feature_tests/ownership/426X_anonymous_owner_expired_remainder/main.rg)
+expires the unselected capture in the final argument. Checking only
+the returned owner would miss the failure entirely. The frontend test
+also checks that a diverging argument preserves earlier checks and
+prevents later reads.
+
+Four native variations on the cleanup program ran the selection in
+a five-iteration loop. Selecting either owner gave five destructions
+per counter, or ten on the shared counter when the captures aliased.
+Each iteration disposed of both owners. This tests reuse of the private
+coordinates and leaves simultaneous retention across iterations open.
 
 ### Transfer and remainder
 
@@ -176,6 +195,13 @@ source and destination places. Consuming a selector does not account for
 the transferred contents or the rest of the domain. See the
 [opaque storage audit](#opaque-storage-audit) and
 [worker acceptance conditions](transferability.md#native-input-handoff).
+
+Use two outstanding values first. Move one out, invalidate either
+capture and destroy in both orders. Refuse the operation before moving
+anything, then fail after the first move. For each outcome record who
+owns each value, which observation its destructor will read and who has
+access at that point. A transfer that loses one of those answers needs
+a better effect boundary before it can be repeated or summarized.
 
 ### Grants and initialization
 
@@ -569,13 +595,31 @@ export ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache" ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-glo
 mkdir -p "$ZIG_LOCAL_CACHE_DIR"
 export TMPDIR="$ZIG_LOCAL_CACHE_DIR"
 zig build -j1
-zig build test-internal -j1 -Dtest-jobs=1 -Dtest-filter=compositional --summary all
+zig build test-internal -j1 -Dtest-jobs=1 --summary all \
+  -Dtest-filter=compositional -Dtest-filter='safety structured' \
+  -Dtest-filter='storage overlap respects union layout' \
+  -Dtest-filter='safety effect execution interns identical' \
+  -Dtest-filter='compile-time evaluation binds frozen' \
+  -Dtest-filter='compile-time evaluation proves its dependency unit' \
+  -Dtest-filter='a constant protects the slot' \
+  -Dtest-filter='selected owner copies' -Dtest-filter='match payload' \
+  -Dtest-filter='implicit copy' -Dtest-filter='copy permission' \
+  -Dtest-filter='metadata require canonical trusted declarations'
 bash plan/safety_repros/check.sh --run-positives
 ```
 
 The [matrix](safety_repros/README.md) reports unsupported cases separately
 and exits 2 while any remain. Compare its results with the following
 release controls before crediting wider coverage.
+
+At `0b9287a1b` the targeted Debug run passed 303 internal tests covering
+composition, structured flow, grants, copy policy and storage layout.
+The separate entry and evaluation selection passed 52 of 62 with the
+same ten failures as at `1f8c43043`. Four of those require interactive
+session state. The focused set of 19 program tests covering execution,
+Virtual transfers and the two new ownership controls still failed
+execution 49X and polymorphism 176X. The sets overlap. Do not combine
+their counts or treat them as a full suite run.
 
 * Collections 183 and 184X both stop at the System import. Run the
   borrowed loop independently and preserve the ordinary System cases.

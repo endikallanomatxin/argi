@@ -34,6 +34,7 @@ a syntax update before the checker can see its original semantics.
 | String | `string_straight`, `string_growth` | `string_stale` uses an expired borrow |
 | Acquisition and forwarding | types 432 repeatedly acquires, moves through an observation, forwards and establishes storage. `allocation_outcome_forwarding` exercises the System entry. | types 433X reuses the saved observation after establishment |
 | Control and ownership | `decision_outcome`, `decision_custody` | `decision_custody_stale` consumes through an alias saved before replacement |
+| Anonymous owners | Ownership 425 counts both destructions across nested calls, including aliased captures | Ownership 426X invalidates the other input's capture during argument evaluation. Its destructor must fail even though the result is usable. |
 
 The System controls share an entry dependency. The independent
 `array_loop_heap` control grows from capacity one through eight pushes
