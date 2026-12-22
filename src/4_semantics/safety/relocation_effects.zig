@@ -976,6 +976,11 @@ pub const ReducedRelocations = struct {
                 try appendStoragePorts(allocator, &ports, try lexicalOwner(formal.binding));
             }
             for (flow.blocks) |block| {
+                if (block.action == .destination and block.action.destination.phase == .capture) {
+                    const write = block.action.destination.write;
+                    if (Flow.Block.selectedBinding(graph, write) != null)
+                        try ports.append(allocator, try capturedGeneration(graph, write));
+                }
                 if (block.action != .statement) continue;
                 // Boundary discovery must not reject an unreachable call.
                 const cleanup = (cleanupAt(graph, &snapshots, block.action.statement) catch continue) orelse continue;
@@ -1037,7 +1042,7 @@ pub const ReducedRelocations = struct {
                     const statement_site = if (block.action == .statement) block.action.statement else null;
                     errdefer if (self.failure == null) {
                         const site = switch (block.action) {
-                            .capture_destination => |write| write,
+                            .destination => |access| access.write,
                             .statement, .evaluate => |statement| statement,
                             .condition => |condition| condition.expression,
                             .choice_value, .propagate => |site| site,
@@ -1046,13 +1051,44 @@ pub const ReducedRelocations = struct {
                         };
                         self.failure = .{ .function = function, .site = site };
                     };
-                    // The checked plan makes cleanup and commit refer to the
-                    // same evaluated destination, even across a fallible RHS.
-                    const captured = if (block.action == .capture_destination)
-                        block.action.capture_destination
+                    // A proved whole-place selection uses the ordinary
+                    // cleanup and binding write. Only evaluating the address
+                    // and freezing its generation are specific to borrowing.
+                    if (block.action == .destination) {
+                        const access = block.action.destination;
+                        if (Flow.Block.selectedBinding(graph, access.write)) |binding| {
+                            const pointer = graph.node(access.write).content.pointer_assignment.pointer;
+                            const place = Place.indirect(graph, &snapshots, pointer) orelse return error.UnsupportedReplacement;
+                            if (place.binding != binding) return error.UnsupportedReplacement;
+                            const region = ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedReplacement;
+                            if (!Property.isLexicalRegion(region)) return error.UnsupportedReplacement;
+                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer operations.deinit(allocator);
+                            const frozen = try capturedGeneration(graph, access.write);
+                            switch (access.phase) {
+                                .capture => {
+                                    const view = place.via orelse ReferenceOperand.current(region);
+                                    try requireLiveObservation(allocator, view, access.write, &sites, &operations);
+                                    try operations.append(allocator, .{ .operation = .{ .property = .{
+                                        .target = frozen,
+                                        .source = view.observation,
+                                        .action = .copy,
+                                    } } });
+                                },
+                                .validate => {
+                                    try requireLiveObservation(allocator, .{ .region = region, .observation = frozen }, access.write, &sites, &operations);
+                                    try operations.append(allocator, try placeGrant(allocator, &sites, access.write, region, .write));
+                                },
+                            }
+                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                            continue;
+                        }
+                    }
+                    const captured = if (block.action == .destination)
+                        block.action.destination.write
                     else if (block.cleanup == .captured)
                         block.cleanup.captured
-                    else if (block.operand == .replacement and graph.node(statement_site.?).content != .assignment)
+                    else if (block.operand == .replacement and block.bindingWrite(graph) == null)
                         statement_site
                     else
                         null;
@@ -1827,7 +1863,7 @@ pub const ReducedRelocations = struct {
                     }
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                     const effect = switch (block.action) {
-                        .capture_destination => unreachable,
+                        .destination => unreachable,
                         .evaluate => |operand| {
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
@@ -2082,6 +2118,12 @@ pub const ReducedRelocations = struct {
                                     });
                                     try self.evaluateOwner(allocator, graph, update.operand, binding, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
                                     try operations.append(allocator, booleanWrite(occupied, true));
+                                    if (block.operand == .replacement and node == .pointer_assignment) {
+                                        // Only the observation used for this write sees
+                                        // the new value. Earlier copies remain stale.
+                                        const place = Place.indirect(graph, &snapshots, node.pointer_assignment.pointer) orelse return error.UnsupportedReplacement;
+                                        if (place.via) |via| try transportObservation(allocator, via.observation.region, .current(target.region), statement, &sites, &operations);
+                                    }
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
@@ -2957,7 +2999,7 @@ pub const ReducedRelocations = struct {
                 const plan = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
                 return .{
                     .binding = plan.ownerBinding() orelse return error.UnsupportedCleanup,
-                    .through = plan.storage == .projected,
+                    .through = plan.storage == .projected and graph.node(plan.storage.projected.target).content != .binding_use,
                     .deinit_fn = plan.deinit_fn,
                     .input = plan.input,
                     .self_field_index = plan.self_field_index,
@@ -3021,6 +3063,10 @@ pub const ReducedRelocations = struct {
                 }
             }
             return publication;
+        }
+
+        fn capturedGeneration(graph: *const Graph.GlobalSemanticGraph, write: Site) !Property {
+            return .{ .region = try privateBacking(graph, write), .kind = .generation_snapshot };
         }
 
         fn privateBacking(graph: *const Graph.GlobalSemanticGraph, site: Site) !u32 {
@@ -3916,10 +3962,15 @@ pub const ReducedRelocations = struct {
                     if (reverse.items.len != 0 or call.callee_value != null) return error.UnsupportedBody;
                     current = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
                 },
-                .move_value => {
-                    // Only transport after a checked custody transition can
-                    // inspect the source snapshots of a moved subvalue.
+                .move_value => |source| {
+                    // Evaluation has already consumed the source. A move
+                    // preserves the path to its stored observations. Only
+                    // taking through a pointer changes the base place.
                     if (!owner_checked) return error.UnsupportedBody;
+                    if (graph.node(source).content != .dereference) {
+                        current = source;
+                        continue;
+                    }
                     const place = try Place.moved(graph, snapshots, current);
                     std.mem.reverse(Projection, reverse.items);
                     return storedReference(boundary, snapshots, place.binding, reverse.items) orelse error.UnsupportedBody;

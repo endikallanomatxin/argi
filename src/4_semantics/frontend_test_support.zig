@@ -4537,6 +4537,65 @@ test "production compositional safety propagates errors through cleanup and guar
     });
 }
 
+test "compositional replacement checks the captured destination and renews only its writer" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\drops :: Int32 = 0
+        \\Owner := (.number: Int32, .borrow: &Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {
+        \\    drops = drops * 5 + self&.borrow&
+        \\})
+        \\forward := (.value: Owner) -> (.result: Owner) { result = ~value }
+        \\route := (.value: Owner, .other: Owner) -> (.result: Owner) {
+        \\    local ::= ~value
+        \\    view := $&local
+        \\    via := view
+        \\
+    ;
+    const suffix =
+        \\
+        \\}
+        \\consume := (.p: &Int32, .q: &Int32) -> () {
+        \\    first: Owner = (.number = 7, .borrow = p)
+        \\    second: Owner = (.number = 8, .borrow = q)
+        \\    selected := route(.value = ~first, .other = ~second)
+        \\    if selected.number != 8 { abort }
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    num: Int32 = 2
+        \\    num2: Int32 = 3
+        \\    consume(.p = &num, .q = &num2)
+        \\    status_code = drops
+        \\}
+    ;
+    // Each cleanup must run once, in order, using its own capture.
+    inline for (.{
+        "local = ~other\n    result = ~local",
+        "[$&local]&= ~other\n    result = ~local",
+        "via&= forward(.value = ~other).result\n    result = ~via&",
+        "former ::= ~[$&local]&\n    [$&local]&= ~other\n    result = ~local",
+    }, 0..) |body, index| {
+        try std.testing.expectEqual(@as(i128, 13), try environment.execute(.{
+            .name = std.fmt.comptimePrint("selected_replacement_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ body ++ suffix }},
+        }, .{}));
+    }
+    inline for (.{
+        .{ "view&= ~other\n    result = ~via&", "~via&" },
+        .{ "former ::= ~[$&local]&\n    [$&local]&= ~other\n    result = ~via&", "~via&" },
+        .{ "deinit(.self = $&local)\n    via&= ~other\n    result = ~local", "via&=" },
+        .{ "via&= forward(.value = ~local).result\n    result = ~other", "via&=" },
+        .{ "[$&local]&= forward(.value = ~local).result\n    result = ~other", "&= forward" },
+    }, 0..) |case, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("expired_replacement_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ case[0] ++ suffix }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = case[1] },
+        });
+    }
+}
+
 test "production compositional safety preserves preparation order for owner replacement" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

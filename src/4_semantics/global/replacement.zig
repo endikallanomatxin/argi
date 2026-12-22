@@ -239,7 +239,8 @@ fn expectCaptureOrder(a: @import("std").mem.Allocator, graph: *const g.GlobalSem
     const flow = try @import("../safety/structured_flow.zig").Flow.lowerEffects(a, graph, body);
     defer flow.deinit(a);
     const capture = flow.blocks[flow.entry];
-    try testing.expectEqual(transition.write, capture.action.capture_destination);
+    try testing.expectEqual(transition.write, capture.action.destination.write);
+    try testing.expectEqual(.capture, capture.action.destination.phase);
     const prepare = flow.blocks[capture.successors[0].?];
     try testing.expectEqual(transition.prepared, graph.node(prepare.action.statement).content.binding_declaration);
     const cleanup = flow.blocks[prepare.successors[0].?];

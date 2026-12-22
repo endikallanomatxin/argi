@@ -10,13 +10,14 @@ const SemanticLoop = dataflow.SemanticLoop;
 
 pub const Flow = struct {
     pub const Block = struct {
+        const DestinationPhase = enum { capture, validate };
         pub const Action = union(enum) {
             none,
             statement: graph.GlobalNodeId,
             evaluate: graph.GlobalNodeId,
             // Evaluate the destination once, before preparing the RHS. The
             // write site identifies the same selection at cleanup and commit.
-            capture_destination: graph.GlobalNodeId,
+            destination: struct { write: graph.GlobalNodeId, phase: DestinationPhase },
             leave_scope: graph.GlobalBlockId,
             condition: struct {
                 expression: graph.GlobalNodeId,
@@ -38,6 +39,18 @@ pub const Flow = struct {
 
         pub const BindingWrite = struct { binding: graph.GlobalBindingId, value: graph.GlobalNodeId };
 
+        /// A checked pointer write can select an entire lexical place. The
+        /// global replacement verifier has already matched its cleanup target
+        /// with the destination used by both backends.
+        pub fn selectedBinding(semantic: *const graph.GlobalSemanticGraph, write: graph.GlobalNodeId) ?graph.GlobalBindingId {
+            const node = semantic.node(write).content;
+            if (node != .pointer_assignment) return null;
+            const target = semantic.node(node.pointer_assignment.cleanup_target orelse return null).content;
+            if (target != .binding_use) return null;
+            const ty = semantic.binding(target.binding_use).ty;
+            return if (@import("value_shape.zig").transport(semantic, ty).movesOwner()) target.binding_use else null;
+        }
+
         /// Discovery and transfer must agree on the producer, including
         /// a result evaluated inside a sequence or a replacement commit.
         pub fn bindingWrite(self: Block, semantic: *const graph.GlobalSemanticGraph) ?BindingWrite {
@@ -46,10 +59,16 @@ pub const Flow = struct {
             const binding = switch (node) {
                 .binding_declaration => |binding| binding,
                 .assignment => |assignment| assignment.binding,
+                .pointer_assignment => selectedBinding(semantic, self.action.statement) orelse return null,
                 else => return null,
             };
             const value = switch (self.operand) {
-                .original => if (node == .assignment) node.assignment.value else semantic.binding(binding).initialization orelse return null,
+                .original => switch (node) {
+                    .binding_declaration => semantic.binding(binding).initialization orelse return null,
+                    .assignment => |write| write.value,
+                    .pointer_assignment => |write| write.value,
+                    else => unreachable,
+                },
                 .result, .replacement => |value| value,
             };
             return .{ .binding = binding, .value = value };
@@ -285,6 +304,10 @@ const Builder = struct {
         return target;
     }
 
+    fn lowerDestination(self: *Builder, write: graph.GlobalNodeId, phase: Flow.Block.DestinationPhase, next: usize) !usize {
+        return self.append(.{ .action = .{ .destination = .{ .write = write, .phase = phase } }, .successors = .{ next, null } });
+    }
+
     fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const node = self.semantic.node(id);
         switch (node.content) {
@@ -329,6 +352,15 @@ const Builder = struct {
                     return self.lowerBlock(block, next, on_return, parent);
                 return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
             },
+            .pointer_assignment => {
+                if (!self.expand_sequences or Flow.Block.selectedBinding(self.semantic, id) == null)
+                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
+                // A vacant destination has no old destructor. Initializing
+                // its contents preserves the captured storage generation.
+                const validate = try self.lowerDestination(id, .validate, next);
+                const write = try self.append(.{ .action = .{ .statement = id }, .successors = .{ validate, null } });
+                return self.lowerDestination(id, .capture, write);
+            },
             .replacement => {
                 if (!self.expand_sequences)
                     return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
@@ -350,14 +382,21 @@ const Builder = struct {
                     .successors = .{ tail, null },
                 });
                 const cleanup = try self.lowerNode(nodes[1], commit, on_return, parent);
-                const prepare = try self.lowerNode(nodes[0], cleanup, on_return, parent);
-                if (self.semantic.node(replacement.write).content == .assignment) return prepare;
-                if (self.blocks.items[cleanup].cleanup != .whole) return error.UnsupportedReplacement;
-                self.blocks.items[cleanup].cleanup = .{ .captured = replacement.write };
-                return self.append(.{
-                    .action = .{ .capture_destination = replacement.write },
-                    .successors = .{ prepare, null },
-                });
+                if (self.semantic.node(replacement.write).content == .assignment)
+                    return self.lowerNode(nodes[0], cleanup, on_return, parent);
+
+                // Recheck the selected generation after evaluating the RHS
+                // and before the old destructor can retire that generation.
+                // A failed preparation never reaches this continuation.
+                const before_cleanup = if (Flow.Block.selectedBinding(self.semantic, replacement.write) != null)
+                    try self.lowerDestination(replacement.write, .validate, cleanup)
+                else projected: {
+                    if (self.blocks.items[cleanup].cleanup != .whole) return error.UnsupportedReplacement;
+                    self.blocks.items[cleanup].cleanup = .{ .captured = replacement.write };
+                    break :projected cleanup;
+                };
+                const prepare = try self.lowerNode(nodes[0], before_cleanup, on_return, parent);
+                return self.lowerDestination(replacement.write, .capture, prepare);
             },
             .break_statement => return (parent orelse return error.InvalidLoopControl).on_break,
             .continue_statement => return (parent orelse return error.InvalidLoopControl).on_continue,
