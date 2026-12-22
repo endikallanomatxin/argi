@@ -109,8 +109,8 @@ pub const Environment = struct {
     }
 
     fn run(self: *Environment, a: std.mem.Allocator, files: []const sf.SourceFile, root: []const u8, expected_diagnostic: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
-        // Shared immutable facts intentionally borrow the compilation lifetime.
-        // This is not an assertion that all inference scratch is freed individually.
+        // Keep the checker outside the frontend arena so the test allocator
+        // can detect leaked publications and scratch on either outcome.
         var invocation = std.heap.ArenaAllocator.init(a);
         defer invocation.deinit();
         const work = invocation.allocator();
@@ -119,6 +119,7 @@ pub const Environment = struct {
         var pipeline = frontend.FrontendPipeline.init(work, self.io, &diagnostics, .{
             .entry_module_dir = root,
             .module_cache = &self.cache,
+            .safety_allocator = a,
         });
         defer pipeline.deinit();
         var failure: ?anyerror = null;

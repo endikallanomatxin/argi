@@ -63,7 +63,6 @@ pub const FrontendPipeline = struct {
     global_unit: ?@import("../4_semantics/global/reachability.zig").FunctionSet = null,
     global_safety_stats: global_safety_checker.Stats = .{},
     safety_ctx: ?global_safety_checker.Checker = null,
-    safety_arena: ?*std.heap.ArenaAllocator = null,
     safety_ns: u64 = 0,
     module_semantizing_ns: u64 = 0,
     global_semantic_ns: u64 = 0,
@@ -453,13 +452,10 @@ pub const FrontendPipeline = struct {
     fn analyzeGlobalSafety(self: *FrontendPipeline) !void {
         self.clearSafety();
         const graph = &self.global_graph.?;
-        // Immutable safety facts live for the checked unit. Branch tables use
-        // the reclaimable pipeline allocator instead of accumulating in it.
-        const arena = try self.allocator.create(std.heap.ArenaAllocator);
+        // The publisher owns the reduced graphs. Its worklists, intermediate
+        // graphs and per-body arenas must be reclaimable before the unit ends.
         const safety_allocator = self.options.safety_allocator orelse self.allocator;
-        arena.* = .init(safety_allocator);
-        self.safety_arena = arena;
-        self.safety_ctx = global_safety_checker.Checker.init(arena.allocator(), self.diagnostics, graph);
+        self.safety_ctx = global_safety_checker.Checker.init(safety_allocator, self.diagnostics, graph);
         self.safety_ctx.?.cancellation = self.options.cancellation;
         const safety_start = std.Io.Timestamp.now(self.io, .boot).nanoseconds;
         defer self.safety_ns = @intCast(std.Io.Timestamp.now(self.io, .boot).nanoseconds - safety_start);
@@ -867,11 +863,6 @@ pub const FrontendPipeline = struct {
     fn clearSafety(self: *FrontendPipeline) void {
         if (self.safety_ctx) |*ctx| ctx.deinit();
         self.safety_ctx = null;
-        if (self.safety_arena) |arena| {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
-        self.safety_arena = null;
     }
 
     fn clearModuleGraphs(self: *FrontendPipeline) void {
