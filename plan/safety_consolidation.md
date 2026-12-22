@@ -102,6 +102,15 @@ backends separately from static acceptance.
 
 ### Two owners across a call
 
+The storage publication test establishes two regions, retires either one
+or keeps both, then returns an owner through an intermediate function.
+Its two fields can denote the same live region or two independent ones.
+The caller can retire each live region once. The repeated retirement
+fails at the second use of that region. A graph control permutes the
+result interface and hides a still-owned local to check that projection
+retains the destruction obligation. This covers named storage, leaving
+an unbounded population of hidden members open.
+
 The frontend test `compositional cleanup follows the surviving owner`
 checks eight combinations of direct and forwarded calls, selected owner
 and aliased captures. Move both arguments into lexical owners. One is

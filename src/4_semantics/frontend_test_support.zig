@@ -632,6 +632,66 @@ test "production compositional safety distinguishes projected reads from escapin
     });
 }
 
+test "compositional publication retains exactly the storage reachable through the returned owner" {
+    const allocator = std.testing.allocator;
+    inline for (.{ "first", "second", "both" }) |kept| {
+        var environment = try Environment.init(allocator, std.testing.io);
+        defer environment.deinit();
+        const file = for (environment.core.items) |*candidate| {
+            if (std.mem.endsWith(u8, candidate.path, "/heap_allocation/AcquiredStorage.rg")) break candidate;
+        } else return error.MissingCoreAcquiredStorage;
+        const original = file.code;
+        const both = comptime std.mem.eql(u8, kept, "both");
+        const local = if (comptime std.mem.eql(u8, kept, "first")) "second" else "first";
+        const export_owner = if (both)
+            "    owner = (.handle = first, .other = second)\n"
+        else
+            "    _retire_storage(.storage = " ++ local ++ ")\n    owner = (.handle = " ++ kept ++ ", .other = " ++ kept ++ ")\n";
+        const source = (
+            \\TestLease := (.handle: RawPointer#(UInt8), .other: RawPointer#(UInt8))
+            \\implement Deinit#(TestLease) (.deinit = (.self: $&TestLease) -> () {})
+            \\test_pick := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> (.owner: TestLease) {
+            \\    a ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+            \\    if a == 0 { abort }
+            \\    first ::= _establish_storage(.address = a, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
+            \\    b ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+            \\    if b == 0 { abort }
+            \\    second ::= _establish_storage(.address = b, .extent = 8, .size = 4, .alignment = 4, .root = root).raw
+            \\
+        ) ++ export_owner ++ "}\n" ++ (
+            \\test_forward_lease := (.ffi: $&ForeignFunctionInterface, .root: &Any) -> (.owner: TestLease) {
+            \\    owner = test_pick(.ffi = ffi, .root = root)
+            \\}
+            \\test_release := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
+            \\    lease ::= test_forward_lease(.ffi = ffi, .root = root)
+            \\    _retire_storage(.storage = lease.handle)
+            \\
+        ) ++ (if (both) "    _retire_storage(.storage = lease.other)\n" else "") ++
+            \\    if twice { _retire_storage(.storage = lease.other) }
+            \\}
+        ;
+        const extended = try std.mem.concat(allocator, u8, &.{ original, "\n", source });
+        defer allocator.free(extended);
+        file.code = extended;
+        defer file.code = original;
+        inline for (.{ "false", "true" }) |twice| {
+            _ = try environment.check(.{
+                .name = "export_" ++ kept ++ "_" ++ twice,
+                .files = &.{.{ .path = "main.rg", .code = (
+                    \\main := () -> () {
+                    \\    ffi ::= ForeignFunctionInterface()
+                    \\    parent: UInt8 = 0
+                    \\    test_release(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference, .twice =
+                ) ++ twice ++ ")\n}" }},
+                .diagnostic = if (comptime std.mem.eql(u8, twice, "true"))
+                    .{ .origin = .bundled_core, .message = "reference requires live backing storage", .marker = "_retire_storage(.storage = lease.other) }" }
+                else
+                    null,
+            });
+        }
+    }
+}
+
 test "compositional safety checks deferred native acquisition outcomes" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

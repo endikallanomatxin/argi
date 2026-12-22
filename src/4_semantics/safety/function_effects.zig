@@ -782,7 +782,7 @@ pub const FunctionEffects = struct {
             }
             // The producer can assign into a local declared before a
             // branch. Its outcome and receipt follow the destination slot.
-            const first_leaf = value_ports.items.len;
+            const result_count = value_ports.items.len;
             var acquisitions: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Acquisition) = .empty;
             defer acquisitions.deinit(allocator);
             for (flow.blocks) |block| {
@@ -873,19 +873,11 @@ pub const FunctionEffects = struct {
                     try appendReceiptPort(.acquisition_receipt, allocator, paths.allocator(), route.to, route_path.items, &next_region, &ports, &value_ports);
                 }
             }
-            // Only result paths belong to the public prefix. Local receipt
-            // coordinates follow private storage and are projected at exit.
-            var value_end = input_count + first_leaf;
-            for (value_ports.items[first_leaf..], first_leaf..) |leaf, index| {
-                if (std.mem.indexOfScalar(Graph.GlobalBindingId, results, leaf.binding) == null) continue;
-                std.mem.swap(Port, &value_ports.items[value_end - input_count], &value_ports.items[index]);
-                std.mem.swap(Property, &ports.items[value_end], &ports.items[input_count + index]);
-                value_end += 1;
-            }
-            const local_receipts = ports.items.len - value_end;
-            // One private backing coordinate per establishment site, distinct
-            // from the slot containing the copyable address. A repeat must
-            // prove vacancy before it can renew this coordinate.
+            const backing_start = ports.items.len;
+            // Instantiate each exported storage identity once per site. The
+            // first is indexed by the site itself. Further identities occupy
+            // the same fresh namespace as individually exposed result slots.
+            var next_private = graph.bindings.items.len + graph.nodes.items.len + 2;
             var staging: ?u32 = null;
             var storage_sites = body_nodes.keyIterator();
             while (storage_sites.next()) |site| {
@@ -903,20 +895,27 @@ pub const FunctionEffects = struct {
                         } else continue;
                     }
                     const callee = try self.discoverFlow(target_fn) orelse continue;
+                    var first = true;
                     for (callee.outputs) |output| {
                         if (output.property.kind != .acquisition_origin) continue;
                         if (std.mem.indexOfScalar(Graph.GlobalBindingId, callee.results, output.binding) == null)
                             staging = Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + graph.nodes.items.len) orelse return error.GraphTooLarge);
-                        break;
-                    } else continue;
+                        if (first) {
+                            first = false;
+                            try appendBacking(allocator, &ports, try privateBacking(graph, site.*));
+                        } else {
+                            try appendBacking(allocator, &ports, Property.lexicalRegion(std.math.cast(u31, next_private) orelse return error.GraphTooLarge));
+                            next_private += 1;
+                        }
+                    }
+                    continue;
                 }
                 const region = try privateBacking(graph, site.*);
                 try appendBacking(allocator, &ports, region);
             }
             if (staging) |region| try appendBacking(allocator, &ports, region);
 
-            const backing_end = ports.items.len - local_receipts;
-            if (local_receipts != 0) std.mem.rotate(Property, ports.items[value_end..], local_receipts);
+            const backing_end = ports.items.len;
             // A by-value parameter starts in an initialized local slot.
             // Materialize it only when its occupancy can change.
             for (input) |binding| {
@@ -1070,7 +1069,7 @@ pub const FunctionEffects = struct {
                     .paths = edge_arena.allocator(),
                     .binding = result,
                     .exposed = use.exposed.items,
-                    .base = @as(usize, graph.bindings.items.len) + graph.nodes.items.len + 2,
+                    .base = next_private,
                     .start = place_start,
                     .ports = &ports,
                     .values = &value_ports,
@@ -1644,16 +1643,25 @@ pub const FunctionEffects = struct {
                                         break @intCast(coordinate);
                                 } else return error.UnsupportedBody;
                             }
+                            var backing_cursor: ?usize = null;
                             for (callee.outputs, mapping[formal_inputs.len..]) |formal, *slot| {
                                 // Backing is a call output even when its owner
                                 // travels through a modified argument.
                                 if (Property.isLexicalRegion(formal.property.region)) {
                                     if (formal.binding != selected_result and std.mem.indexOfScalar(Graph.GlobalBindingId, callee.results, formal.binding) != null)
                                         return error.UnsupportedBody;
-                                    const region = try privateBacking(graph, call_site);
-                                    slot.* = for (ports.items[value_end..backing_end], value_end..) |candidate, coordinate| {
-                                        if (candidate.region == region and candidate.kind == formal.property.kind) break @intCast(coordinate);
-                                    } else return error.InvalidInterface;
+                                    // Each backing is a complete bundle in publication
+                                    // order. Bind its properties together, independent
+                                    // of how many addresses designate that storage.
+                                    const next = backing_cursor orelse start: {
+                                        const region = try privateBacking(graph, call_site);
+                                        for (ports.items[backing_start..backing_end], backing_start..) |candidate, coordinate|
+                                            if (candidate.region == region) break :start coordinate;
+                                        return error.InvalidInterface;
+                                    };
+                                    if (next >= backing_end or ports.items[next].kind != formal.property.kind) return error.InvalidInterface;
+                                    slot.* = @intCast(next);
+                                    backing_cursor = next + 1;
                                     continue;
                                 }
                                 if (formal.binding != selected_result) {
@@ -2747,7 +2755,7 @@ pub const FunctionEffects = struct {
             for (ports.items[input_count..], input_count..) |property, coordinate| {
                 // Inactive alternatives must publish a complete vacant region.
                 // No output may depend on the caller's previous backing state.
-                if (coordinate >= value_end and coordinate < backing_end) {
+                if (coordinate >= backing_start and coordinate < backing_end) {
                     const action: effect_instruction.Action = switch (property.kind) {
                         .generation => .fresh,
                         .reference_origin, .generation_snapshot => .clear_observation,
@@ -2814,7 +2822,7 @@ pub const FunctionEffects = struct {
             }
             // All positions in the partition are now known occupied. Plain
             // result leaves publish that proof, including stores via a call.
-            for (value_ports.items[0 .. value_end - input_count]) |leaf| {
+            for (value_ports.items[0..result_count]) |leaf| {
                 if (leaf.property.kind != .local_control) continue;
                 if (coveringPlace(result_places, leaf.binding, leaf.projections) != null)
                     try post.append(allocator, booleanWrite(leaf.property, true));
@@ -2861,7 +2869,7 @@ pub const FunctionEffects = struct {
                     if (port.property.kind == .value_occupied and !effect.exitIsBooleanConstant(coordinate, false))
                         return error.UnsupportedBody;
                 }
-                for (value_ports.items[value_end - input_count .. place_start]) |leaf| {
+                for (value_ports.items[result_count..place_start]) |leaf| {
                     if (leaf.property.kind != .occupancy) continue;
                     const coordinate = try propertyCoordinate(ports.items, leaf.property);
                     if (!effect.exitIsBooleanConstant(coordinate, false)) return error.UnsupportedBody;
@@ -2870,17 +2878,24 @@ pub const FunctionEffects = struct {
             // Export a private region only through a returned owner that
             // observes it whenever custody survives. The address itself remains
             // copyable. The associated storage ports occur exactly once.
-            var public_count = value_end;
             var outputs: std.ArrayList(Port) = .empty;
             defer outputs.deinit(allocator);
-            try outputs.appendSlice(allocator, value_ports.items[0 .. value_end - input_count]);
-            while (public_count < backing_end) {
-                const region = ports.items[public_count].region;
-                const custody = for (ports.items[public_count..backing_end], public_count..) |property, index| {
-                    if (property.region != region) return error.InvalidInterface;
+            for (value_ports.items[0..place_start]) |leaf| {
+                if (std.mem.indexOfScalar(Graph.GlobalBindingId, results, leaf.binding) != null)
+                    try outputs.append(allocator, leaf);
+            }
+            // Inspect every backing independently. Discharging a private
+            // allocation cannot hide the next live result. Projection checks
+            // the dispositions of all omitted regions on every normal exit.
+            var cursor_backing = backing_start;
+            while (cursor_backing < backing_end) {
+                const start = cursor_backing;
+                const region = ports.items[start].region;
+                while (cursor_backing < backing_end and ports.items[cursor_backing].region == region) cursor_backing += 1;
+                const custody = for (ports.items[start..cursor_backing], start..) |property, index| {
                     if (property.kind == .custody) break index;
                 } else return error.InvalidInterface;
-                const owner = for (0..value_end) |observation| {
+                const owner = for (0..input_count + result_count) |observation| {
                     const leaf = if (observation < input_count) boundary.items[observation] else value_ports.items[observation - input_count];
                     if (leaf.property.kind != .reference_origin) continue;
                     // A borrowed slot can export fresh storage only as part of
@@ -2901,10 +2916,14 @@ pub const FunctionEffects = struct {
                         if (replacement) |field| if (!try effect.exitProvesFreshCustody(allocator, field, custody)) break;
                         reachable = true;
                     } else if (reachable) break leaf.binding;
-                } else break;
-                while (public_count < backing_end and ports.items[public_count].region == region) : (public_count += 1)
-                    try outputs.append(allocator, .{ .binding = owner, .property = ports.items[public_count] });
+                } else continue;
+                for (ports.items[start..cursor_backing]) |property|
+                    try outputs.append(allocator, .{ .binding = owner, .property = property });
             }
+            const published_ports = try allocator.alloc(Property, input_count + outputs.items.len);
+            defer allocator.free(published_ports);
+            @memcpy(published_ports[0..input_count], ports.items[0..input_count]);
+            for (outputs.items, published_ports[input_count..]) |output, *slot| slot.* = output.property;
             const framed = try allocator.alloc(bool, boundary.items.len);
             defer allocator.free(framed);
             for (boundary.items, framed) |port, *slot|
@@ -2912,7 +2931,7 @@ pub const FunctionEffects = struct {
                 // Replacing a stored reference publishes its snapshot with its origin.
                 slot.* = port.projections.len != 0 and port.property.kind == .generation_snapshot and !port.stored_observation;
             if (input_count != ports.items.len or std.mem.indexOfScalar(bool, framed, true) != null) {
-                const projected = effects.projectBoundary(allocator, ports.items[0..public_count], input_count, framed) catch |err| switch (err) {
+                const projected = effects.projectBoundary(allocator, published_ports, input_count, framed) catch |err| switch (err) {
                     error.OutstandingAcquisitionReceipt => return error.UnsupportedAcquisition,
                     error.OutstandingExecution => return error.UnsupportedExecution,
                     else => return err,
@@ -2924,12 +2943,12 @@ pub const FunctionEffects = struct {
             // it. Projected fields and observation bundles retain only
             // what the effect uses. Explicit results keep their coordinates.
             if (effects.effects.items.len == 0) {
-                try effects.retainInvocation(allocator, ports.items[0..public_count]);
+                try effects.retainInvocation(allocator, published_ports);
             } else reduce: {
                 for (boundary.items) |port| {
                     if (port.projections.len != 0 or port.property.kind == .reference_origin) break;
                 } else break :reduce;
-                var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, public_count);
+                var observed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, published_ports.len);
                 defer observed.deinit(allocator);
                 try effects.includeObservedPorts(allocator, &observed);
                 var addressed_regions: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -2955,7 +2974,7 @@ pub const FunctionEffects = struct {
                     kept += 1;
                 }
                 if (kept == boundary.items.len) break :reduce;
-                try retained.appendSlice(allocator, ports.items[input_count..public_count]);
+                try retained.appendSlice(allocator, published_ports[input_count..]);
                 const reduced = try effects.projectUnusedInputs(allocator, retained.items);
                 effects.deinit(allocator);
                 effects = reduced;

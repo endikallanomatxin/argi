@@ -233,8 +233,9 @@ They share the same identities, guarded leaves and ordered checks.
 ### Implementation order and deletion criteria
 
 The current publisher has one inference entry, `inferFlow`. A statement
-outside structured lowering fails explicitly. The relocation-only
-interpreter remains a test oracle. Structural classification in
+outside structured lowering fails explicitly. The independent oracles
+in `publication_test.zig` and `owner_transfer_test.zig` compare concrete
+steps with the production DAG. Structural classification in
 `value_shape.transport` still lacks a residual population, erased calls
 have limited access proofs, recursive calls can hit a pending publication,
 and pairing alternatives before reduction can still multiply work.
@@ -354,6 +355,15 @@ saved observation. Keep [target coverage](reference_target_coverage.md)
 distinct from validity. Do not equate silent guards with safety checks.
 
 ### Linear transport
+
+Publication selects roots by property identity. The result order can
+differ from local construction order. Rebase the identities reached from
+those roots and the ordered checks. An entry value must come from an
+input, while the name of a newly established region only needs a surviving
+port. Reject a hidden obligation even if none of its values are read.
+Call binding gives each exposed backing its own place at the call site.
+Two fields observing one region still designate one place. Two live
+regions returned by the same call must remain distinct.
 
 Use `move_linear` for a receipt or a custody token crossing a known
 value or storage boundary. The destination must be vacant before the

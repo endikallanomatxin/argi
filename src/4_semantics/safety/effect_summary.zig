@@ -2242,7 +2242,7 @@ pub const EffectSummary = struct {
             // A complete binding supplies entry storage even for result
             // slots (e.g. acquisition vacancy checks). Preserve the stricter
             // local projection check when discarding coordinates.
-            live = try self.checkLocalProjection(allocator, self.ports.len, if (partial) input_count else self.ports.len, framed, binding);
+            live = try self.checkLocalProjection(allocator, if (partial) input_count else self.ports.len, framed, binding);
         }
 
         // A terminal prefix or an identity suffix leaves the prefix intact.
@@ -2252,7 +2252,7 @@ pub const EffectSummary = struct {
                 return prior.share();
         }
 
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, &.{}, live, call);
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, null, live, call);
     }
 
     const CallBinding = struct {
@@ -2284,7 +2284,7 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, framed_outputs: []const bool, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding) !EffectSummary {
+    fn composeTerms(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, substitution: ?[]const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, projection: ?struct { producers: []const u32, framed: []const bool }, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding) !EffectSummary {
         var builder = try Builder.init(allocator, ports, prefix);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
@@ -2315,16 +2315,21 @@ pub const EffectSummary = struct {
             return builder.seal(allocator);
         }
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
-        const binding = substitution orelse {
-            for (self.outputs.items[0..ports.len], 0..) |output, index| {
-                const value = if (index < framed_outputs.len and framed_outputs[index])
-                    try builder.intern(allocator, .{ .input = @intCast(index) })
+        if (substitution == null or projection != null) {
+            // A projection is injective. Unlike an arbitrary call binding it
+            // cannot introduce new aliases or merge two formal updates.
+            for (0..ports.len) |to| {
+                const from = if (projection) |p| p.producers[to] else to;
+                const framed = if (projection) |p| from < p.framed.len and p.framed[from] else false;
+                const value = if (framed)
+                    try builder.intern(allocator, .{ .input = @intCast(to) })
                 else
-                    try builder.reduceDecisionRoot(allocator, imported.root(output));
+                    try builder.reduceDecisionRoot(allocator, imported.root(self.outputs.items[from]));
                 try builder.appendOutput(allocator, value);
             }
             return builder.seal(allocator);
-        };
+        }
+        const binding = substitution.?;
         var scratch: ?Coordinates = null;
         defer if (scratch) |*index| index.deinit(allocator);
         if (call) |results| {
@@ -2505,7 +2510,7 @@ pub const EffectSummary = struct {
         // Sealed publications have either a complete exit vector or no normal exit.
         const terminal = !first.has_normal_exit;
         if (first.owner != null and (second.identity or terminal or first.provesChecks(second))) return first.share();
-        return second.composeTerms(allocator, first.ports, null, first, diagnostics, &.{}, null, null);
+        return second.composeTerms(allocator, first.ports, null, first, diagnostics, null, null, null);
     }
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
@@ -3123,31 +3128,75 @@ pub const EffectSummary = struct {
             return self.projectBoundary(allocator, ports, input_count, &.{});
         }
 
-        /// Frame entry observations stored in by-value argument fields.
-        /// Checks keep seeing the local updates performed during the call.
+        /// Publish the selected results and storage identities in interface
+        /// order. Local construction order does not determine what escapes.
+        /// A framed snapshot can affect checks inside the function while
+        /// the caller keeps the observation it supplied on entry.
         pub fn projectBoundary(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, input_count: usize, framed_outputs: []const bool) !Closure {
             for (framed_outputs, 0..) |framed, index| {
                 if (framed and (index >= input_count or index >= ports.len or ports[index].kind != .generation_snapshot))
                     return error.InvalidInterface;
             }
+            return self.project(allocator, ports, input_count, framed_outputs);
+        }
+
+        /// At a published boundary an omitted input must also be unchanged.
+        pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
+            return self.project(allocator, ports, null, &.{});
+        }
+
+        fn project(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property, frame_inputs: ?usize, framed_outputs: []const bool) !Closure {
             var result: Closure = .{};
             errdefer result.deinit(allocator);
             if (self.effects.items.len == 0) return result;
-            const source_ports = self.effects.items[0].ports;
-            const public_count = ports.len;
-            if (input_count > public_count or public_count > source_ports.len or !sameInterface(source_ports[0..public_count], ports))
-                return error.InvalidInterface;
-            for (source_ports[public_count..]) |property| {
-                if (property.kind.followsStorageAlias() and !Property.isLexicalRegion(property.region))
-                    return error.InvalidInterface;
+            const source = &self.effects.items[0];
+            if (ports.len > source.ports.len) return error.InvalidInterface;
+            if (frame_inputs) |n| {
+                if (n > ports.len or !sameInterface(source.ports[0..n], ports[0..n])) return error.InvalidInterface;
             }
+
+            // The forward map rebases every identity in the surviving terms.
+            // The inverse map gives each published root a unique producer.
+            const binding = try allocator.alloc(u32, source.ports.len);
+            defer allocator.free(binding);
+            @memset(binding, discarded_result);
+            const producers = try allocator.alloc(u32, ports.len);
+            defer allocator.free(producers);
+            var scratch: ?Coordinates = null;
+            defer if (scratch) |*index| index.deinit(allocator);
+            const coordinates = try source.portIndex(allocator, &scratch);
+            for (ports, producers, 0..) |property, *producer, to| {
+                const from = coordinates.get(property) orelse return error.InvalidInterface;
+                if (binding[from] != discarded_result) return error.InvalidInterface;
+                binding[from] = @intCast(to);
+                producer.* = from;
+            }
+            if (frame_inputs != null) {
+                for (source.ports, binding) |property, to| {
+                    if (to == discarded_result and property.kind.followsStorageAlias() and !Property.isLexicalRegion(property.region))
+                        return error.InvalidInterface;
+                }
+            }
+
             var index: EffectIndex = .empty;
             defer index.deinit(allocator);
             for (self.effects.items) |*effect| {
-                if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                var live = try effect.checkLocalProjection(allocator, public_count, input_count, framed_outputs, null);
+                if (!sameInterface(effect.ports, source.ports)) return error.InvalidInterface;
+                if (frame_inputs == null and effect.has_normal_exit) {
+                    for (binding, 0..) |to, from| {
+                        if (to == discarded_result and !effect.framedBySelection(from, binding)) return error.ObservableInput;
+                    }
+                }
+                var live = effect.checkLocalProjection(allocator, frame_inputs orelse source.ports.len, framed_outputs, binding) catch |err| {
+                    if (frame_inputs == null and (err == error.UninitializedLocalValue or err == error.UnpublishedStorageIdentity))
+                        return error.ObservableInput;
+                    return err;
+                };
                 defer live.deinit(allocator);
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, null, null, null, framed_outputs, live, null));
+                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, .{
+                    .producers = producers,
+                    .framed = framed_outputs,
+                }, live, null));
             }
             try result.reduceAlternatives(allocator);
             return result;
@@ -3187,43 +3236,6 @@ pub const EffectSummary = struct {
                 var live = try effect.walkEntryDependencies(allocator, &pending, Mark{ .retained = retained });
                 live.deinit(allocator);
             }
-        }
-
-        /// Retain an ordered subset of the interface. An omitted port must
-        /// be framed, and no retained output or check may depend on it.
-        pub fn projectUnusedInputs(self: *const Closure, allocator: std.mem.Allocator, ports: []const Property) !Closure {
-            var result: Closure = .{};
-            errdefer result.deinit(allocator);
-            if (self.effects.items.len == 0) return result;
-            const source_ports = self.effects.items[0].ports;
-            const binding = try allocator.alloc(u32, source_ports.len);
-            defer allocator.free(binding);
-            var retained: usize = 0;
-            for (source_ports, binding) |property, *coordinate| {
-                if (retained < ports.len and std.meta.eql(property, ports[retained])) {
-                    coordinate.* = @intCast(retained);
-                    retained += 1;
-                } else coordinate.* = discarded_result;
-            }
-            if (retained != ports.len) return error.InvalidInterface;
-            var index: EffectIndex = .empty;
-            defer index.deinit(allocator);
-            for (self.effects.items) |*effect| {
-                if (!sameInterface(effect.ports, source_ports)) return error.InvalidInterface;
-                if (effect.has_normal_exit) {
-                    for (binding, 0..) |coordinate, formal| {
-                        if (coordinate == discarded_result and !effect.framedBySelection(formal, binding)) return error.ObservableInput;
-                    }
-                }
-                var live = effect.checkLocalProjection(allocator, source_ports.len, source_ports.len, &.{}, binding) catch |err| {
-                    if (err == error.UninitializedLocalValue or err == error.UnpublishedStorageIdentity) return error.ObservableInput;
-                    return err;
-                };
-                defer live.deinit(allocator);
-                try result.appendDistinct(allocator, &index, try effect.composeTerms(allocator, ports, binding, null, null, &.{}, live, null));
-            }
-            try result.reduceAlternatives(allocator);
-            return result;
         }
 
         fn commonEntryChecks(first: *const EffectSummary, second: *const EffectSummary) usize {
@@ -3495,47 +3507,36 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn appendOutputRoots(self: *const EffectSummary, allocator: std.mem.Allocator, pending: *std.ArrayList(Id), count: usize, framed: []const bool, selection: ?[]const u32) !void {
-        if (!self.has_normal_exit) return;
-        for (self.outputs.items[0..count], 0..) |output, index| {
-            if (index < framed.len and framed[index]) continue;
-            if (selection) |binding| if (binding[index] == discarded_result or binding[index] == absent_input) continue;
-            try pending.append(allocator, output);
-        }
-    }
-
-    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, public_count: usize, input_count: usize, framed_outputs: []const bool, selection: ?[]const u32) !std.DynamicBitSetUnmanaged {
-        if (self.has_normal_exit) {
-            for (self.ports, 0..) |property, port| {
-                const omitted = port >= public_count or
-                    (if (selection) |binding| binding[port] == discarded_result else false);
-                if (!omitted or !property.kind.requiresDisposition()) continue;
-                if (selection != null and port < input_count and property.kind.isCustody() and self.framedBySelection(port, selection.?)) continue;
-                if (self.outstandingDisposition(port)) |err| return err;
-            }
-        }
+    /// A substitution decides which roots survive. Every dropped obligation
+    /// must have been discharged, unless its entry remains with the caller.
+    fn checkLocalProjection(self: *const EffectSummary, allocator: std.mem.Allocator, input_count: usize, framed: []const bool, binding: []const u32) !std.DynamicBitSetUnmanaged {
         var pending: std.ArrayList(Id) = .empty;
         defer pending.deinit(allocator);
-        try self.appendOutputRoots(allocator, &pending, public_count, framed_outputs, selection);
+        if (self.has_normal_exit) {
+            for (self.ports, binding, self.outputs.items, 0..) |property, to, output, port| {
+                if (to == discarded_result) {
+                    if (port < input_count and property.kind.isCustody() and self.framedBySelection(port, binding)) continue;
+                    if (self.outstandingDisposition(port)) |err| return err;
+                } else if (to != absent_input and !(port < framed.len and framed[port])) {
+                    try pending.append(allocator, output);
+                }
+            }
+        }
         const Validate = struct {
             input_count: usize,
-            public_count: usize,
-            selection: ?[]const u32,
+            binding: []const u32,
 
-            fn visit(self_: @This(), port: u32, dependency: BoundaryDependency) !void {
-                // A storage identity names a boundary coordinate; it does
-                // not read the previous value occupying that coordinate.
-                const end = if (dependency == .storage_identity) self_.public_count else self_.input_count;
-                if (port >= end) {
-                    if (dependency == .storage_identity) return error.UnpublishedStorageIdentity;
-                    return error.UninitializedLocalValue;
-                }
-                if (self_.selection) |binding| {
-                    if (binding[port] == discarded_result) return error.UninitializedLocalValue;
+            fn visit(projection: @This(), port: u32, dependency: BoundaryDependency) !void {
+                // Storage can be established inside the function. Its name
+                // can escape without reading a prior value at that position.
+                const omitted = projection.binding[port] == discarded_result;
+                switch (dependency) {
+                    .storage_identity => if (omitted) return error.UnpublishedStorageIdentity,
+                    .entry_value => if (omitted or port >= projection.input_count) return error.UninitializedLocalValue,
                 }
             }
         };
-        return self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .public_count = public_count, .selection = selection });
+        return self.walkEntryDependencies(allocator, &pending, Validate{ .input_count = input_count, .binding = binding });
     }
 
     const BoundaryDependency = enum { entry_value, storage_identity };
@@ -3854,7 +3855,7 @@ pub const EffectSummary = struct {
                         };
                         if (permutation[port] != port) return error.UnsupportedStorageEstablishment;
                     }
-                    const renamed = try bound.composeTerms(allocator, bound.ports, permutation, null, null, &.{}, null, null);
+                    const renamed = try bound.composeTerms(allocator, bound.ports, permutation, null, null, null, null, null);
                     bound.deinit(allocator);
                     bound = renamed;
                 }
@@ -9546,9 +9547,8 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Value{ .custody = null }, outputs[1]);
     try std.testing.expect(!outputs[3].boolean and !outputs[4].boolean);
     try std.testing.expect(!outputs[5].boolean and !outputs[6].boolean);
-    try std.testing.expectError(error.OutstandingCustody, effect.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
-    var retired_projection = try retired.checkLocalProjection(allocator, 0, ports.len, &.{}, null);
-    defer retired_projection.deinit(allocator);
+    try std.testing.expect(effect.outstandingDisposition(1).? == error.OutstandingCustody);
+    for (0..ports.len) |port| try std.testing.expect(retired.outstandingDisposition(port) == null);
     var end_stream: elementary.Instruction.Cursor = .{ .remaining = &.{.{
         .operation = .{ .end_storage_lifetime = .{ .region = 0 } },
         .diagnostic = release_error,
@@ -9560,7 +9560,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqual(.normal, try ended.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     try std.testing.expect(outputs[1].custody != null and outputs[4].boolean);
     try std.testing.expect(!outputs[3].boolean and !outputs[5].boolean and !outputs[6].boolean);
-    try std.testing.expectError(error.OutstandingCustody, ended.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
+    try std.testing.expect(ended.outstandingDisposition(1).? == error.OutstandingCustody);
     var ended_observation = try ended.thenAccessInstructions(allocator, &.{observe});
     defer ended_observation.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try ended_observation.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
@@ -9652,6 +9652,48 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try effect.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 }
 
+test "compositional publication selects storage by identity and checks the hidden remainder" {
+    const a = std.testing.allocator;
+    const external: Property = .{ .region = 0, .kind = .authority };
+    const storage: Property = .{ .region = Property.lexicalRegion(1), .kind = .reference_origin };
+    const result: Property = .{ .region = 1, .kind = .reference_origin };
+    const local: Property = .{ .region = Property.lexicalRegion(2), .kind = .custody };
+    const ports = [_]Property{ external, local, storage, result };
+    const selected = [_]Property{ external, result, storage };
+    var block: InstructionList = .{};
+    defer block.deinit(a);
+    try block.emit(a, external, .{ .require = true });
+    block.operations.items[0].diagnostic = @enumFromInt(42);
+    try block.emit(a, storage, .name_lexical_storage);
+    try block.emitFrom(a, result, storage, .copy);
+    try block.emit(a, local, .clear_custody);
+    inline for (.{ false, true }) |live| {
+        if (live) try block.emit(a, local, .acquire_custody);
+        var closure: EffectSummary.Closure = .{};
+        defer closure.deinit(a);
+        try closure.effects.ensureUnusedCapacity(a, 1);
+        closure.effects.appendAssumeCapacity(try EffectSummary.publish(a, &block, &ports));
+        if (live) {
+            try std.testing.expectError(error.OutstandingCustody, closure.projectBoundary(a, &selected, 1, &.{}));
+        } else {
+            try std.testing.expectError(error.UnpublishedStorageIdentity, closure.projectBoundary(a, selected[0..2], 1, &.{}));
+            try std.testing.expectError(error.InvalidInterface, closure.projectBoundary(a, &.{ external, result, result }, 1, &.{}));
+            var publication = try closure.projectBoundary(a, &selected, 1, &.{});
+            defer publication.deinit(a);
+            try std.testing.expectEqual(1, publication.effects.items.len);
+            const effect = &publication.effects.items[0];
+            const mapping = [_]u32{ 0, 3, 7 };
+            var input = [_]EffectSummary.Value{ .{ .boolean = true }, .absent_observation, .absent_observation };
+            var output: [3]EffectSummary.Value = undefined;
+            try std.testing.expect(try effect.executeChecked(a, &mapping, &input, &output, 1) == .normal);
+            try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 7 }, output[1]);
+            input[0].boolean = false;
+            const denied = try effect.executeChecked(a, &mapping, &input, &output, 1);
+            try std.testing.expectEqual(@as(DiagnosticId, @enumFromInt(42)), denied.failure);
+        }
+    }
+}
+
 test "compositional lexical storage identity comes from its position" {
     const allocator = std.testing.allocator;
     const result: Property = .{ .region = 0, .kind = .reference_origin };
@@ -9673,7 +9715,6 @@ test "compositional lexical storage identity comes from its position" {
     var output: [2]EffectSummary.Value = undefined;
     try std.testing.expectEqual(.normal, try effect.executeChecked(allocator, &.{ 0, 7 }, &.{ .absent_observation, .absent_observation }, &output, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 7 }, output[0]);
-    try std.testing.expectError(error.UnpublishedStorageIdentity, effect.checkLocalProjection(allocator, 1, 0, &.{}, null));
 }
 
 test "compositional check indexing preserves distinct producers" {
@@ -9731,7 +9772,8 @@ test "compositional repeated acquisition requires disposal even after ending val
     defer success.deinit(allocator);
     var outstanding = try initial.then(allocator, &success);
     defer outstanding.deinit(allocator);
-    try std.testing.expectError(error.OutstandingCustody, outstanding.checkLocalProjection(allocator, 0, ports.len, &.{}, null));
+    const hidden: [ports.len]u32 = @splat(EffectSummary.discarded_result);
+    try std.testing.expectError(error.OutstandingCustody, outstanding.checkLocalProjection(allocator, 0, &.{}, &hidden));
     var reuse = try outstanding.then(allocator, &success);
     defer reuse.deinit(allocator);
     try std.testing.expect(!reuse.has_normal_exit);
@@ -9752,7 +9794,7 @@ test "compositional repeated acquisition requires disposal even after ending val
     for (closed.effects.items) |*effect| {
         try std.testing.expect(effect.has_normal_exit);
         try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
-        var live = try effect.checkLocalProjection(allocator, 0, ports.len, &.{}, null);
+        var live = try effect.checkLocalProjection(allocator, 0, &.{}, &hidden);
         live.deinit(allocator);
     }
 }
@@ -11115,7 +11157,7 @@ test "compositional custody rejects overwrites at construction and repeated call
     try std.testing.expect(try partial.exitProvesFreshCustody(a, 0, null));
     try std.testing.expect(try partial.exitProvesVacantCustody(a, 1, null));
     try std.testing.expect(try partial.exitProvesFreshCustody(a, 2, null));
-    try std.testing.expectError(error.OutstandingCustody, partial.checkLocalProjection(a, 1, 1, &.{}, null));
+    try std.testing.expectError(error.OutstandingCustody, partial.checkLocalProjection(a, 1, &.{}, &.{ 0, EffectSummary.discarded_result, EffectSummary.discarded_result }));
 
     frame.operations.clearRetainingCapacity();
     try frame.emit(a, result, .clear_custody);
