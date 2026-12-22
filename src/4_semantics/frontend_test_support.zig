@@ -1,6 +1,7 @@
 //! Real-core source tests. Each check owns a compilation region, like the CLI;
 //! sources and immutable module snapshots have separate, explicitly checked owners.
 const std = @import("std");
+const FunctionEffects = @import("safety/function_effects.zig").FunctionEffects;
 const sf = @import("../1_base/source_files.zig");
 const diag = @import("../1_base/diagnostic.zig");
 const frontend = @import("../0_commands/frontend_pipeline.zig");
@@ -99,7 +100,7 @@ pub const Environment = struct {
         return self.inspectModule(allocator, directory, expected, null, null);
     }
 
-    fn inspectModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
+    pub fn inspectModule(self: *Environment, allocator: std.mem.Allocator, directory: []const u8, expected: ?ExpectedDiagnostic, execution: ?Execution, check_graph: ?GraphCheck) !Stats {
         errdefer std.debug.print("real-core module case: {s}\n", .{directory});
         const root = try std.fs.path.resolve(allocator, &.{directory});
         defer allocator.free(root);
@@ -260,13 +261,12 @@ test "compositional safety preserves argument reads at ordinary range checks" {
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 const Effect = @import("safety/effect_summary.zig").EffectSummary;
                 const id = for (graph.functions.items, 0..) |function, index| {
                     if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "effect_test_range_guard"))
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingEffectFunction;
-                var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(std.testing.allocator, graph);
                 defer publisher.deinit();
                 const publication = try publisher.inferFlow(id);
                 try std.testing.expectEqual(@as(usize, 1), publication.effects.effects.items.len);
@@ -279,7 +279,7 @@ test "compositional safety preserves argument reads at ordinary range checks" {
                 try std.testing.expectEqualDeep(entry, output);
                 entry[6] = .{ .boolean = false };
                 switch (try effect.executeChecked(std.testing.allocator, &regions, &entry, &output, 1)) {
-                    .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, publication.diagnostic_sites[@intFromEnum(diagnostic)].step),
+                    .failure => |diagnostic| try std.testing.expectEqual(FunctionEffects.DiagnosticSite.read_backing_step, publication.diagnostic_sites[@intFromEnum(diagnostic)].step),
                     else => return error.AcceptedExpiredArgument,
                 }
             }
@@ -331,9 +331,8 @@ test "safety checks discarded and unused typed slots" {
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 const Effect = @import("safety/effect_summary.zig").EffectSummary;
-                var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(std.testing.allocator, graph);
                 defer publisher.deinit();
                 const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                 for ([_][]const u8{ "effect_test_discard_slot", "effect_test_unused_slot" }) |name| {
@@ -365,7 +364,7 @@ test "safety checks discarded and unused typed slots" {
                     try std.testing.expectEqualDeep(slot_entry, slot_output);
                     slot_entry[anchor_backing orelse return error.MissingSlotObservation] = .{ .boolean = false };
                     switch (try slot_effect.executeChecked(std.testing.allocator, &slot_regions, &slot_entry, &slot_output, 1)) {
-                        .failure => |diagnostic| try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, discarded.diagnostic_sites[@intFromEnum(diagnostic)].step),
+                        .failure => |diagnostic| try std.testing.expectEqual(FunctionEffects.DiagnosticSite.read_backing_step, discarded.diagnostic_sites[@intFromEnum(diagnostic)].step),
                         else => return error.AcceptedExpiredArgument,
                     }
                 }
@@ -1255,390 +1254,6 @@ test "compositional safety checks logical positions independently of byte addres
     }
 }
 
-test "safety effect graph infers retirement from the real relocation implementation" {
-    const allocator = std.testing.allocator;
-    var environment = try Environment.init(allocator, std.testing.io);
-    defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, null, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            const effects = @import("safety/effect_graph.zig");
-            var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
-            defer summaries.deinit();
-            for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "_impl_transfer_Manager"))
-                    continue;
-
-                const summary = try summaries.infer(@enumFromInt(index));
-                try std.testing.expectEqual(summary, try summaries.infer(@enumFromInt(index)));
-                try std.testing.expectEqual(@as(usize, 2), summaries.entries.count());
-                try std.testing.expectEqual(@as(usize, 1), summary.operations.items.len);
-                const call = summary.operations.items[0].call;
-                try std.testing.expectEqual(@as(usize, 1), call.summary.operations.items.len);
-                const reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = reduced.Publisher.init(allocator, graph);
-                defer publisher.deinit();
-                const id: @import("global/graph.zig").GlobalFunctionId = @enumFromInt(index);
-                const flow = try publisher.inferFlow(id);
-                try std.testing.expectEqual(flow, try publisher.inferFlow(id));
-                const callee_id = graph.node(call.site.?).content.function_call.callee;
-                const callee = try publisher.inferFlow(callee_id);
-                // Several predicates can share one source operation. Check
-                // the live provenance of every obligation across this wrapper.
-                var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.diagnostic_sites.len);
-                defer live.deinit(allocator);
-                try std.testing.expect(callee.diagnostic_sites.len > 0);
-                for (flow.effects.effects.items) |effect| {
-                    for (effect.checks.items) |obligation| {
-                        const origin = @intFromEnum(obligation.origin orelse continue);
-                        try std.testing.expect(origin < flow.diagnostic_sites.len);
-                        live.set(origin);
-                    }
-                }
-                try std.testing.expectEqual(flow.diagnostic_sites.len, live.count());
-                for (callee.diagnostic_sites) |site| {
-                    var projected = site;
-                    if (projected.call == null) projected.call = call.site;
-                    for (flow.diagnostic_sites) |actual| {
-                        if (std.meta.eql(actual, projected)) break;
-                    } else return error.MissingProjectedDiagnostic;
-                }
-
-                var input = [2]effects.State{ .occupied, .vacant };
-                var round_trip: effects.CheckedWrites = .{};
-                defer round_trip.deinit(allocator);
-                const first: effects.Region = @enumFromInt(0);
-                const second: effects.Region = @enumFromInt(1);
-                try effects.stitchOracle(summary, allocator, &round_trip, &.{ first, second });
-                try effects.stitchOracle(summary, allocator, &round_trip, &.{ second, first });
-                var retired = [2]bool{ false, false };
-                try std.testing.expectEqual(null, round_trip.applyWithAccess(&input, &retired, &.{ true, true }));
-                try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, input);
-                try std.testing.expectEqual([2]bool{ true, true }, retired);
-
-                var effect: effects.CheckedWrites = .{};
-                defer effect.deinit(allocator);
-                try effects.stitchOracle(summary, allocator, &effect, &.{ first, second });
-                for ([_][2]bool{ .{ false, true }, .{ true, false } }, 0..) |writable, denied| {
-                    var untouched = [2]effects.State{ .occupied, .vacant };
-                    var no_retirement = [2]bool{ false, false };
-                    try std.testing.expectEqual(
-                        @as(?effects.Region, @enumFromInt(denied)),
-                        effect.applyWithAccess(&untouched, &no_retirement, &writable),
-                    );
-                    try std.testing.expectEqual([2]effects.State{ .occupied, .vacant }, untouched);
-                    try std.testing.expectEqual([2]bool{ false, false }, no_retirement);
-                }
-
-                var aliased: effects.CheckedWrites = .{};
-                defer aliased.deinit(allocator);
-                const same: effects.Region = @enumFromInt(0);
-                try effects.stitchOracle(summary, allocator, &aliased, &.{ same, same });
-                for ([_]effects.State{ .occupied, .vacant }) |state| {
-                    var storage = [1]effects.State{state};
-                    var no_retirement = [1]bool{false};
-                    try std.testing.expectEqual(@as(?effects.Region, same), aliased.applyWithAccess(&storage, &no_retirement, &.{true}));
-                    try std.testing.expectEqual([1]bool{false}, no_retirement);
-                    try std.testing.expectEqual(state, storage[0]);
-                }
-                return;
-            }
-            return error.MissingRelocation;
-        }
-    }.check);
-}
-
-test "safety effect graph projects relocation from a Virtual contract" {
-    const allocator = std.testing.allocator;
-    var environment = try Environment.init(allocator, std.testing.io);
-    defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, null, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            const effects = @import("safety/effect_graph.zig");
-            for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_owned"))
-                    continue;
-
-                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
-                defer summaries.deinit();
-                const summary = try summaries.infer(@enumFromInt(index));
-                try std.testing.expectEqual(@as(usize, 1), summaries.entries.count());
-
-                var effect: effects.CheckedWrites = .{};
-                defer effect.deinit(allocator);
-                try effects.stitchOracle(summary, allocator, &effect, &.{ @enumFromInt(0), @enumFromInt(1) });
-                var storage = [2]effects.State{ .occupied, .vacant };
-                var retired = [2]bool{ false, false };
-                try std.testing.expectEqual(null, effect.applyWithAccess(&storage, &retired, &.{ true, true }));
-                try std.testing.expectEqual([2]effects.State{ .vacant, .occupied }, storage);
-                try std.testing.expectEqual([2]bool{ true, false }, retired);
-                var reduced = try @import("safety/relocation_effects.zig").ReducedRelocations.init(allocator, summary);
-                defer reduced.deinit(allocator);
-                for ([_][2]effects.Region{
-                    .{ @enumFromInt(0), @enumFromInt(1) },
-                    .{ @enumFromInt(0), @enumFromInt(0) },
-                }) |mapping| {
-                    var baseline: effects.CheckedWrites = .{};
-                    defer baseline.deinit(allocator);
-                    try effects.stitchOracle(summary, allocator, &baseline, &mapping);
-                    for (0..64) |entry| {
-                        var occupied = [2]bool{ entry & 1 != 0, entry & 2 != 0 };
-                        var observed = [2]bool{ entry & 4 != 0, entry & 8 != 0 };
-                        const writable = [2]bool{ entry & 16 != 0, entry & 32 != 0 };
-                        var expected_storage = [2]effects.State{
-                            if (occupied[0]) .occupied else .vacant,
-                            if (occupied[1]) .occupied else .vacant,
-                        };
-                        var expected_retired = [2]bool{ !observed[0], !observed[1] };
-                        const expected = baseline.applyWithAccess(&expected_storage, &expected_retired, &writable) == null;
-                        const before_occupied = occupied;
-                        const before_observed = observed;
-                        try std.testing.expectEqual(expected, try reduced.evaluateMapped(allocator, &mapping, &occupied, &writable, &observed));
-                        for (0..2) |region| {
-                            try std.testing.expectEqual(if (expected) expected_storage[region] == .occupied else before_occupied[region], occupied[region]);
-                            try std.testing.expectEqual(if (expected) !expected_retired[region] else before_observed[region], observed[region]);
-                        }
-                    }
-                }
-                var occupied = [2]bool{ true, false };
-                var observed = [2]bool{ true, true };
-                const violation = (try reduced.evaluateDiagnostic(allocator, &occupied, &.{ false, true }, &observed)).?;
-                const site = reduced.diagnostic_sites[violation];
-                try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
-                const aliased = [_]effects.Region{ @enumFromInt(0), @enumFromInt(0) };
-                const separation = (try reduced.evaluateMappedDiagnostic(allocator, &aliased, &occupied, &.{ true, true }, &observed)).?;
-                try std.testing.expectEqual(@import("safety/relocation_effects.zig").ReducedRelocations.DiagnosticSite.separation_step, reduced.diagnostic_sites[separation].step);
-                const authority = (try reduced.evaluateMappedDiagnostic(allocator, &aliased, &occupied, &.{ false, true }, &observed)).?;
-                try std.testing.expectEqual(violation, authority);
-                return;
-            }
-            return error.MissingVirtualWrapper;
-        }
-    }.check);
-}
-
-test "safety effect graph derives a four-region interface from compiled calls" {
-    const allocator = std.testing.allocator;
-    var environment = try Environment.init(allocator, std.testing.io);
-    defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, null, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
-                    continue;
-
-                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
-                defer summaries.deinit();
-                const summary = try summaries.infer(@enumFromInt(index));
-                try std.testing.expectEqual(@as(usize, 5), function.input.len);
-                try std.testing.expectEqual(@as(usize, 4), summary.formals.len);
-                try std.testing.expectEqual(@as(usize, 3), summaries.entries.count());
-
-                var publication = try @import("safety/relocation_effects.zig").ReducedRelocations.init(allocator, summary);
-                defer publication.deinit(allocator);
-                var occupied = [4]bool{ true, true, false, false };
-                var observed = [4]bool{ true, true, true, true };
-                try std.testing.expect(try publication.evaluate(allocator, &occupied, &.{ true, true, true, true }, &observed));
-                try std.testing.expectEqual([4]bool{ false, false, true, true }, occupied);
-                try std.testing.expectEqual([4]bool{ false, false, true, true }, observed);
-                return;
-            }
-            return error.MissingRelocationPair;
-        }
-    }.check);
-}
-
-test "sparse compositional graph matches inferred relocation effects against concrete storage" {
-    const allocator = std.testing.allocator;
-    var environment = try Environment.init(allocator, std.testing.io);
-    defer environment.deinit();
-    var status: i128 = undefined;
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/173_virtual_relocates", null, .{ .limits = .{}, .result = &status }, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            const effects = @import("safety/effect_graph.zig");
-            for (graph.functions.items) |function| {
-                if (!std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relocate_pair")) continue;
-                const body = graph.blocks.items[@intFromEnum(function.body orelse continue)];
-                for (graph.node_refs.items[body.nodes.start..][0..body.nodes.len]) |node| {
-                    if (graph.node(node).content == .code_block) break;
-                } else return error.MissingNestedRelocationBlock;
-                break;
-            } else return error.MissingRelocationPair;
-            for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "forward_pair"))
-                    continue;
-
-                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
-                defer summaries.deinit();
-                const summary = try summaries.infer(@enumFromInt(index));
-                var reduced_memory = std.testing.FailingAllocator.init(allocator, .{});
-                const reduced_allocator = reduced_memory.allocator();
-                const reduced_start = std.Io.Clock.awake.now(std.testing.io);
-                var reduced = try @import("safety/relocation_effects.zig").ReducedRelocations.init(reduced_allocator, summary);
-                const reduced_time = reduced_start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
-                defer {
-                    reduced.deinit(reduced_allocator);
-                    std.debug.assert(reduced_memory.allocated_bytes == reduced_memory.freed_bytes);
-                }
-                if (@import("builtin").mode == .ReleaseSafe) std.debug.print("relocation publication: {d} ns, {d} allocations, {d} requested and {d} retained bytes\n", .{
-                    reduced_time,                                                reduced_memory.allocations, reduced_memory.allocated_bytes,
-                    reduced_memory.allocated_bytes - reduced_memory.freed_bytes,
-                });
-
-                const bindings = [_][4]effects.Region{
-                    .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) },
-                    .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(1), @enumFromInt(2) },
-                    .{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1), @enumFromInt(2) },
-                    .{ @enumFromInt(0), @enumFromInt(1), @enumFromInt(2), @enumFromInt(2) },
-                };
-                for (bindings, 0..) |mapping, binding_index| {
-                    var baseline: effects.CheckedWrites = .{};
-                    defer baseline.deinit(allocator);
-                    try effects.stitchOracle(summary, allocator, &baseline, &mapping);
-                    const width: usize = if (binding_index == 0) 4 else 3;
-                    for (0..(@as(usize, 1) << @intCast(3 * width))) |bits| {
-                        var occupied: [4]bool = undefined;
-                        var observed: [4]bool = undefined;
-                        var writable: [4]bool = undefined;
-                        var storage: [4]effects.State = undefined;
-                        var retired: [4]bool = undefined;
-                        for (0..width) |slot| {
-                            occupied[slot] = bits & (@as(usize, 1) << @intCast(slot)) != 0;
-                            observed[slot] = bits & (@as(usize, 1) << @intCast(slot + width)) != 0;
-                            writable[slot] = bits & (@as(usize, 1) << @intCast(slot + 2 * width)) != 0;
-                            storage[slot] = if (occupied[slot]) .occupied else .vacant;
-                            retired[slot] = !observed[slot];
-                        }
-                        const expected = baseline.applyWithAccess(storage[0..width], retired[0..width], writable[0..width]) == null;
-                        var before_occupied: [4]bool = undefined;
-                        @memcpy(before_occupied[0..width], occupied[0..width]);
-                        var before_observed: [4]bool = undefined;
-                        @memcpy(before_observed[0..width], observed[0..width]);
-                        try std.testing.expectEqual(expected, try reduced.evaluateMapped(allocator, &mapping, occupied[0..width], writable[0..width], observed[0..width]));
-                        if (expected) {
-                            for (0..width) |slot| {
-                                try std.testing.expectEqual(storage[slot] == .occupied, occupied[slot]);
-                                try std.testing.expectEqual(!retired[slot], observed[slot]);
-                            }
-                        } else {
-                            try std.testing.expectEqualSlices(bool, before_occupied[0..width], occupied[0..width]);
-                            try std.testing.expectEqualSlices(bool, before_observed[0..width], observed[0..width]);
-                        }
-                    }
-                }
-                var occupancy = [4]bool{ true, true, false, false };
-                var observed = [4]bool{ true, true, true, true };
-                try std.testing.expect(try reduced.evaluate(allocator, &occupancy, &.{ true, true, true, true }, &observed));
-                try std.testing.expectEqual([4]bool{ false, false, true, true }, occupancy);
-                try std.testing.expectEqual([4]bool{ false, false, true, true }, observed);
-
-                occupancy = .{ true, true, false, false };
-                observed = .{ true, true, true, true };
-                try std.testing.expect(!try reduced.evaluate(allocator, &occupancy, &.{ true, true, true, false }, &observed));
-                try std.testing.expectEqual([4]bool{ true, true, false, false }, occupancy);
-                try std.testing.expectEqual([4]bool{ true, true, true, true }, observed);
-                const first = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ false, true, true, true }, &observed);
-                const second = try reduced.evaluateDiagnostic(allocator, &occupancy, &.{ true, false, true, true }, &observed);
-                try std.testing.expect(first != null and second != null and first != second);
-                const first_site = reduced.diagnostic_sites[first.?];
-                const second_site = reduced.diagnostic_sites[second.?];
-                try std.testing.expectEqual(first_site.step, second_site.step);
-                try std.testing.expect(first_site.operation != null and second_site.operation != null);
-                try std.testing.expect(first_site.call != null and second_site.call != null);
-                try std.testing.expect(first_site.call != second_site.call);
-                try std.testing.expect(graph.node(first_site.call.?).content == .function_call);
-                try std.testing.expect(graph.node(second_site.call.?).content == .function_call);
-                try std.testing.expectEqual(first, try reduced.evaluateDiagnostic(
-                    allocator,
-                    &occupancy,
-                    &.{ false, false, true, true },
-                    &observed,
-                ));
-                return;
-            }
-            return error.MissingRelocationPair;
-        }
-    }.check);
-    try std.testing.expectEqual(@as(i128, 0), status);
-}
-
-test "sparse compositional graph publishes temporal invalidation from a Virtual contract" {
-    const allocator = std.testing.allocator;
-    var environment = try Environment.init(allocator, std.testing.io);
-    defer environment.deinit();
-    _ = try environment.inspectModule(allocator, "tests/feature_tests/polymorphism/82_virtual_safety_contract_invalidate_input", null, null, struct {
-        fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-            const effects = @import("safety/effect_graph.zig");
-            const reduced_effects = @import("safety/relocation_effects.zig");
-            for (graph.functions.items, 0..) |function, index| {
-                if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "apply_edit"))
-                    continue;
-
-                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
-                defer summaries.deinit();
-                const summary = try summaries.infer(@enumFromInt(index));
-                var publication = try reduced_effects.ReducedRelocations.init(allocator, summary);
-                defer publication.deinit(allocator);
-                for (0..64) |bits| {
-                    const initial = [2]bool{ bits & 1 != 0, bits & 2 != 0 };
-                    const writable = [2]bool{ bits & 4 != 0, bits & 8 != 0 };
-                    const observed = [2]bool{ bits & 16 != 0, bits & 32 != 0 };
-                    const expected = initial[0] and initial[1] and writable[0] and writable[1];
-                    var occupancy = initial;
-                    var observation = observed;
-                    const diagnostic = try publication.evaluateDiagnostic(allocator, &occupancy, &writable, &observation);
-                    try std.testing.expectEqual(expected, diagnostic == null);
-                    try std.testing.expectEqual(initial, occupancy);
-                    try std.testing.expectEqual(if (expected) [2]bool{ false, false } else observed, observation);
-                    if (diagnostic) |id| {
-                        const first_failure: usize = if (initial[0] and writable[0]) 1 else 0;
-                        const site = publication.diagnostic_sites[id];
-                        try std.testing.expectEqual(@as(u32, if (writable[first_failure]) 1 else 0), site.step);
-                        try std.testing.expect(graph.node(site.operation.?).content == .virtual_call);
-                    }
-                }
-                // A caller can bind both formal targets to the same storage.
-                // The reduced effect must preserve occupancy and renew that
-                // one generation, regardless of how many formals observe it.
-                const aliased: [2]effects.Region = .{ @enumFromInt(0), @enumFromInt(0) };
-                for (0..8) |bits| {
-                    const initialized = bits & 1 != 0;
-                    const writable = bits & 2 != 0;
-                    const observed = bits & 4 != 0;
-                    var occupancy = [1]bool{initialized};
-                    var observation = [1]bool{observed};
-                    const accepted = try publication.evaluateMapped(allocator, &aliased, &occupancy, &.{writable}, &observation);
-                    try std.testing.expectEqual(initialized and writable, accepted);
-                    try std.testing.expectEqual(initialized, occupancy[0]);
-                    try std.testing.expectEqual(observed and !accepted, observation[0]);
-                }
-                const core = @import("safety/effect_summary.zig").EffectSummary;
-                const entry = [_]core.Value{
-                    .{ .boolean = true },
-                    .{ .boolean = true },
-                    .{ .generation = .{ .invocation = 0, .name = 7 } },
-                    .{ .custody = 70 },
-                    .{ .boolean = true },
-                    .{ .boolean = true },
-                    .{ .generation = .{ .invocation = 0, .name = 8 } },
-                    .{ .custody = 80 },
-                };
-                var first: [entry.len]core.Value = undefined;
-                var second: [entry.len]core.Value = undefined;
-                const mapping = @import("safety/relocation_semantics.zig").mapping;
-                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &mapping, &entry, &first, 1));
-                try std.testing.expectEqualDeep(core.Outcome.normal, try publication.effect.executeChecked(allocator, &mapping, &first, &second, 2));
-                for ([_]usize{ 2, 6 }) |port| {
-                    try std.testing.expect(!std.meta.eql(entry[port].generation, first[port].generation));
-                    try std.testing.expect(!std.meta.eql(first[port].generation, second[port].generation));
-                }
-                try std.testing.expect(!std.meta.eql(second[2].generation, second[6].generation));
-                return;
-            }
-            return error.MissingVirtualWrapper;
-        }
-    }.check);
-}
-
 test "safety relocation rejects overlapping union fields" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
@@ -1695,74 +1310,6 @@ test "compositional call arguments remain observable before divergence" {
             .files = &.{.{ .path = "main.rg", .code = code ++ " = 42" ++ use }},
         });
     }
-}
-
-test "sparse compositional graph publishes divergence after a real relocation call" {
-    const allocator = std.testing.allocator;
-    var environment = try Environment.init(allocator, std.testing.io);
-    defer environment.deinit();
-    _ = try environment.check(.{
-        .name = "relocation_then_abort",
-        .files = &.{.{ .path = "main.rg", .code =
-        \\stop := (.occupied: $&Int32, .vacant: $&Int32, .flag: Bool) -> () {
-        \\    while true {
-        \\        relocate(occupied, vacant)
-        \\        relocate(vacant, occupied)
-        \\        continue
-        \\    }
-        \\}
-        \\transfer_then_stop := (.source: $&Int32, .destination: $&Int32) -> () {
-        \\    while true {
-        \\        while true { break }
-        \\        if false { continue }
-        \\        relocate(source, destination)
-        \\        break
-        \\    }
-        \\    stop(destination, source, true)
-        \\    unsupported_local := 4
-        \\}
-        \\main := () -> () {
-        \\    source :: Int32 = 1
-        \\    destination :: Int32
-        \\    transfer_then_stop($&source, $&destination)
-        \\}
-        }},
-        .check_graph = struct {
-            fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var summaries: @import("safety/effect_lowering.zig").RelocationSummaries = .{ .allocator = allocator, .graph = graph };
-                defer summaries.deinit();
-                const loop_id = for (graph.functions.items, 0..) |function, index| {
-                    if (function.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "stop"))
-                        break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
-                } else return error.MissingLoop;
-                var loop = try Reduced.init(allocator, try summaries.infer(loop_id));
-                defer loop.deinit(allocator);
-                try std.testing.expect(!loop.effect.has_normal_exit);
-                try std.testing.expectEqual(@as(usize, 0), loop.effect.outputs.items.len);
-                var loop_occupancy = [2]bool{ true, false };
-                var loop_observed = [2]bool{ true, true };
-                try std.testing.expectError(error.NoNormalExit, loop.evaluateDiagnostic(allocator, &loop_occupancy, &.{ true, true }, &loop_observed));
-                const alias_binding = [_]@import("safety/effect_lowering.zig").Region{ @enumFromInt(0), @enumFromInt(0) };
-                const violation = (try loop.evaluateMappedDiagnostic(allocator, &alias_binding, &loop_occupancy, &.{ true, true }, &loop_observed)).?;
-                try std.testing.expectEqual(Reduced.DiagnosticSite.separation_step, loop.diagnostic_sites[violation].step);
-                for (graph.functions.items, 0..) |function, index| {
-                    if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "transfer_then_stop")) continue;
-                    var publication = try Reduced.init(allocator, try summaries.infer(@enumFromInt(index)));
-                    defer publication.deinit(allocator);
-                    try std.testing.expect(!publication.effect.has_normal_exit);
-                    var occupancy = [2]bool{ true, false };
-                    var observed = [2]bool{ true, true };
-                    try std.testing.expectError(error.NoNormalExit, publication.evaluateDiagnostic(allocator, &occupancy, &.{ true, true }, &observed));
-                    try std.testing.expectEqual([2]bool{ true, false }, occupancy);
-                    try std.testing.expectEqual([2]bool{ true, true }, observed);
-                    try std.testing.expect((try publication.evaluateDiagnostic(allocator, &occupancy, &.{ false, true }, &observed)) != null);
-                    return;
-                }
-                return error.MissingRelocation;
-            }
-        }.check,
-    });
 }
 
 test "sparse compositional graph publishes a runtime loop with repeated custody transfer" {
@@ -1824,9 +1371,8 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 const Effect = @import("safety/effect_summary.zig").EffectSummary;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "forward"))
@@ -1973,7 +1519,7 @@ test "sparse compositional graph publishes a runtime loop with repeated custody 
                         const outcome = try effect.executeChecked(allocator, &([_]u32{0} ** entry.len), &aliased, &output, 1);
                         if (outcome == .failure) {
                             const site = publication.diagnostic_sites[@intFromEnum(outcome.failure)];
-                            try std.testing.expectEqual(Reduced.DiagnosticSite.separation_step, site.step);
+                            try std.testing.expectEqual(FunctionEffects.DiagnosticSite.separation_step, site.step);
                             try std.testing.expect(site.call != null);
                             separation_failed = true;
                         }
@@ -2034,8 +1580,7 @@ test "sparse compositional graph publishes a boolean result from ordinary assign
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "choose"))
@@ -2114,8 +1659,7 @@ test "sparse compositional graph publishes initialized record results without th
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "main"))
@@ -2152,8 +1696,7 @@ test "sparse compositional graph closes numeric loops using initialization only"
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "main"))
@@ -2248,8 +1791,7 @@ test "sparse compositional graph transfers and cleans up an optional nested owne
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "return_maybe_owner"))
@@ -2472,9 +2014,8 @@ test "sparse compositional graph preserves reference read obligations across cal
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 const Effect = @import("safety/effect_summary.zig").EffectSummary;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const generation: Effect.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
                 const valid = [_]Effect.Value{
@@ -2497,10 +2038,10 @@ test "sparse compositional graph preserves reference read obligations across cal
                     const Kind = @TypeOf(ports[0].kind);
                     for ([_]?Kind{ null, .generation_snapshot, .read_authority, .occupancy, .backing_valid }, [_]?u32{
                         null,
-                        Reduced.DiagnosticSite.read_generation_step,
-                        Reduced.DiagnosticSite.read_authority_step,
-                        Reduced.DiagnosticSite.read_occupancy_step,
-                        Reduced.DiagnosticSite.read_backing_step,
+                        FunctionEffects.DiagnosticSite.read_generation_step,
+                        FunctionEffects.DiagnosticSite.read_authority_step,
+                        FunctionEffects.DiagnosticSite.read_occupancy_step,
+                        FunctionEffects.DiagnosticSite.read_backing_step,
                     }) |fault, expected_failure| {
                         const entry = try allocator.alloc(Effect.Value, ports.len);
                         defer allocator.free(entry);
@@ -2554,7 +2095,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                                 },
                                 .failure => |id| {
                                     try std.testing.expect(!initialized);
-                                    try std.testing.expectEqual(Reduced.DiagnosticSite.write_occupancy_step, store_effect.diagnostic_sites[@intFromEnum(id)].step);
+                                    try std.testing.expectEqual(FunctionEffects.DiagnosticSite.write_occupancy_step, store_effect.diagnostic_sites[@intFromEnum(id)].step);
                                 },
                             }
                             reached = true;
@@ -2579,7 +2120,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         .disabled => {},
                         .normal => return error.ExpectedReadFailure,
                         .failure => |id| {
-                            try std.testing.expectEqual(Reduced.DiagnosticSite.read_backing_step, discard_effect.diagnostic_sites[@intFromEnum(id)].step);
+                            try std.testing.expectEqual(FunctionEffects.DiagnosticSite.read_backing_step, discard_effect.diagnostic_sites[@intFromEnum(id)].step);
                             rejected_discard = true;
                         },
                     }
@@ -2716,7 +2257,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         owner_entry[0] = vacant;
                         owner_entry[1] = empty;
                         switch (try effect.executeChecked(allocator, &regions, &owner_entry, &output, 1)) {
-                            .failure => |id| try std.testing.expectEqual(Reduced.DiagnosticSite.move_occupancy_step, owner_effect.diagnostic_sites[@intFromEnum(id)].step),
+                            .failure => |id| try std.testing.expectEqual(FunctionEffects.DiagnosticSite.move_occupancy_step, owner_effect.diagnostic_sites[@intFromEnum(id)].step),
                             else => return error.ExpectedMoveFailure,
                         }
                     }
@@ -2843,7 +2384,7 @@ test "sparse compositional graph preserves reference read obligations across cal
                         .normal => return error.ExpectedReadFailure,
                         .failure => |id| {
                             const diagnostic = pair_effect.diagnostic_sites[@intFromEnum(id)];
-                            try std.testing.expectEqual(Reduced.DiagnosticSite.read_authority_step, diagnostic.step);
+                            try std.testing.expectEqual(FunctionEffects.DiagnosticSite.read_authority_step, diagnostic.step);
                             pair_failed = true;
                         },
                     }
@@ -2858,10 +2399,10 @@ test "sparse compositional graph preserves reference read obligations across cal
                 const AccessCase = struct { aliases: bool, writable: bool = true, backing: bool = true, stale: bool = false, failure: ?u32 = null };
                 for ([_]AccessCase{
                     .{ .aliases = true },
-                    .{ .aliases = false, .failure = Reduced.DiagnosticSite.read_occupancy_step },
-                    .{ .aliases = true, .writable = false, .failure = Reduced.DiagnosticSite.write_authority_step },
-                    .{ .aliases = true, .backing = false, .failure = Reduced.DiagnosticSite.write_backing_step },
-                    .{ .aliases = true, .stale = true, .failure = Reduced.DiagnosticSite.read_generation_step },
+                    .{ .aliases = false, .failure = FunctionEffects.DiagnosticSite.read_occupancy_step },
+                    .{ .aliases = true, .writable = false, .failure = FunctionEffects.DiagnosticSite.write_authority_step },
+                    .{ .aliases = true, .backing = false, .failure = FunctionEffects.DiagnosticSite.write_backing_step },
+                    .{ .aliases = true, .stale = true, .failure = FunctionEffects.DiagnosticSite.read_generation_step },
                 }) |scenario| {
                     const vacant: Effect.Value = .{ .boolean = false };
                     const writable: Effect.Value = .{ .boolean = scenario.writable };
@@ -2940,8 +2481,7 @@ test "sparse compositional graph preserves a returned choice tag across a call" 
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "check"))
@@ -3407,8 +2947,7 @@ test "production compositional safety transports independent owners through a ch
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
                 const allocator = std.testing.allocator;
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const pack_fn = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "pack"))
@@ -4125,7 +3664,7 @@ test "production compositional safety composes a nested reference erasure" {
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                var publisher = @import("safety/relocation_effects.zig").ReducedRelocations.Publisher.init(std.testing.allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(std.testing.allocator, graph);
                 defer publisher.deinit();
                 for (graph.functions.items, 0..) |function, index| {
                     const name = graph.text(graph.declarationSourceName(function.declaration));
@@ -4789,8 +4328,7 @@ test "production compositional safety writes plain fields of borrowed records wi
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 for (graph.functions.items, 0..) |function, index| {
                     if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "edit")) continue;
@@ -5035,13 +4573,12 @@ test "production compositional safety publishes observations only in the active 
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
                 const Effect = @import("safety/effect_summary.zig").EffectSummary;
                 const function = for (graph.functions.items, 0..) |item, index| {
                     if (item.body != null and std.mem.eql(u8, graph.text(graph.declarationSourceName(item.declaration)), "make"))
                         break @as(@import("global/graph.zig").GlobalFunctionId, @enumFromInt(index));
                 } else return error.MissingEffectFunction;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 const publication = try publisher.inferFlow(function);
                 const count = publication.inputs.len + publication.outputs.len;
@@ -6497,8 +6034,7 @@ test "compositional destruction through a formal vacates the referent and preser
         }},
         .check_graph = struct {
             fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                var publisher = Reduced.Publisher.init(allocator, graph);
+                var publisher = FunctionEffects.Publisher.init(allocator, graph);
                 defer publisher.deinit();
                 var checked: usize = 0;
                 for (graph.functions.items, 0..) |function, index| {
@@ -6995,8 +6531,7 @@ test "compositional worker publication initializes only the invocation output" {
             .diagnostic = .{ .origin = .bundled_core, .message = "worker input without a verified execution handoff" },
             .check_graph = struct {
                 fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                    const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                    var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                    var publisher = FunctionEffects.Publisher.init(std.testing.allocator, graph);
                     defer publisher.deinit();
                     for (graph.functions.items, 0..) |function, index| {
                         if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "publish_worker")) continue;
@@ -7007,7 +6542,7 @@ test "compositional worker publication initializes only the invocation output" {
                         for (flow.effects.effects.items) |*alternative| {
                             for (alternative.checks.items) |obligation| {
                                 const origin = obligation.origin orelse continue;
-                                if (flow.diagnostic_sites[@intFromEnum(origin)].step == Reduced.DiagnosticSite.output_required_step)
+                                if (flow.diagnostic_sites[@intFromEnum(origin)].step == FunctionEffects.DiagnosticSite.output_required_step)
                                     missing = true;
                             }
                         }
@@ -7105,8 +6640,7 @@ test "compositional worker handoff checks types before erasure without granting 
             .diagnostic = .{ .origin = .bundled_core, .message = if (index == 0) "worker input without a verified execution handoff" else "worker buffer types do not match the execution handoff" },
             .check_graph = if (index != 0) null else struct {
                 fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                    const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                    var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                    var publisher = FunctionEffects.Publisher.init(std.testing.allocator, graph);
                     defer publisher.deinit();
                     for (graph.functions.items, 0..) |function, id| {
                         if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "relay_access")) continue;
@@ -7195,8 +6729,7 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
             .diagnostic = .{ .origin = .bundled_core, .message = "worker input without a verified execution handoff" },
             .check_graph = struct {
                 fn check(graph: *const @import("global/graph.zig").GlobalSemanticGraph) !void {
-                    const Reduced = @import("safety/relocation_effects.zig").ReducedRelocations;
-                    var publisher = Reduced.Publisher.init(std.testing.allocator, graph);
+                    var publisher = FunctionEffects.Publisher.init(std.testing.allocator, graph);
                     defer publisher.deinit();
                     for (graph.functions.items, 0..) |function, id| {
                         if (function.body == null or !std.mem.eql(u8, graph.text(graph.declarationSourceName(function.declaration)), "lend_packet")) continue;
@@ -7234,7 +6767,7 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             const outcome = try effect.executeChecked(alloc, mapping, entry, exit, 1);
                             if (scenario != .valid and !(scenario == .empty and version == 0)) {
                                 try std.testing.expect(outcome == .failure);
-                                if (scenario == .empty) try std.testing.expectEqual(Reduced.DiagnosticSite.read_occupancy_step, flow.diagnostic_sites[@intFromEnum(outcome.failure)].step);
+                                if (scenario == .empty) try std.testing.expectEqual(FunctionEffects.DiagnosticSite.read_occupancy_step, flow.diagnostic_sites[@intFromEnum(outcome.failure)].step);
                                 continue;
                             }
                             try std.testing.expect(outcome == .normal);

@@ -12,7 +12,7 @@ for the graph, independent of how any node is encoded.
 ## Production path
 
 [Structured flow](../src/4_semantics/safety/structured_flow.zig) supplies
-evaluation order and control edges. [Lowering](../src/4_semantics/safety/relocation_effects.zig)
+evaluation order and control edges. [Lowering](../src/4_semantics/safety/function_effects.zig)
 binds semantic operands and emits [elementary instructions](../src/4_semantics/safety/effect_instruction.zig).
 [EffectSummary](../src/4_semantics/safety/effect_summary.zig) is the
 reduced graph. The publisher caches a function's parametric effects in

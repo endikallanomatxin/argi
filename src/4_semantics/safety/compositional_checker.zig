@@ -4,7 +4,7 @@ const Graph = @import("../global/graph.zig");
 const Diagnostics = @import("../../1_base/diagnostic.zig").Diagnostics;
 const reachability = @import("../global/reachability.zig");
 const once = @import("../global/once_verify.zig");
-const Reduced = @import("relocation_effects.zig").ReducedRelocations;
+const FunctionEffects = @import("function_effects.zig").FunctionEffects;
 const Cancellation = @import("../../1_base/cancellation.zig").Token;
 
 pub const Stats = struct {
@@ -16,7 +16,7 @@ pub const Checker = struct {
     allocator: std.mem.Allocator,
     graph: *const Graph.GlobalSemanticGraph,
     diagnostics: *Diagnostics,
-    publisher: Reduced.Publisher,
+    publisher: FunctionEffects.Publisher,
     cancellation: Cancellation = .{},
     stats: Stats = .{},
     annotations: @import("annotations.zig").Annotations = .{},
@@ -26,7 +26,7 @@ pub const Checker = struct {
             .allocator = allocator,
             .graph = graph,
             .diagnostics = diagnostics,
-            .publisher = Reduced.Publisher.init(allocator, graph),
+            .publisher = FunctionEffects.Publisher.init(allocator, graph),
         };
     }
 
@@ -83,9 +83,9 @@ pub const Checker = struct {
         }
     }
 
-    fn infer(self: *Checker, id: Graph.GlobalFunctionId) !*const Reduced.FlowPublication {
+    fn infer(self: *Checker, id: Graph.GlobalFunctionId) !*const FunctionEffects {
         return self.publisher.inferFlow(id) catch |err| {
-            const failure: Reduced.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
+            const failure: FunctionEffects.Publisher.LoweringFailure = self.publisher.failure orelse .{ .function = id };
             const failed = self.graph.function(failure.function);
             const failure_source = if (failure.site) |site|
                 self.graph.node(site).source
@@ -136,7 +136,7 @@ pub const Checker = struct {
                 try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared output ownership", .{});
                 return error.Reported;
             }
-            const reason = Reduced.unsupportedFlow(err) orelse return err;
+            const reason = FunctionEffects.unsupportedFlow(err) orelse return err;
             return self.reject(failure_source, switch (reason) {
                 error.UnsupportedBody => "the effects in this function body",
                 error.UnsupportedExecution => "worker input without a verified execution handoff",
@@ -163,9 +163,9 @@ pub const Checker = struct {
         const call = node.content.function_call;
         const types = @import("../global/types.zig");
         const fields = graph.function(call.callee).input;
-        const args = try Reduced.Publisher.selectedCallArguments(graph, call.input, fields);
+        const args = try FunctionEffects.Publisher.selectedCallArguments(graph, call.input, fields);
         if (args.len != 2) return error.InvalidInterface;
-        const target = Reduced.Publisher.workerTarget(graph, args[1].value) catch
+        const target = FunctionEffects.Publisher.workerTarget(graph, args[1].value) catch
             return self.reject(node.source, "an unresolved or retargetable worker entry");
         const publication = try self.infer(target);
         const worker = publication.worker orelse
@@ -195,9 +195,9 @@ pub const Checker = struct {
             const source = if (failure.operation orelse failure.call) |operation| graph.node(operation).source else node.source;
             const location = @import("../global/source_location.zig").location(graph, self.diagnostics, source);
             const message = switch (failure.step) {
-                Reduced.DiagnosticSite.read_occupancy_step => "execution handoff does not establish initialization for this worker read",
-                Reduced.DiagnosticSite.output_required_step => "worker can return without initializing its output",
-                Reduced.DiagnosticSite.output_vacancy_step => "worker cannot prove its output is vacant before publication",
+                FunctionEffects.DiagnosticSite.read_occupancy_step => "execution handoff does not establish initialization for this worker read",
+                FunctionEffects.DiagnosticSite.output_required_step => "worker can return without initializing its output",
+                FunctionEffects.DiagnosticSite.output_vacancy_step => "worker cannot prove its output is vacant before publication",
                 else => "execution handoff cannot discharge this worker safety obligation",
             };
             try self.diagnostics.add(location, .semantic, "{s}", .{message});
@@ -238,26 +238,26 @@ pub const Checker = struct {
                         const failure = site.operation orelse site.call;
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
                         switch (site.step) {
-                            Reduced.DiagnosticSite.output_vacancy_step => try self.diagnostics.add(location, .semantic, "task output is already initialized", .{}),
-                            Reduced.DiagnosticSite.output_required_step => try self.diagnostics.add(location, .semantic, "worker returns without initializing its output", .{}),
-                            Reduced.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
-                            Reduced.DiagnosticSite.slot_required_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires an available slot selection", .{}),
-                            Reduced.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),
-                            Reduced.DiagnosticSite.result_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding owner or receipt with a result", .{}),
-                            Reduced.DiagnosticSite.result_required_step => try self.diagnostics.add(location, .semantic, "cannot return a partially initialized result", .{}),
-                            Reduced.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding receipt", .{}),
+                            FunctionEffects.DiagnosticSite.output_vacancy_step => try self.diagnostics.add(location, .semantic, "task output is already initialized", .{}),
+                            FunctionEffects.DiagnosticSite.output_required_step => try self.diagnostics.add(location, .semantic, "worker returns without initializing its output", .{}),
+                            FunctionEffects.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
+                            FunctionEffects.DiagnosticSite.slot_required_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires an available slot selection", .{}),
+                            FunctionEffects.DiagnosticSite.receipt_required_step => try self.diagnostics.add(location, .semantic, "operation requires an available storage acquisition receipt", .{}),
+                            FunctionEffects.DiagnosticSite.result_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding owner or receipt with a result", .{}),
+                            FunctionEffects.DiagnosticSite.result_required_step => try self.diagnostics.add(location, .semantic, "cannot return a partially initialized result", .{}),
+                            FunctionEffects.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding receipt", .{}),
                             @import("relocation_semantics.zig").source_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate source is not fully initialized", .{}),
                             @import("relocation_semantics.zig").destination_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate destination is initialized", .{}),
-                            Reduced.DiagnosticSite.separation_step => try self.diagnostics.add(location, .semantic, "operands alias the same storage", .{}),
-                            Reduced.DiagnosticSite.destroy_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot destroy a value in an empty slot", .{}),
-                            Reduced.DiagnosticSite.cleanup_retirement_step => try self.diagnostics.add(location, .semantic, "cleanup could not account for the storage's destruction obligation", .{}),
-                            Reduced.DiagnosticSite.move_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot move a value from an empty slot", .{}),
-                            Reduced.DiagnosticSite.read_generation_step, Reduced.DiagnosticSite.write_generation_step => try self.diagnostics.add(location, .semantic, "reference observes an expired storage generation", .{}),
-                            Reduced.DiagnosticSite.read_backing_step, Reduced.DiagnosticSite.write_backing_step => try self.diagnostics.add(location, .semantic, "reference requires live backing storage", .{}),
-                            Reduced.DiagnosticSite.read_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage", .{}),
-                            Reduced.DiagnosticSite.write_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage", .{}),
-                            Reduced.DiagnosticSite.read_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot read an uninitialized value", .{}),
-                            Reduced.DiagnosticSite.write_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot write a field or element of an uninitialized value", .{}),
+                            FunctionEffects.DiagnosticSite.separation_step => try self.diagnostics.add(location, .semantic, "operands alias the same storage", .{}),
+                            FunctionEffects.DiagnosticSite.destroy_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot destroy a value in an empty slot", .{}),
+                            FunctionEffects.DiagnosticSite.cleanup_retirement_step => try self.diagnostics.add(location, .semantic, "cleanup could not account for the storage's destruction obligation", .{}),
+                            FunctionEffects.DiagnosticSite.move_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot move a value from an empty slot", .{}),
+                            FunctionEffects.DiagnosticSite.read_generation_step, FunctionEffects.DiagnosticSite.write_generation_step => try self.diagnostics.add(location, .semantic, "reference observes an expired storage generation", .{}),
+                            FunctionEffects.DiagnosticSite.read_backing_step, FunctionEffects.DiagnosticSite.write_backing_step => try self.diagnostics.add(location, .semantic, "reference requires live backing storage", .{}),
+                            FunctionEffects.DiagnosticSite.read_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage", .{}),
+                            FunctionEffects.DiagnosticSite.write_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage", .{}),
+                            FunctionEffects.DiagnosticSite.read_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot read an uninitialized value", .{}),
+                            FunctionEffects.DiagnosticSite.write_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot write a field or element of an uninitialized value", .{}),
                             else => try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step}),
                         }
                         return error.Reported;

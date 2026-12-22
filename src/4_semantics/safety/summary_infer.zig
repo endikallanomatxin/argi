@@ -19,6 +19,7 @@ const primitive_transfer = @import("../primitives/registry.zig");
 /// recursive effects: this pass describes outputs in terms of function inputs
 /// and lets `summaries.Engine` iterate callers/SCCs to a fixed point.
 const relocation_semantics = @import("relocation_semantics.zig");
+const FunctionEffects = @import("function_effects.zig").FunctionEffects;
 
 pub const Infer = struct {
     pub const BodyOutputAlternative = struct {
@@ -64,7 +65,7 @@ pub const Infer = struct {
     allocator: std.mem.Allocator,
     // Persistent effects and cached descriptors are independent of the
     // current evaluation's disposable fact arena and the engine's tables.
-    effect_publisher: ?@import("relocation_effects.zig").ReducedRelocations.Publisher = null,
+    effect_publisher: ?FunctionEffects.Publisher = null,
     invalidation_projection: ?relocation_semantics.PostState = null,
     relocation_projection: ?[2]relocation_semantics.PostState = null,
     storage_allocator: std.mem.Allocator,
@@ -1519,7 +1520,7 @@ pub const Infer = struct {
     fn overlayGraphReferenceRelations(
         self: *Infer,
         function: graph_mod.GlobalFunctionId,
-        publication: *const @import("relocation_effects.zig").ReducedRelocations.FlowPublication,
+        publication: *const FunctionEffects,
         result: graph_mod.GlobalBindingId,
         inputs: []const graph_mod.GlobalBindingId,
         value: facts.ValueEffect,
@@ -1571,13 +1572,12 @@ pub const Infer = struct {
         return publication.provesExactMovedInput(binding);
     }
 
-    fn effectPublication(self: *Infer, function_id: graph_mod.GlobalFunctionId) !?*const @import("relocation_effects.zig").ReducedRelocations.FlowPublication {
-        const Reduced = @import("relocation_effects.zig").ReducedRelocations;
+    fn effectPublication(self: *Infer, function_id: graph_mod.GlobalFunctionId) !?*const FunctionEffects {
         if (self.effect_publisher == null)
-            self.effect_publisher = Reduced.Publisher.init(self.storage_allocator, self.graph);
+            self.effect_publisher = FunctionEffects.Publisher.init(self.storage_allocator, self.graph);
         const publisher = &self.effect_publisher.?;
         return publisher.inferFlow(function_id) catch |err| {
-            if (Reduced.unsupportedFlow(err) != null) return null;
+            if (FunctionEffects.unsupportedFlow(err) != null) return null;
             return err;
         };
     }

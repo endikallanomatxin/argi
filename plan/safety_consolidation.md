@@ -5,9 +5,9 @@
 
 ## Cross-boundary evidence
 
-The [matrix](safety_repros/check.sh) at `3f346abcd` has 29 programs.
-Debug object emission on Linux with one frontend worker gave five builds,
-three intended rejections and 21 unsupported programs. Thirteen share
+The [matrix](safety_repros/check.sh) at `e849a63e6` has 29 programs.
+Debug object emission on Linux with one frontend worker gave six builds,
+four intended rejections and 19 unsupported programs. Thirteen share
 one System dependency. A blocked negative supplies no evidence of detection.
 An object build alone cannot establish that cleanup runs correctly.
 
@@ -17,7 +17,7 @@ An object build alone cannot establish that cleanup runs correctly.
 | Backing lifetime | array_loop_heap, array_view_live, array_view_failed_growth, array_view_stale | Three built, stale view rejected at the saved read |
 | Hidden owner | array_owner_custody | Opaque transfer in MaybeUninit |
 | Erasure | array_view_two_allocators, polymorphism 173 | Dispatch blocked, relocation built |
-| Control and custody | decision_outcome, decision_custody, decision_custody_stale | Unsupported body, indirect move and replacement respectively |
+| Control and custody | decision_outcome, decision_custody, decision_custody_stale | Outcome blocked, owner loop built, old observation rejected at the saved move |
 | System | Allocation, DynamicArray and String controls including four negatives | Foreign signature or access contract in network.rg |
 | Cyclic calls | polymorphism 41 | Recursive effects unsupported |
 | Outstanding loan | concurrency 01 and 06X | Worker input in future.rg lacks a verified handoff |
@@ -110,6 +110,14 @@ the latter destructor can observe expiration. The result depends on the
 selected capture, even when both arguments refer to p. A consuming check
 must resolve its token after substitution whether the actual carrier is
 a lexical place or another parameter.
+
+`decision_custody` also ran natively on Linux. For a known lexical
+destination the replacement plan freezes the selected generation before
+preparing the new value. The VM tests compare destructor order and the
+captured arguments after direct and indirect writes. Consuming the old
+destination during preparation fails before its cleanup. Only the writer
+observes the renewed generation. This leaves unknown destinations and
+overlapping projections open.
 
 The Virtual transfer test uses the same forwarding proof on an owner
 with a captured observation. A helper can preserve the owner. Rebuilding
@@ -428,6 +436,16 @@ child custody need their own evidence before broadening that boundary.
 An unsupported diagnostic is not evidence that the intended check ran.
 
 ### Acceptance sequence
+
+The [publication oracle](../src/4_semantics/safety/publication_test.zig)
+applies the production graphs to concrete storage. It compares ordinary
+and erased calls, two successive relocations under four alias mappings,
+independent and aliased invalidations, and failures before divergence.
+Check the state held by each physical cell, including the identity of
+the surviving owner. A helper called twice should retain two diagnostic
+sites for the same operation. The typed overlap test covers union layout
+at the graph boundary. The source-level union relocation still stops at
+unsupported lowering before reaching its overlap diagnostic.
 
 1. **Bind the place.** Compare an inline move with the same move through
    one helper, two helpers and Virtual dispatch. Start with a live source
