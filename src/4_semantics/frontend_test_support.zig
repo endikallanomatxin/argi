@@ -7148,16 +7148,24 @@ test "compositional indirect record writes cannot leave a second view with stale
         \\    x ::= Item(42)
         \\    a ::= Holder(&x)
         \\    y ::= Item(13)
-        \\    r ::= read_after($&a, &y, &a).r
-        \\    deinit($&y)
-        \\    status_code = r&.value
-        \\}
     ;
+    const end = "\nstatus_code = r&.value\n}";
     inline for (.{ "p&= (.view = x)", "install(p, x)" }, 0..) |write, index| {
+        const setup = prefix ++ "\n" ++ write ++ "\n" ++ suffix ++ "\n";
+        const alias = setup ++ "r ::= read_after($&a, &y, &a).r\n";
+        const distinct = setup ++ "b ::= Holder(&x)\nr ::= read_after($&a, &y, &b).r\n";
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = std.fmt.comptimePrint("record_distinct_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = distinct ++ "deinit($&y)" ++ end }},
+        }, .{}));
+        try std.testing.expectEqual(@as(i128, 13), try environment.execute(.{
+            .name = std.fmt.comptimePrint("record_alias_live_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = alias ++ "deinit($&x)" ++ end }},
+        }, .{}));
         _ = try environment.check(.{
             .name = std.fmt.comptimePrint("record_alias_{d}", .{index}),
-            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ write ++ "\n" ++ suffix }},
-            .diagnostic = .{ .message = "operands alias the same storage" },
+            .files = &.{.{ .path = "main.rg", .code = alias ++ "deinit($&y)" ++ end }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
         });
     }
 }

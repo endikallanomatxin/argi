@@ -1479,19 +1479,19 @@ pub const ReducedRelocations = struct {
                                 // The call has already populated the selected subtree.
                                 try self.transferValue(allocator, graph, boundary.items, &snapshots, write.?.binding orelse return error.InvalidInterface, site, .{ .destination = result.path }, &sites, &close_borrows);
                             }
-                            if (close_borrows.items.len != 0) {
-                                try close_borrows.appendSlice(allocator, continuation);
-                                continuation = close_borrows.items;
-                            }
                             for (formal_inputs, 0..) |formal, ordinal| {
                                 if (!formal.stored_observation or mapping[ordinal] >= boundary.items.len) continue;
                                 const actual = boundary.items[mapping[ordinal]];
                                 if (!actual.stored_observation) continue;
                                 for (alternatives) |*effect| {
                                     if (!effect.has_normal_exit or effect.exitPreservesEntry(ordinal)) continue;
-                                    try requireIndependentSlots(allocator, graph, boundary.items, actual.binding, call_site, &sites, &reads);
+                                    try reflectProjection(allocator, graph, boundary.items, actual, &close_borrows);
                                     break;
                                 }
+                            }
+                            if (close_borrows.items.len != 0) {
+                                try close_borrows.appendSlice(allocator, continuation);
+                                continuation = close_borrows.items;
                             }
                             try bindPlaces(allocator, graph, &borrowed, ports.items, mapping[0..formal_inputs.len], alternatives, value_ports.items);
                             const arena = edge_arena.allocator();
@@ -2274,11 +2274,14 @@ pub const ReducedRelocations = struct {
                                     const root = FlowPublication.Port.placeRoot(boundary.items, region) orelse return error.UnsupportedProjection;
                                     if (reference.originProperty() != null or root.projections.len != 0 or graph.node(pointer_site).content != .binding_use or
                                         graph.node(pointer_site).content.binding_use != root.binding) return error.UnsupportedProjection;
-                                    try requireIndependentSlots(allocator, graph, boundary.items, root.binding, statement, &sites, &operations);
                                     const first = operations.items.len;
                                     try self.transferValue(allocator, graph, boundary.items, &snapshots, root.binding, store.value, .pointee, &sites, &operations);
                                     if (operations.items.len == first) return error.UnsupportedProjection;
                                     for (operations.items[first..]) |*op| op.parallel_copy = true;
+                                    for (boundary.items) |leaf| {
+                                        if (leaf.binding == root.binding and leaf.stored_observation)
+                                            try reflectProjection(allocator, graph, boundary.items, leaf, &operations);
+                                    }
                                 }
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
                                 continue;
@@ -3106,11 +3109,11 @@ pub const ReducedRelocations = struct {
             try vacate(allocator, operations, owner[1]);
         }
 
-        // A second borrowed record can expose the same reference slot.
-        // Its snapshot is an independent graph output until the enclosing
-        // places are bound. Require separation at the write and at wrappers
-        // that introduce another view of the modified record.
-        fn requireIndependentSlots(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, layout: []const FlowPublication.Port, binding: Graph.GlobalBindingId, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        // A write changes the corresponding field in every alias of the
+        // container. Two independent containers can hold the same address.
+        // Keep the predicate on their roots until the caller binds them.
+        fn reflectProjection(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, layout: []const FlowPublication.Port, leaf: FlowPublication.Port, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            const binding = leaf.binding;
             const ty = value_shape.projectedType(graph, graph.binding(binding).ty, .dereference) orelse return error.UnsupportedProjection;
             if (!value_shape.supportsRecordStore(graph, ty)) return;
             const root = findValuePort(layout, binding, &.{}, .generation) orelse return error.UnsupportedProjection;
@@ -3118,10 +3121,13 @@ pub const ReducedRelocations = struct {
                 if (other.binding == binding or other.projections.len != 0 or other.property.kind != .generation) continue;
                 const child = value_shape.projectedType(graph, graph.binding(other.binding).ty, .dereference) orelse continue;
                 if (!@import("../global/types.zig").equal(graph, ty, child)) continue;
-                try operations.append(allocator, .{
-                    .operation = .{ .require_separation = .{ .relation = .identity, .operands = .{ root.property, other.property } } },
-                    .diagnostic = try recordDiagnostic(allocator, sites, site, DiagnosticSite.separation_step),
-                });
+                const target = findValuePort(layout, other.binding, leaf.projections, leaf.property.kind) orelse return error.UnsupportedProjection;
+                if (!target.stored_observation) return error.UnsupportedProjection;
+                try operations.append(allocator, .{ .operation = .{ .reflect_projection = .{
+                    .containers = .{ root.property, other.property },
+                    .source = leaf.property,
+                    .target = target.property,
+                } } });
             }
         }
 

@@ -336,6 +336,13 @@ pub const Instruction = struct {
         /// Resolve the selected region against the reaching graph before
         /// validating its parent and optionally committing retirement.
         access_observation: ObservationAccess,
+        /// A projected value follows its container's identity. The value
+        /// itself may name completely unrelated storage.
+        reflect_projection: struct {
+            containers: [2]Property,
+            source: Property,
+            target: Property,
+        },
         require_separation: struct {
             operands: [2]Property,
             relation: @import("place.zig").StorageRelation,

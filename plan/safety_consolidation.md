@@ -12,14 +12,15 @@ The independent `array_loop_heap` program also ran natively with exit 0.
 This establishes scalar growth under one allocator, leaving general
 convergence and hidden owners open.
 
-The indirect record write now transports stored reference leaves through
-the ordinary value transfer. Direct and forwarded tests distinguish the
-old and new referents. When a second parameter of the same record type
-can expose another view, the summary currently requires separate places
-at the write or forwarding call. This is conservative. Replace the
-requirement with conditional field versions before claiming precise
-alias support. Keep the negative that reads the second view after
-destroying the newly installed referent.
+Indirect record writes transport stored reference leaves through the
+ordinary value transfer. Direct stores and normal call continuations
+reflect each changed projection into competing borrowed views using a
+symbolic identity test on the enclosing places. Both origin and observed
+generation follow that decision. The direct and forwarded controls read
+the new referent through an alias, reject its use after destruction and
+retain the old referent in a distinct record holding the same address.
+This covers matching paths on same-typed root borrows. General subobject
+overlap and opaque element identity remain open.
 
 The matrix has four object builds, three intended rejections and 22
 blockers including the new projected_init control. All 13 System cases

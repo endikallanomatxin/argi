@@ -1886,6 +1886,23 @@ pub const EffectSummary = struct {
                     });
                     return builder.sealTerminal(allocator);
                 },
+                .reflect_projection => |projection| {
+                    const left = coordinates.get(projection.containers[0]) orelse return error.InvalidInterface;
+                    const right = coordinates.get(projection.containers[1]) orelse return error.InvalidInterface;
+                    const source = coordinates.get(projection.source) orelse return error.InvalidInterface;
+                    const target = coordinates.get(projection.target) orelse return error.InvalidInterface;
+                    const kind = projection.source.kind;
+                    if (kind != projection.target.kind or (kind != .reference_origin and kind != .generation_snapshot) or
+                        !ports[left].kind.followsStorageAlias() or !ports[right].kind.followsStorageAlias()) return error.InvalidProperty;
+                    const value = try builder.intern(allocator, .{ .select = .{
+                        .read = left,
+                        .write = right,
+                        .value = try builder.read(allocator, source, ports),
+                        .fallback = try builder.read(allocator, target, ports),
+                    } });
+                    try builder.write(allocator, target, kind, value);
+                    continue;
+                },
                 .require_separation => |separation| {
                     const left = coordinates.get(separation.operands[0]) orelse return error.InvalidInterface;
                     const right = coordinates.get(separation.operands[1]) orelse return error.InvalidInterface;
