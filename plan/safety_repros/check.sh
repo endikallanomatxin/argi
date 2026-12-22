@@ -1,25 +1,44 @@
 #!/usr/bin/env bash
-# Compile only. A negative that compiles must never be executed.
+# Negatives are always object-only, even when running positive controls.
 set -eu
 cd "$(dirname "$0")/../.."
+run=0
+if [[ $# == 1 && $1 == --run-positives ]]; then
+    run=1
+elif (( $# != 0 )); then
+    echo "Usage: bash plan/safety_repros/check.sh [--run-positives]" >&2
+    exit 1
+fi
 compiler=zig-out/bin/argi
 test -x "$compiler" || { echo "Run zig build first" >&2; exit 2; }
 mkdir -p .zig-cache/plan-review
 out=$(mktemp -d .zig-cache/plan-review/run.XXXXXXXX)
 echo "Logs in $out"
-passed=0 blocked=0 failed=0
+compiled=0 executed=0 rejected=0 blocked_positive=0 blocked_negative=0 failed=0
 probe() {
     local dir=$1 name=${1##*/} log status diagnostic result line
+    local product="$out/$name.o" emit=--just-emit-obj
+    if ((run && $# == 1)); then
+        product="$out/$name"
+        emit=--output
+    fi
     log="$out/$name.log"
-    if (ulimit -v 4194304 && timeout 45 "$compiler" build --frontend-jobs 1 --just-emit-obj "$out/$name.o" "$dir") >"$log" 2>&1; then
+    if (ulimit -v 4194304 && timeout 45 "$compiler" build --frontend-jobs 1 "$emit" "$product" "$dir") >"$log" 2>&1; then
         status=0
     else
         status=$?
     fi
     diagnostic=$(head -1 "$log")
     if ((status == 0)); then
-        if [[ ! -s "$out/$name.o" ]]; then result=NO_OBJECT
+        if [[ ! -s "$product" ]]; then result=NO_OUTPUT
         elif (($# > 1)); then result=UNSAFE_ACCEPT
+        elif ((run)); then
+            if (ulimit -v 4194304 && timeout 45 "$product") >>"$log" 2>&1; then
+                result=EXECUTED
+            else
+                result="RUN_FAILED($?)"
+                diagnostic=$(tail -1 "$log")
+            fi
         else result=COMPILED
         fi
     elif ((status != 1)); then result="ERROR($status)"
@@ -33,8 +52,13 @@ probe() {
     else result=UNEXPECTED_FAILURE
     fi
     case $result in
-        COMPILED|REJECTED) passed=$((passed+1));;
-        BLOCKED) blocked=$((blocked+1));;
+        COMPILED) compiled=$((compiled+1));;
+        EXECUTED) executed=$((executed+1));;
+        REJECTED) rejected=$((rejected+1));;
+        BLOCKED)
+            if (($# > 1)); then blocked_negative=$((blocked_negative+1))
+            else blocked_positive=$((blocked_positive+1))
+            fi;;
         *) failed=$((failed+1));;
     esac
     printf '%-20s %-38s %s\n' "$result" "$name" "${diagnostic#$PWD/}"
@@ -59,6 +83,7 @@ probe "$t/polymorphism/173_virtual_relocates"
 probe "$t/polymorphism/41_recursive_virtual_summaries"
 probe "$t/c_interop/141X_isolated_callback_global_reference" 'Callback(.function' 'isolated callback cannot access nonplain global storage'
 probe "$t/c_interop/143X_isolated_callback_unknown_native" 'Callback(.function' 'isolated callback cannot access foreign or unresolved functions'
-echo "$passed verified, $blocked blocked, $failed unexpected"
+echo "$compiled compile-only, $executed executed, $rejected rejected at the intended use"
+echo "$blocked_positive blocked positives, $blocked_negative blocked negatives, $failed unexpected"
 ((failed == 0)) || exit 1
-((blocked == 0)) || exit 2
+((blocked_positive + blocked_negative == 0)) || exit 2

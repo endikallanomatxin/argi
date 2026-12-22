@@ -2,17 +2,22 @@
 
 Run the cross-boundary matrix from the repository root on Linux after
 `zig build`. It compiles each program separately with one frontend worker.
-It never executes a negative, even if it unexpectedly compiles.
+Use the first command for object emission or the second to link and run
+positive controls. Negative programs always use object emission only.
 
 ```sh
 bash plan/safety_repros/check.sh
+bash plan/safety_repros/check.sh --run-positives
 ```
 
-Exit 0 requires every positive to emit an object and every negative to
-fail at its designated source line with the expected diagnostic. Exit 2
+Exit 0 requires every positive to produce the requested output and,
+when executed, return zero. Each negative must fail at its designated
+source line with the expected diagnostic. Exit 2
 indicates unsupported cases with no unexpected outcomes. Exit 1 indicates
 an unexpected result. Inspect the printed log directory for details.
 Register new programs explicitly with their polarity in the script.
+Compare the same program names across revisions. Count blocked negatives
+separately because they have yet to reach the intended safety check.
 
 Record the first diagnostic for each folder. Check the actual operation
 before classifying a rejection. A missing language feature, unsupported
