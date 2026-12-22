@@ -1,8 +1,10 @@
 _ArgumentsInitArgs := (.ffi: $&ForeignFunctionInterface)
 
-argi_runtime_argc() -> (.count: UIntNative): ExternFunction
+-- Both queries use process-owned startup state. Windows may prepare
+-- its UTF-8 argument cache. The address alone grants no dereference.
+argi_runtime_argc() -> (.count: UIntNative): ExternFunction where { no_access() }
 
-argi_runtime_argv() -> (.address: UIntNative): ExternFunction
+argi_runtime_argv() -> (.address: UIntNative): ExternFunction where { no_access() }
 
 Arguments := (
     ._ffi    : $&ForeignFunctionInterface
@@ -16,13 +18,9 @@ ArgumentsIterator := (
 )
 
 _acquire_arguments := once _ArgumentsInitArgs -> (.result: Arguments) {
-    assume ffi := ffi
-
-    result = (
-        ._ffi    = ffi
-        .count   = argi_runtime_argc().count
-        .address = argi_runtime_argv().address
-    )
+    count ::= argi_runtime_argc(.ffi = ffi).count
+    address ::= argi_runtime_argv(.ffi = ffi).address
+    result = (._ffi = ffi, .count = count, .address = address)
 }
 
 ArgumentsInitArgs: Type = _ArgumentsInitArgs

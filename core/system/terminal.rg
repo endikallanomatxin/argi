@@ -9,11 +9,10 @@ Terminal := (
 )
 
 _acquire_terminal := once _TerminalInitArgs -> (.result: Terminal) {
-    assume ffi := ffi
-
-    init_stdin(.p = $&result.stdin)
-    init_stdout(.p = $&result.stdout)
-    init_stderr(.p = $&result.stderr)
+    input ::= _standard_file(.ffi = ffi, .descriptor = 0).file
+    output ::= _standard_file(.ffi = ffi, .descriptor = 1).file
+    errors ::= _standard_file(.ffi = ffi, .descriptor = 2).file
+    result = (.stdin = input, .stdout = output, .stderr = errors)
 }
 
 TerminalInitArgs: Type = _TerminalInitArgs

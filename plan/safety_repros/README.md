@@ -21,6 +21,7 @@ a syntax update before the checker can see its original semantics.
 
 | Family | Positive controls | Required rejection |
 | --- | --- | --- |
+| Projected construction | `projected_init` initializes two sibling result fields through calls and reads both references | A partial result must not publish the uninitialized sibling |
 | Dynamic array | `dynamic_array_straight`, `dynamic_array_reserved`, `dynamic_array_growth` | `dynamic_array_stale` reads an element through an alias saved before reserve |
 | Element observation without System | `array_view_live` reads the saved element and `array_view_failed_growth` reads it through two functions after the allocator rejects the second request | `array_view_stale` reads the same element after successful growth. Require a retired backing or expired generation diagnostic at the saved read. |
 | Distinct allocator implementations | `array_view_two_allocators` constructs with CAllocator and requests growth from a rejecting provider | A dispatch limitation blocks this positive control. Never accept by assuming all allocators share one receiver layout. |

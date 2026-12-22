@@ -21,12 +21,18 @@ requirement with conditional field versions before claiming precise
 alias support. Keep the negative that reads the second view after
 destroying the newly installed referent.
 
-The matrix still has four object builds, three intended rejections and
-21 blockers. The 13 System cases now stop at
-`init_stdin(.p = $&result.stdin)` in terminal.rg. The three standard
-stream initializers ran natively on one local File. The audited import
-has an empty Argi memory footprint but retains its FFI obligation and
-has no isolation guarantee. Windows also configures the console.
+The matrix has four object builds, three intended rejections and 22
+blockers including the new projected_init control. All 13 System cases
+reach the native network initialization boundary. Terminal now assembles
+three complete File values. This leaves projected field initialization
+untested by System itself. The independent projected_init case still
+stops on the first field address.
+
+The three stream initializers and process argument acquisition ran
+natively on Linux. Startup queries retain FFI obligations. Their audited
+empty footprint covers Argi memory only. Windows can configure the
+console or prepare a process-wide argument cache. Neither operation
+establishes isolation or grants reference validity to an integer address.
 
 Exercise call binding on projected result storage next. Publishing one
 field must preserve sibling observations and must not establish whole

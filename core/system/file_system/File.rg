@@ -117,11 +117,9 @@ _file_close(.stream: UIntNative) -> (.status: Int32): CFunction(
 )
 
 -- Acquire the native handle before publishing any part of the File.
-_init_standard_stream := (
-    .p: $&File, .ffi: $&ForeignFunctionInterface, .descriptor: Int32
-) -> () {
+_standard_file := (.ffi: $&ForeignFunctionInterface, .descriptor: Int32) -> (.file: File) {
     stream ::= _standard_stream(.descriptor = descriptor, .ffi = ffi)
-    p&= (
+    file = (
         ._ffi           = ffi
         .stream_address = stream
         .should_close   = false
@@ -131,15 +129,18 @@ _init_standard_stream := (
 }
 
 init_stdin := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    _init_standard_stream(.p = p, .ffi = ffi, .descriptor = 0)
+    endpoint ::= _standard_file(.ffi = ffi, .descriptor = 0).file
+    p&= endpoint
 }
 
 init_stdout := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    _init_standard_stream(.p = p, .ffi = ffi, .descriptor = 1)
+    endpoint ::= _standard_file(.ffi = ffi, .descriptor = 1).file
+    p&= endpoint
 }
 
 init_stderr := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    _init_standard_stream(.p = p, .ffi = ffi, .descriptor = 2)
+    endpoint ::= _standard_file(.ffi = ffi, .descriptor = 2).file
+    p&= endpoint
 }
 
 _close_File := (.self: $&File) -> (.result: Errable#(Void, (..stream_close_failed))) {
