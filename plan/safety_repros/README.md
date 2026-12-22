@@ -40,15 +40,8 @@ using `-Dtest-filter='compositional array growth'`. Pair the ordinary
 with the [saved view](../../tests/feature_tests/collections/184X_loop_push_invalidates_array_view/main.rg).
 These controls distinguish compiler integration from the loop proof.
 
-## Integration baseline
-
-During the guarded custody migration after `e78b6afd1`, both isolated
-CAllocator growth programs emitted objects. Thirteen System programs,
-including the stale controls, stopped at the aggregate write through
-`p` in `File.init_stdin`. The three decision programs stopped at
-unsupported effects or replacement. None of these rejections establishes
-the intended negative. Recheck the first diagnostic after changes to
-typed writes. Keep the System and isolated results separate.
+Record the [first diagnostics](../safety_consolidation.md#cross-boundary-evidence)
+in one place. Keep System failures separate from the independent probes.
 
 ## Isolated owner transfer
 

@@ -5,12 +5,53 @@
 
 ## Cross-boundary evidence
 
-At `5a7772a40` the [matrix](safety_repros/check.sh) verified four
-object builds and three targeted rejections. Of 21 unsupported programs,
-13 stopped at the aggregate write through a reference in `init_stdin`.
-The independent `array_loop_heap` program also ran natively with exit 0.
-This establishes scalar growth under one allocator, leaving general
-convergence and hidden owners open.
+The [matrix](safety_repros/check.sh) at `3f346abcd` has 29 programs.
+Debug object emission on Linux with one frontend worker gave five builds,
+three intended rejections and 21 unsupported programs. Thirteen share
+one System dependency. A blocked negative supplies no evidence of detection.
+An object build alone cannot establish that cleanup runs correctly.
+
+| Boundary | Programs | First result |
+| --- | --- | --- |
+| Structural values | projected_init | Built |
+| Backing lifetime | array_loop_heap, array_view_live, array_view_failed_growth, array_view_stale | Three built, stale view rejected at the saved read |
+| Hidden owner | array_owner_custody | Opaque transfer in MaybeUninit |
+| Erasure | array_view_two_allocators, polymorphism 173 | Dispatch blocked, relocation built |
+| Control and custody | decision_outcome, decision_custody, decision_custody_stale | Unsupported body, indirect move and replacement respectively |
+| System | Allocation, DynamicArray and String controls including four negatives | Foreign signature or access contract in network.rg |
+| Cyclic calls | polymorphism 41 | Recursive effects unsupported |
+| Outstanding loan | concurrency 01 and 06X | Worker input in future.rg lacks a verified handoff |
+| Isolation | c_interop 141X and 143X | Rejected nonplain global storage and unknown native effects respectively |
+
+### What to change next
+
+Keep the reduced graph. Concentrate work on **which value crosses a
+boundary and what the continuation still owes**. The first implementation
+test is the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries).
+A direct move, a move through an observation and a forwarded call must
+agree on the selected owner, its saved observations, the vacated place and
+the destructor that can still fail. Replace independent syntax walks for
+these facts. Use the same selection when an owner enters hidden storage,
+a Virtual implementation or an execution request.
+
+* Test a continuation that never returns alongside one that does. Checks
+  in argument evaluation, cleanup and earlier iterations still matter.
+  A nonreturning callee must block later effects even when it has no
+  checks of its own.
+* Test rejection, acceptance and residual responsibility separately.
+  A refused reservation or start preserves the actual prefix. A successful
+  transfer leaves exactly one responsible carrier. Completion restores
+  only the matching permissions. Destruction of a selected member still
+  leaves the other members to account for.
+* Require inclusion of another iteration, including failures and surviving
+  captures, before using an abstraction on recursive calls. Scalar growth
+  on a heap exercises a loop but leaves dynamic ownership open.
+* Keep the independent probes. Fixing one System prerequisite may move
+  thirteen first diagnostics without changing any of the above proofs.
+  Compare released publications and peak live memory separately with
+  [the active frontend benchmark](../docs/compiler-performance.md).
+
+### Structural evidence
 
 Indirect record writes transport stored reference leaves through the
 ordinary value transfer. Direct stores and normal call continuations
@@ -22,9 +63,8 @@ retain the old referent in a distinct record holding the same address.
 This covers matching paths on same-typed root borrows. General subobject
 overlap and opaque element identity remain open.
 
-The matrix has five object builds, three intended rejections and 21
-blockers. All 13 System cases reach the native network initialization
-boundary. The independent projected_init case also ran natively on Linux.
+The independent `projected_init` and `array_loop_heap` programs ran
+natively on Linux.
 Borrowing a subtree of a copyable result record across a call
 materializes a private lexical place. A stored observation written
 into a detached result takes its backing validity from the selected
@@ -54,30 +94,11 @@ direct and call-mediated construction. Simultaneous exposure of a
 parent and a descendant still requires an overlap relation. Giving
 them independent lexical identities would falsely prove separation.
 
-At `fc020f972`, Debug object emission with one frontend worker gave the
-following first diagnostics. Paths are relative to `plan/safety_repros`
-or to the indicated category in `tests/feature_tests`. A blocked negative
-provides no evidence of detection. Object emission leaves runtime cleanup
-unverified.
-
-| Boundary | Programs | Observed |
-| --- | --- | --- |
-| Borrow through a wrapper | ownership 170 / 171X | Live write compiled, stale write rejected at the expired generation |
-| Backing lifetime | array_view_live / array_view_failed_growth / array_view_stale | Live read and read after refused growth compiled, stale read rejected at the backing check |
-| Hidden owner | array_owner_custody / array_owned_strings | Opaque transfer in MaybeUninit / earlier System dependency in File |
-| Erasure | contracts 03 / 05X / array_view_two_allocators | Associated Virtual compiled, escape blocked by unsupported body, distinct providers blocked at dispatch |
-| Control and custody | decision_custody / decision_custody_stale | Unsupported body / unsupported replacement |
-| System | allocation_outcome_forwarding / dynamic_array_growth | Both blocked in File.rg at line 118 |
-| Structural transfer | polymorphism 173 | Virtual relocation compiled |
-| Cyclic calls | polymorphism 41 | Recursive effects unsupported |
-| Outstanding loan | concurrency 01 / 06X | Both blocked at the execution boundary in future.rg |
-| Host entry | c_interop 134 / 142 | Unsupported callback type / external execution boundary |
-| Isolation | c_interop 141X / 143X | Rejected nonplain global storage / unknown native effects |
-
-Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries)
-to compare the obligations these probes expose. Revisit the table after a
-shared semantic change. Check observable destructor counts on both backends
-separately from static acceptance.
+Argument checks also run before a nonreturning call and before an
+infinite loop. A covered backedge still publishes all reachable failures.
+The isolated entry controls check that a conditional global access
+survives that reduction. Check observable destructor counts on both
+backends separately from static acceptance.
 
 ### Two owners across a call
 
@@ -443,7 +464,7 @@ An unsupported diagnostic is not evidence that the intended check ran.
 | Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Indirect replacement, saved borrows of replaced records, partial destruction under a parent destructor |
 | Virtual | Missing and reversed moves, invalidation by an empty implementation, access through field and parameter handles with distinct receiver layouts | Conditional outcomes, receiver domains and transport of owned results through erased calls |
 | Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check multiple Virtual implementations, mutable views and payload dependencies |
-| System | Keep the isolated controls independent of System | Compare direct, borrowed and forwarded aggregate writes in `core/system/file_system/File.rg`, then rerun the original programs |
+| System | Keep the isolated controls independent of System | Audit native access at network initialization before drawing conclusions about the collection programs |
 
 Use the [frontend tests](../src/4_semantics/frontend_test_support.zig)
 and [program pairs](safety_repros/README.md). Frontend acceptance, graph
