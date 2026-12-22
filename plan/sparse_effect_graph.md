@@ -26,6 +26,22 @@ again from an initializer after another argument has changed storage.
 
 ### Reaching versions at a use
 
+Use the **evaluation** as the unit of transport. A source location alone
+cannot identify a result. The same expression may be evaluated on another
+branch or at the next loop header. Structured flow gives an intermediate
+producer a continuation and a private value layout. A named destination
+can receive the same ports directly. Both layouts come from the value
+type. Private coordinates are reusable after consumption and disappear
+when the function publishes its effects.
+
+Schedule a nested call before its consumer. If a later operand could
+change memory, finish the earlier evaluation first. In `f(p&, g())` the
+first input is already a value. In `f(p, g())` the first input is an
+observation. Reading through it inside f needs the memory versions after
+g, checked against the saved versions. Moving an owner must also vacate
+the source before evaluating g. A path with no continuation still owes
+every check up to the point where it stopped.
+
 Ordinary calls and selected cleanup use `CallTransition`. Evaluate the
 argument obligations against the incoming graph, substitute the callee
 interface, and run the continuation on normal returns. Even a call with
@@ -249,19 +265,20 @@ steps with the production DAG. Structural classification in
 have limited access proofs, recursive calls can hit a pending publication,
 and pairing alternatives before reduction can still multiply work.
 
-Start with the same two owners in ordinary storage. Resolve a direct
-place, a loaded reference and a conditional call result to the same
-selection interface. Vary aliasing, retargeting and destruction between
-evaluation and use. Remove initializer chasing and separate read/write
-target discovery for the migrated path. A resolver must never ask which
-callee produced an already evaluated reference.
+The [ordinary call controls](safety_consolidation.md#a-name-should-be-optional)
+compare named and unnamed results. Their producer uses the callee's
+published effect even for an unused argument. The former closed-call
+evaluator, inference of an anonymous result from one forwarded argument
+and separate numeric comparison schedule have been removed.
 
-Next transport the guarded leaves through construction, return, extraction
-and cleanup. Delete owner-specific provenance reconstruction when those
-transfers agree. Compare the same transfers with an erased contract and
-a pending loan before choosing the representation of anonymous members.
-Keep the library's trusted traversal premise local. It does not choose
-which observations an extracted member carries.
+The remaining limit is traversal after a selection becomes opaque.
+A captured observation can already pass through a call. Reading further
+fields of its referent still needs a stable path in some cases. Reject
+an unresolved traversal until the graph can select those leaves directly.
+Retire reconstruction of stable bindings as that selection replaces it.
+Use the two owners to compare the same transfer under an erased contract,
+hidden membership and a pending loan. The library's local traversal premise
+cannot choose which observations an extracted member carries.
 
 For cycles, specify a finite vocabulary of observable path roles, alias
 relations, version comparisons, control predicates and residual obligations.

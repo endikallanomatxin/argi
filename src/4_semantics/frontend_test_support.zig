@@ -3444,27 +3444,48 @@ test "compositional cleanup follows the surviving owner across call boundaries a
         \\wrap := (.x: Owner, .y: Owner, .first: Bool) -> (.result: Owner) {
         \\    result = pick(~x, ~y, first)
         \\}
+        \\hold := (.item: Owner) -> (.result: Owner) { result = ~item }
+        \\create := (.p: &Int32) -> (.result: Owner) { result = (.number = 1, .borrow = p) }
         \\main := () -> () {
         \\    p :: Int32 = 42
         \\    q :: Int32 = 9
         \\    target :: Int32
-        \\    x: Owner = (.number = 1, .borrow = &p)
     ;
     // The other owner has already run its destructor when p expires.
-    inline for (.{ "pick", "wrap" }) |call| {
-        inline for (.{ true, false }) |use_first| {
-            const first = if (use_first) "true" else "false";
-            inline for (.{ "p", "q" }) |second| {
-                const stale = use_first or std.mem.eql(u8, second, "p");
+    // Two calls to the same producer must still have distinct results.
+    inline for (.{ "pick", "wrap", "nested", "created" }, 0..) |call, index| {
+        inline for (.{ "true", "false" }, 0..) |first, selection| {
+            inline for (.{ "p", "q" }, 0..) |second, capture| {
+                const stale = selection == 0 or capture == 0;
+                const named = "\n    x: Owner = (.number = 1, .borrow = &p)\n    y: Owner = (.number = 2, .borrow = &" ++ second ++ ")\n    z := ";
+                const transfer = switch (index) {
+                    0, 1 => named ++ call ++ "(~x, ~y, " ++ first ++ ")",
+                    2 => named ++ "hold(pick(~x, ~y, " ++ first ++ "))",
+                    3 => "\n    z := hold(pick(create(&p), create(&" ++ second ++ "), " ++ first ++ "))",
+                    else => unreachable,
+                };
                 _ = try environment.check(.{
                     .name = "owner_selection_" ++ call ++ first ++ second,
-                    .files = &.{.{ .path = "main.rg", .code = prefix ++
-                        "\n    y: Owner = (.number = 2, .borrow = &" ++ second ++ ")\n    z := " ++ call ++ "(~x, ~y, " ++ first ++ ")\n    relocate(.source = $&p, .destination = $&target)\n}" }},
+                    .files = &.{.{ .path = "main.rg", .code = prefix ++ transfer ++
+                        "\n    relocate(.source = $&p, .destination = $&target)\n}" }},
                     .diagnostic = if (stale) .{ .message = "reference observes an expired storage generation", .marker = "& })" } else null,
                 });
             }
         }
     }
+}
+
+test "compositional anonymous owners account for cleanup of the selected value and the remainder" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    var status: i128 = undefined;
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/ownership/425_anonymous_owner_cleanup", null, .{ .limits = .{}, .result = &status }, null);
+    try std.testing.expectEqual(@as(i128, 0), status);
+    _ = try environment.checkModule(allocator, "tests/feature_tests/ownership/426X_anonymous_owner_expired_remainder", .{
+        .message = "reference observes an expired storage generation",
+        .marker = "&\n    }",
+    });
 }
 
 test "production compositional safety rejects cleanup borrowing mutable module storage" {
@@ -3774,6 +3795,164 @@ test "production compositional safety reads the selected storage of a returned o
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    selected := relay(&initialized, &vacant, false)\n" ++ suffix }},
         .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
+}
+
+test "compositional nested results keep the selected observation with or without a binding" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Pair := (.other: &Int32, .selected: &Int32)
+        \\select := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
+        \\    if flag { result = left } else { result = right }
+        \\}
+        \\pair := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: Pair) {
+        \\    result = (.other = right, .selected = select(left, right, flag))
+        \\}
+        \\ignore := (.unused: Int32) -> () {}
+        \\main := () -> (.status_code: Int32) {
+        \\    live: Int32 = 42
+        \\    empty :: Int32
+    ;
+    inline for (.{ true, false }) |named| {
+        const save = if (named) "\n    saved := pair(&live, &empty, true)\n" else "\n";
+        const value = if (named) "saved" else "pair(&live, &empty, true)";
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = if (named) "named_result" else "nested_result",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ save ++ "    status_code = " ++ value ++ ".selected&\n}" }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = if (named) "unused_named_read" else "unused_nested_read",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ save ++ "    ignore(" ++ value ++ ".other&)\n    status_code = 0\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "nested_selected_empty",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = select(&live, &empty, false)&\n}" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
+test "compositional record transfer evaluates a moved field once before publishing its siblings" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Box := (.amount: Int32, .p: &Int32)
+        \\make := (.n: Int32, .p: &Int32) -> (.w: Box) { w = (.amount = n, .p = p) }
+        \\read := (.box: Box) -> (.r: Int32) { r = box.amount + box.p& }
+        \\main := () -> (.status_code: Int32) {
+        \\    a :: Int32 = 12
+        \\    b :: Int32 = 30
+    ;
+    const named = prefix ++ "\n    box: Box = (.amount = ~a, .p = &b)\n    status_code = read(box)";
+    const inline_result = prefix ++ "\n    status_code = read(make(~a, &b))";
+    inline for (.{ named, inline_result }, 0..) |program, index| {
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = std.fmt.comptimePrint("moved_field_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = program ++ "\n}" }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("moved_field_reused_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = program ++ " + a\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "a\n}" },
+        });
+    }
+}
+
+test "compositional nested calls preserve argument order and the version observed before a move" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\take := (.a: $&Int32, .b: $&Int32) -> (.n: Int32) {
+        \\    relocate(.source = a, .destination = b)
+        \\    n = 0
+        \\}
+        \\forward := (.p: &Int32) -> (.result: &Int32) { result = p }
+        \\first := (.x: Int32, .y: Int32) -> (.r: Int32) { r = x }
+        \\read := (.p: &Int32, .unused: Int32) -> (.r: Int32) { r = p& }
+        \\main := () -> (.status_code: Int32) {
+        \\    a :: Int32 = 42
+        \\    b :: Int32
+        \\    saved := &a
+    ;
+    const call = "take($&a, $&b)";
+    const start = prefix ++ "\n    status_code = ";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "loaded_before_move",
+        .files = &.{.{ .path = "main.rg", .code = start ++ "first(saved&, " ++ call ++ ")\n}" }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "move_once_then_load",
+        .files = &.{.{ .path = "main.rg", .code = start ++ "first(" ++ call ++ ", forward(&b)&)\n}" }},
+    }, .{}));
+    inline for (.{ "first(" ++ call ++ ", saved&)", "read(&a, " ++ call ++ ")", "read(forward(&a), " ++ call ++ ")" }, 0..) |expression, i| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("stale_argument_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = start ++ expression ++ "\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "uninitialized_before_move",
+        .files = &.{.{ .path = "main.rg", .code = start ++ "first(b, " ++ call ++ ")\n}" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+}
+
+test "compositional indexing evaluates a receiver before the index and reads its place afterwards" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\values := () -> (.data: (.items: [2]Int32)) { data = (.items = (20, 42)) }
+        \\index := (.a: $&[2]Int32, .b: $&[2]Int32) -> (.i: UIntNative) {
+        \\    relocate(.source = a, .destination = b)
+        \\    i = 1
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    a :: [2]Int32 = (20, 42)
+        \\    b :: [2]Int32
+        \\    saved ::= &a
+    ;
+    const start = prefix ++ "\n    status_code = ";
+    const end = "[index($&a, $&b)]\n}";
+    inline for (.{ "b", "values().items" }, 0..) |receiver, i| {
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = std.fmt.comptimePrint("index_after_move_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = start ++ receiver ++ end }},
+        }, .{}));
+    }
+    _ = try environment.check(.{
+        .name = "index_vacated_array",
+        .files = &.{.{ .path = "main.rg", .code = start ++ "a" ++ end }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+    });
+    _ = try environment.check(.{
+        .name = "index_expired_array",
+        .files = &.{.{ .path = "main.rg", .code = start ++ "saved&" ++ end }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
+test "compositional nested calls preserve only argument checks reached before divergence" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\stop := (.unused: Int32) -> (.r: Int32) { while true {} }
+        \\first := (.x: Int32, .y: Int32) -> (.r: Int32) { r = x }
+        \\main := () -> (.status_code: Int32) {
+        \\    vacant :: Int32
+    ;
+    _ = try environment.check(.{
+        .name = "argument_after_divergence",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = first(stop(0), vacant)\n}" }},
+    });
+    inline for (.{ "first(vacant, stop(0))", "first(0, stop(vacant))" }, 0..) |call, i| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("argument_before_divergence_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    status_code = " ++ call ++ "\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
 }
 
 test "production compositional safety captures the backing of a projected read" {

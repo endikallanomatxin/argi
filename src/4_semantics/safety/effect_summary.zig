@@ -992,6 +992,10 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, .{ .select = decision }, false, true, true);
                     }
+                    // Forwarding a compound observation preserves its identity.
+                    // Overlap between two different paths additionally needs
+                    // their layout, which a flat alias predicate cannot express.
+                    if (lhs != .storage_identity or rhs != .storage_identity) return error.UnsupportedProjection;
                     var decision = arms;
                     decision.read = lhs.storage_identity;
                     decision.write = rhs.storage_identity;
@@ -1685,7 +1689,13 @@ pub const EffectSummary = struct {
                 .observe => {},
                 .property => |op| switch (op.action) {
                     .clear_observation => {},
-                    .copy, .set => if (op.target.kind != .variant_tag) return error.InvalidProperty,
+                    .copy => if (op.target.kind != .variant_tag) return error.InvalidProperty,
+                    // Private activation bits and discriminants commit
+                    // alongside the observations of a structural value.
+                    .set => switch (op.target.kind) {
+                        .variant_tag, .local_control, .value_occupied => {},
+                        else => return error.InvalidProperty,
+                    },
                     else => return error.InvalidProperty,
                 },
                 else => return error.InvalidProperty,
@@ -2594,6 +2604,13 @@ pub const EffectSummary = struct {
             const versions = self.versions;
             const coordinates = self.coordinates;
             const missing = self.missing;
+            // Passing an observation through a call never selects its
+            // contents. Preserve the entire term, including both halves
+            // of a projected identity, until a consumer asks for access.
+            if (selection == .identity and self.checked_inputs == null and !self.require_storage) switch (node) {
+                .dependent, .restricted, .projected, .borrowed, .lifetime_root => return builder.intern(allocator, node),
+                else => {},
+            };
             if (node == .borrowed) {
                 if (self.checked_inputs != null or self.require_storage or selection != .read) return error.UnsupportedInheritedAccess;
                 const origin = builder.effect.nodes.items[@intFromEnum(node.borrowed[0])];
@@ -2617,7 +2634,6 @@ pub const EffectSummary = struct {
             }
             if (node == .dependent or node == .restricted) {
                 if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
-                if (selection == .identity) return builder.intern(allocator, node);
                 if (selection != .read) return error.UnsupportedInheritedAccess;
                 // Both kinds constrain backing validity. Only a restriction
                 // has a target whose storage properties can be read directly.
@@ -2657,7 +2673,6 @@ pub const EffectSummary = struct {
             }
             if (node == .lifetime_root) {
                 if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
-                if (selection == .identity) return builder.intern(allocator, node);
                 if (selection != .read or (selection.read != .generation and selection.read != .backing_valid))
                     return error.UnsupportedInheritedAccess;
                 var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;

@@ -7,13 +7,39 @@ const graph = @import("../global/graph.zig");
 const dataflow = @import("finite_dataflow.zig");
 const SemanticLoop = dataflow.SemanticLoop;
 
+pub const CallProjection = struct { site: graph.GlobalNodeId, index: u32 = 0 };
+
+// Sema has already unpacked a single output, including an explicit use of
+// its label. A field of that value is a real projection. Only a multi-output
+// call still has an outer result record from which to select an ordinal.
+pub fn callProjection(sem: *const graph.GlobalSemanticGraph, site: graph.GlobalNodeId) CallProjection {
+    const outer = sem.node(site).content;
+    const candidate = if (outer == .move_value) outer.move_value else site;
+    const node = sem.node(candidate).content;
+    if (node == .struct_field_access) {
+        const field = node.struct_field_access;
+        const base = sem.node(field.value).content;
+        if (base == .function_call and sem.function(base.function_call.callee).output.len > 1)
+            return .{ .site = field.value, .index = field.field_index };
+        if (base == .virtual_call) {
+            const call = sem.virtual_calls.items[@intFromEnum(base.virtual_call)];
+            if (types.fields(sem, call.output_type)) |outputs|
+                if (outputs.len > 1) return .{ .site = field.value, .index = field.field_index };
+        }
+    }
+    return .{ .site = if (node == .function_call or node == .virtual_call) candidate else site };
+}
+
 pub const Flow = struct {
     pub const Block = struct {
         const DestinationPhase = enum { capture, validate };
         pub const Action = union(enum) {
             none,
             statement: graph.GlobalNodeId,
-            evaluate: graph.GlobalNodeId,
+            // A value that must survive another evaluation before its use.
+            // The same semantic node can occur in different expressions or
+            // on both sides of a branch. Each use has its own continuation.
+            produce: struct { expression: graph.GlobalNodeId, consumer: usize },
             // A direct assignment can initialize a constant once. Place
             // the obligation on the normal edge of the complete write,
             // including when a call supplies the value.
@@ -25,7 +51,6 @@ pub const Flow = struct {
             condition: struct {
                 expression: graph.GlobalNodeId,
                 statement: graph.GlobalNodeId,
-                operands_evaluated: bool = false,
                 choice_test: ?primitives.ChoiceTagTest(graph.Ids) = null,
             },
             choice_value: graph.GlobalNodeId,
@@ -112,6 +137,10 @@ pub const Flow = struct {
     return_exit: ?usize = null,
 
     pub fn lower(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
+        return lowerWithOperands(allocator, semantic, body, {});
+    }
+
+    pub fn lowerWithOperands(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, demands: anytype) !Flow {
         var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
         defer builder.blocks.deinit(allocator);
         defer builder.cleanup_steps.deinit(allocator);
@@ -119,7 +148,8 @@ pub const Flow = struct {
         const exit = try builder.append(terminal);
         const return_exit = try builder.append(terminal);
         builder.abort_exit = try builder.append(terminal);
-        const entry = try builder.lowerBlock(body, exit, return_exit, null);
+        const start = try builder.lowerBlock(body, exit, return_exit, null);
+        const entry = try builder.sequence(demands, start);
         const steps = try builder.cleanup_steps.toOwnedSlice(allocator);
         errdefer allocator.free(steps);
         return .{ .cleanup_steps = steps, .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit, .return_exit = return_exit };
@@ -144,6 +174,112 @@ const Builder = struct {
         const index = self.blocks.items.len;
         try self.blocks.append(self.allocator, block);
         return index;
+    }
+
+    // Fix the control edges first. A producer runs on each visit to its
+    // consumer, including short-circuit paths and loop back edges. Its result
+    // is private to that use, even for a repeated semantic node.
+    fn sequence(self: *Builder, demands: anytype, entry: usize) !usize {
+        const starts = try self.allocator.alloc(usize, self.blocks.items.len);
+        defer self.allocator.free(starts);
+        for (starts, 0..) |*start, index| {
+            const block = self.blocks.items[index];
+            start.* = index;
+            const root = switch (block.action) {
+                .statement => |statement| if (block.bindingWrite(self.semantic)) |write| write.value else statement,
+                .choice_value => |value| value,
+                .condition => |condition| if (condition.choice_test) |test_value|
+                    test_value.choice_value
+                else
+                    condition.expression,
+                else => continue,
+            };
+            const use: Use = if (block.action == .condition and block.action.condition.choice_test != null) .operand else .destination;
+            start.* = try self.sequenceOperands(demands, root, index, index, use);
+        }
+        // Only the original control edges enter a sequence. Its new internal
+        // edges already point to the exact evaluation or consumer they need.
+        for (self.blocks.items[0..starts.len]) |*block| {
+            for (&block.successors) |*edge| if (edge.*) |to| {
+                edge.* = starts[to];
+            };
+        }
+        return starts[entry];
+    }
+
+    const Use = enum {
+        // A whole call can write its result straight into this continuation.
+        destination,
+        // A call under a load, a projection or another call needs its own value.
+        operand,
+        // A later operand can change storage before the enclosing operation.
+        save,
+        // Form a place before the next operand. Load its contents later.
+        place,
+    };
+
+    // Build backwards, just like statement sequencing. Once a later argument
+    // has a producer, finish each earlier argument before that producer runs.
+    // Leave pure expressions inside their consumer whenever possible.
+    fn sequenceOperands(self: *Builder, demands: anytype, root: graph.GlobalNodeId, consumer: usize, tail: usize, use: Use) anyerror!usize {
+        const sem = self.semantic;
+        const node = sem.node(root).content;
+        const producer = sem.node(callProjection(sem, root).site).content;
+        const call = producer == .function_call and producer.function_call.callee_value == null and
+            sem.function(producer.function_call.callee).safety_primitive == .none;
+        const place = use == .place and !call and switch (node) {
+            .binding_use, .dereference, .struct_field_access, .choice_payload_access, .array_index, .address_of => true,
+            else => false,
+        };
+        const save = switch (node) {
+            .int_literal, .float_literal, .char_literal, .bool_literal, .function_address => false,
+            else => switch (use) {
+                .destination => false,
+                .operand => call,
+                .save => true,
+                .place => !place,
+            },
+        };
+        const next = if (save) try self.append(.{
+            .action = .{ .produce = .{ .expression = root, .consumer = consumer } },
+            .successors = .{ tail, null },
+        }) else tail;
+        const target = if (save) next else consumer;
+        if (producer == .function_call) {
+            const input = sem.node(producer.function_call.input).content;
+            if (input != .struct_value_literal) return next;
+            const fields = input.struct_value_literal.fields;
+            return self.ordered(demands, sem.value_fields.items[fields.start..][0..fields.len], target, next, if (call) producer.function_call.callee else null);
+        }
+        return switch (node) {
+            .dereference => |load| self.sequenceOperands(demands, load.pointer, target, next, if (place) .save else .operand),
+            inline .struct_field_access, .choice_payload_access => |field| self.sequenceOperands(demands, field.value, target, next, if (place) .place else .operand),
+            .array_index => |element| blk: {
+                // Both backends form the receiver before the index. A
+                // temporary holds a value. A place can change in between.
+                const index = try self.sequenceOperands(demands, element.index, target, next, if (place) .save else .operand);
+                break :blk self.sequenceOperands(demands, element.array_ptr, target, index, if (place or index != next) .place else .operand);
+            },
+            .move_value => |source| self.sequenceOperands(demands, source, target, next, if (use == .destination) .destination else .operand),
+            .struct_value_literal => |literal| self.ordered(demands, sem.value_fields.items[literal.fields.start..][0..literal.fields.len], target, next, null),
+            .choice_literal => |choice| if (choice.payload) |payload| self.sequenceOperands(demands, payload, target, next, .operand) else next,
+            inline .binary_operation, .comparison => |binary| self.ordered(demands, &[_]graph.GlobalNodeId{ binary.left, binary.right }, target, next, null),
+            .array_literal => |array| self.ordered(demands, sem.node_refs.items[array.elements.start..][0..array.elements.len], target, next, null),
+            else => next,
+        };
+    }
+
+    fn ordered(self: *Builder, demands: anytype, operands: anytype, consumer: usize, next: usize, callee: ?graph.GlobalFunctionId) !usize {
+        var start = next;
+        var i = operands.len;
+        while (i != 0) {
+            i -= 1;
+            const operand = operands[i];
+            const named = @TypeOf(operand) == graph.ValueField;
+            const capture = start != next or (named and @TypeOf(demands) != void and callee != null and try demands.captureArgument(callee.?, operand));
+            start = try self.sequenceOperands(demands, if (named) operand.value else operand, consumer, start, if (capture) .save else .operand);
+        }
+        return start;
     }
 
     fn leaveScope(self: *Builder, id: graph.GlobalBlockId, target: usize) !usize {
@@ -379,37 +515,14 @@ const Builder = struct {
     }
 
     fn conditionNode(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId, take: usize, skip: usize) !usize {
-        const test_info = self.conditionChoiceTest(expression, statement);
-        const decision = try self.append(.{
+        return self.append(.{
             .action = .{ .condition = .{
                 .expression = expression,
                 .statement = statement,
-                .choice_test = test_info,
+                .choice_test = self.conditionChoiceTest(expression, statement),
             } },
             .successors = .{ take, skip },
         });
-        if (test_info != null) return decision;
-        const node = self.semantic.node(expression).content;
-        if (node != .comparison) return decision;
-        const comparison = node.comparison;
-        for ([_]graph.GlobalNodeId{ comparison.left, comparison.right }) |operand| {
-            const ty = self.semantic.node(operand).ty orelse return decision;
-            if (types.isBuiltin(self.semantic, ty, .Bool) or !@import("value_shape.zig").isPlainValue(self.semantic, ty)) return decision;
-        }
-        // The numeric result has no safety payload. Evaluate each operand
-        // once before the decision, also on the next visit to a loop header.
-        self.blocks.items[decision].action.condition.operands_evaluated = true;
-        const right = try self.evaluate(comparison.right, decision);
-        return self.evaluate(comparison.left, right);
-    }
-
-    fn evaluate(self: *Builder, site: graph.GlobalNodeId, next: usize) anyerror!usize {
-        const node = self.semantic.node(site).content;
-        if (node == .binary_operation) {
-            const right = try self.evaluate(node.binary_operation.right, next);
-            return self.evaluate(node.binary_operation.left, right);
-        }
-        return self.append(.{ .action = .{ .evaluate = site }, .successors = .{ next, null } });
     }
 
     fn isBooleanEquality(self: *const Builder, comparison: @FieldType(graph.Node.Content, "comparison")) bool {
