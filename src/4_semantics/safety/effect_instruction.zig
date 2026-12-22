@@ -319,7 +319,7 @@ pub const Instruction = struct {
             vacant: DiagnosticId,
         },
         /// Transfer all observation components without moving custody.
-        observe: struct { source: ObservationSource, destination: u32, mode: enum { copy, restrict, borrow, lifetime } = .copy },
+        observe: struct { source: ObservationSource, destination: u32, mode: enum { copy, move, restrict, borrow, lifetime } = .copy },
         /// Constrain a derived observation by a second, independent lifetime.
         /// Both operands are snapshots, never permissions to access a parent.
         derive_storage: struct { target: u32, backing: u32 },

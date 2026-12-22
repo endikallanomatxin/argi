@@ -3121,12 +3121,11 @@ pub const ReducedRelocations = struct {
                 if (property.kind == .reference_origin) {
                     const target = findValuePort(outputs, destination, path.items, .reference_origin) orelse return error.UnsupportedProjection;
                     if (!target.stored_observation) return error.UnsupportedProjection;
-                    for (referencePorts(property.region)[0..2], referencePorts(target.property.region)[0..2]) |from, to| {
-                        try operations.appendSlice(allocator, &.{
-                            .{ .operation = .{ .property = .{ .target = to, .source = from, .action = .copy } } },
-                            .{ .operation = .{ .property = .{ .target = from, .action = .clear_observation } } },
-                        });
-                    }
+                    try operations.append(allocator, .{ .operation = .{ .observe = .{
+                        .source = .stored(property.region),
+                        .destination = target.property.region,
+                        .mode = .move,
+                    } } });
                     continue;
                 }
                 switch (property.kind) {

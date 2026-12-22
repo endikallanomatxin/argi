@@ -1742,9 +1742,19 @@ pub const EffectSummary = struct {
                     if (capture) {
                         if (source.bundle_region != null or source.observation.region != source.region) return error.InvalidProperty;
                     } else if (source.observation.kind != .generation_snapshot) return error.InvalidProperty;
-                    const backing = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                    const live = try builder.read(allocator, backing, ports);
+                    const moving = transfer.mode == .move;
+                    if (moving and (!std.meta.eql(source, elementary.ObservationSource.stored(source.region)) or
+                        source.region == destination or instruction.parallel_copy)) return error.InvalidProperty;
                     const bound = transfer.mode == .restrict or transfer.mode == .borrow;
+                    // A stored reference consists of its origin and snapshot.
+                    // A backing port alongside a generation belongs to the
+                    // referent. Only detached bundles carry a validity bit.
+                    const detached = !coordinates.contains(.{ .region = destination, .kind = .generation }) and
+                        coordinates.contains(.{ .region = destination, .kind = .backing_valid });
+                    const live = if (capture or bound or detached) live: {
+                        const backing = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
+                        break :live try builder.read(allocator, backing, ports);
+                    } else Id.no;
                     if (bound and instruction.parallel_copy) return error.InvalidProperty;
                     if ((capture or bound) and !try builder.recordCheck(allocator, .{
                         .operand = live,
@@ -1789,10 +1799,10 @@ pub const EffectSummary = struct {
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ saved.origin, saved.snapshot, if (capture) .yes else live }) |kind, value| {
                         // A storage boundary owns its own backing validity.
                         // Retargeting the observation never changes that storage.
-                        if (kind == .backing_valid and coordinates.contains(.{ .region = destination, .kind = .generation })) continue;
+                        if (kind == .backing_valid and !detached) continue;
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
                         const result = switch (transfer.mode) {
-                            .copy => value,
+                            .copy, .move => value,
                             .lifetime => if (kind == .reference_origin)
                                 try builder.intern(allocator, .{ .lifetime_root = value })
                             else
@@ -1805,6 +1815,13 @@ pub const EffectSummary = struct {
                             } }),
                         };
                         try copies.write(allocator, &builder, instruction.parallel_copy, target, kind, result);
+                    }
+                    if (moving) {
+                        const absent = try builder.intern(allocator, .absent_observation);
+                        for ([_]Property.Kind{ .reference_origin, .generation_snapshot }) |kind| {
+                            const port = coordinates.get(.{ .region = source.region, .kind = kind }) orelse return error.InvalidInterface;
+                            try builder.write(allocator, port, kind, absent);
+                        }
                     }
                     continue;
                 },
@@ -9940,6 +9957,24 @@ test "compositional subplace dependencies survive rebinding but prove no element
         .{ .operation = .{ .property = .{ .target = ports[0], .action = .clear_observation } } },
         .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_observation } } },
     };
+    // A structural move transports the same pair as a copy followed
+    // by vacating the source, including after caller substitution.
+    const move: elementary.Instruction = .{ .operation = .{ .observe = .{
+        .source = .stored(0),
+        .destination = 1,
+        .mode = .move,
+    } } };
+    var copy = move;
+    copy.operation.observe.mode = .copy;
+    var moved = try rebound.thenAccessInstructions(a, &.{move});
+    defer moved.deinit(a);
+    var expected = try rebound.thenAccessInstructions(a, &([_]elementary.Instruction{copy} ++ clear));
+    defer expected.deinit(a);
+    try std.testing.expect(try moved.sameEffect(a, &expected));
+    for (0..2) |index| {
+        try std.testing.expect(moved.exitIsAbsentObservation(index));
+        try std.testing.expect(moved.nodes.items[@intFromEnum(moved.outputs.items[index + 2])] == .dependent);
+    }
     var cleared = try rebound.thenAccessInstructions(a, &clear);
     defer cleared.deinit(a);
     for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
