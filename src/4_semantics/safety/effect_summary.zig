@@ -3212,7 +3212,6 @@ pub const EffectSummary = struct {
             while (end != 0) {
                 end -= 1;
                 const check = effect.checks.items[end];
-                if (check.other != null and !check.expected) return null;
                 if (check.origin != null) continue;
                 if (check.other != null) return null;
                 const term = effect.nodes.items[@intFromEnum(check.operand)];
@@ -3234,6 +3233,17 @@ pub const EffectSummary = struct {
             return hash.final();
         }
 
+        fn choose(builder: *Builder, allocator: std.mem.Allocator, control: u32, yes: Id, no: Id) !Id {
+            if (yes == no) return yes;
+            return builder.intern(allocator, .{ .select = .{
+                .control = true,
+                .read = control,
+                .write = control,
+                .value = yes,
+                .fallback = no,
+            } });
+        }
+
         fn factorPair(allocator: std.mem.Allocator, first: *const EffectSummary, second: *const EffectSummary, common: usize) !?EffectSummary {
             const a = first.checks.items[common];
             const b = second.checks.items[common];
@@ -3241,11 +3251,29 @@ pub const EffectSummary = struct {
             const right = second.nodes.items[@intFromEnum(b.operand)];
             if (a.expected == b.expected or left.input != right.input) return null;
 
+            const yes_effect = if (a.expected) first else second;
+            const no_effect = if (a.expected) second else first;
+            // Keep the order and provenance of each obligation. If both
+            // arms test the same predicate, select its operand just like an
+            // output. This also handles non-vacancy without inventing a
+            // live token to make the inactive arm pass.
+            var split = common + 1;
+            while (split < @min(first.checks.items.len, second.checks.items.len)) : (split += 1) {
+                const lhs = yes_effect.checks.items[split];
+                const rhs = no_effect.checks.items[split];
+                if (lhs.origin != rhs.origin or lhs.expected != rhs.expected or lhs.consumes != rhs.consumes) break;
+                if (lhs.other) |other| {
+                    if (!sameEntryTerm(yes_effect, other, no_effect, rhs.other orelse break)) break;
+                } else if (rhs.other != null) break;
+            }
+            for ([_]*const EffectSummary{ first, second }) |effect| {
+                for (effect.checks.items[split..]) |check|
+                    if (check.consumes or (check.other != null and !check.expected)) return null;
+            }
+
             var builder = try Builder.init(allocator, first.ports, first);
             errdefer builder.effect.deinit(allocator);
             defer builder.deinitScratch(allocator);
-            const yes_effect = if (a.expected) first else second;
-            const no_effect = if (a.expected) second else first;
             var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null, null);
             defer yes.deinit(allocator);
             _ = try yes.reduce(&builder, allocator);
@@ -3258,33 +3286,19 @@ pub const EffectSummary = struct {
                 if (check.other) |other| prefix.other = yes.root(other);
                 try builder.appendCheck(allocator, prefix);
             }
+            for (yes_effect.checks.items[common + 1 .. split], no_effect.checks.items[common + 1 .. split]) |lhs, rhs| {
+                var joint = lhs;
+                joint.operand = try choose(&builder, allocator, left.input, yes.root(lhs.operand), no.root(rhs.operand));
+                if (lhs.other) |other| joint.other = yes.root(other);
+                try builder.appendCheck(allocator, joint);
+            }
             for ([_]*Builder.TermCopy{ &yes, &no }, [_]*const EffectSummary{ yes_effect, no_effect }, [_]bool{ true, false }) |branch, effect, value| {
-                for (effect.checks.items[common + 1 ..]) |check| {
+                for (effect.checks.items[split..]) |check| {
                     var guarded = check;
                     const operand = branch.root(check.operand);
-                    if (check.other) |other| {
-                        // On the other branch compare a token with itself.
-                        const rhs = branch.root(other);
-                        const left_value = if (value) operand else rhs;
-                        const right_value = if (value) rhs else operand;
-                        guarded.operand = try builder.intern(allocator, .{ .select = .{
-                            .control = true,
-                            .read = left.input,
-                            .write = left.input,
-                            .value = left_value,
-                            .fallback = right_value,
-                        } });
-                        guarded.other = rhs;
-                    } else {
-                        const bypass: Id = if (check.expected) .yes else .no;
-                        guarded.operand = try builder.intern(allocator, .{ .select = .{
-                            .control = true,
-                            .read = left.input,
-                            .write = left.input,
-                            .value = if (value) operand else bypass,
-                            .fallback = if (value) bypass else operand,
-                        } });
-                    }
+                    if (check.other) |other| guarded.other = branch.root(other);
+                    const bypass = guarded.other orelse if (check.expected) Id.yes else Id.no;
+                    guarded.operand = try choose(&builder, allocator, left.input, if (value) operand else bypass, if (value) bypass else operand);
                     try builder.appendCheck(allocator, guarded);
                 }
             }
@@ -3293,18 +3307,8 @@ pub const EffectSummary = struct {
                 // representative on each arm. Keep its entry identity across the join.
                 const value = if (property.kind == .control or (yes_effect.exitPreservesEntry(ordinal) and no_effect.exitPreservesEntry(ordinal)))
                     try builder.intern(allocator, .{ .input = @intCast(ordinal) })
-                else output: {
-                    const selected = yes.root(on_true);
-                    const fallback = no.root(on_false);
-                    if (selected == fallback) break :output selected;
-                    break :output try builder.intern(allocator, .{ .select = .{
-                        .control = true,
-                        .read = left.input,
-                        .write = left.input,
-                        .value = selected,
-                        .fallback = fallback,
-                    } });
-                };
+                else
+                    try choose(&builder, allocator, left.input, yes.root(on_true), no.root(on_false));
                 try builder.appendOutput(allocator, value);
             }
             return try builder.seal(allocator);
@@ -10872,8 +10876,10 @@ test "sparse compositional graph factors nested custody decisions before another
             try block.emit(a, ports[bit], .{ .require = member & (@as(usize, 1) << @intCast(bit)) != 0 });
             block.operations.items[bit].diagnostic = null;
         }
+        try block.emit(a, ports[2 + member], .{ .require_available = true });
+        block.operations.items[2].diagnostic = @enumFromInt(8);
         try block.emitFrom(a, ports[6], ports[2 + member], .move_linear);
-        block.operations.items[2].diagnostic = @enumFromInt(member);
+        block.operations.items[3].diagnostic = @enumFromInt(member);
         closure.effects.appendAssumeCapacity(try EffectSummary.publish(a, &block, &ports));
     }
     try closure.reduceAlternatives(a);
@@ -10896,8 +10902,59 @@ test "sparse compositional graph factors nested custody decisions before another
         std.mem.swap(EffectSummary.Value, &expected[2 + member], &expected[6]);
         try std.testing.expectEqualDeep(expected, output);
         const failure = EffectSummary.Outcome{ .failure = @enumFromInt(member) };
-        try std.testing.expectEqualDeep(failure, try repeated.executeChecked(a, &mapping, &input, &output, 1));
+        const missing = EffectSummary.Outcome{ .failure = @enumFromInt(8) };
+        try std.testing.expectEqualDeep(missing, try repeated.executeChecked(a, &mapping, &input, &output, 1));
+        for (0..4) |empty| {
+            const saved = input[2 + empty];
+            input[2 + empty] = vacant;
+            try std.testing.expectEqualDeep(if (empty == member) missing else EffectSummary.Outcome.normal, try combined.executeChecked(a, &mapping, &input, &output, 1));
+            input[2 + empty] = saved;
+        }
         input[6] = .{ .custody = 99 };
         try std.testing.expectEqualDeep(failure, try combined.executeChecked(a, &mapping, &input, &output, 1));
+    }
+}
+
+test "sparse compositional graph factors destruction without losing the selected claim" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .kind = .control, .region = 0 },
+        .{ .kind = .custody, .region = 1 },
+        .{ .kind = .custody, .region = 2 },
+    };
+    var closure: EffectSummary.Closure = .{};
+    defer closure.deinit(a);
+    try closure.effects.ensureTotalCapacity(a, 2);
+    for ([_]bool{ false, true }, ports[1..]) |choice, token| {
+        var block: InstructionList = .{};
+        defer block.deinit(a);
+        try block.emit(a, ports[0], .{ .require = choice });
+        try block.operations.append(a, .{ .operation = .{ .property = .{ .target = token, .action = .destroy_custody } }, .diagnostic = @enumFromInt(1) });
+        closure.effects.appendAssumeCapacity(try EffectSummary.publishBlock(a, &block, &ports, 0));
+    }
+    try closure.reduceAlternatives(a);
+    try std.testing.expectEqual(1, closure.effects.items.len);
+    const effect = &closure.effects.items[0];
+    try std.testing.expectEqual(1, effect.checks.items.len);
+    try std.testing.expect(effect.checks.items[0].consumes);
+    for ([_]bool{ false, true }) |choice| {
+        var decisions: EffectSummary.BoundView.Decisions = .{};
+        defer decisions.deinit(a);
+        const binding = [_]u32{ EffectSummary.literalControlBinding(choice), 1, 0 };
+        const view: EffectSummary.BoundView = .{ .effect = effect, .binding = &binding, .ports = ports[1..], .decisions = &decisions };
+        try std.testing.expectEqual(@as(?u32, if (choice) 1 else 2), try view.consumedCustodyRegion(a, 0));
+        var bound = try effect.rebind(a, ports[1..], &binding);
+        defer bound.deinit(a);
+        const live = EffectSummary.Value{ .custody = 42 };
+        const empty = EffectSummary.Value{ .custody = null };
+        var output: [2]EffectSummary.Value = undefined;
+        for ([_]bool{ false, true }) |first_live| {
+            const input = if (first_live) [_]EffectSummary.Value{ live, empty } else [_]EffectSummary.Value{ empty, live };
+            const outcome = try bound.executeChecked(a, &.{ 1, 2 }, &input, &output, 1);
+            if (choice == first_live) {
+                try std.testing.expectEqual(.normal, outcome);
+                try std.testing.expectEqualDeep([_]EffectSummary.Value{ empty, empty }, output);
+            } else try std.testing.expect(outcome == .failure);
+        }
     }
 }

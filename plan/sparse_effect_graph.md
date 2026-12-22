@@ -438,7 +438,13 @@ one alternative, so this reduction terminates for a finite input. It
 does not bound the number of incoming paths or prove a loop invariant.
 The nested custody test selects one of four named members, checks the
 other three and repeats the transfer into an occupied destination.
-A negative identity test in a branch suffix still prevents factoring.
+When both branches require the same ordered predicate with the same
+diagnostic and consumption mode, select its operand under the branch
+decision. This preserves the identity of the owner to destroy after
+caller substitution. The test reverses the arguments and checks both
+choices with one live and one vacant owner. An unmatched consumption
+or negative identity test still prevents factoring. Never synthesize
+a live owner to bypass a check on an inactive branch.
 
 Test alternative factoring against concrete enumeration over small domains.
 Track independent branches, repeated interacting updates and overwritten
