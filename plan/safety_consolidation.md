@@ -12,12 +12,21 @@ The independent `array_loop_heap` program also ran natively with exit 0.
 This establishes scalar growth under one allocator, leaving general
 convergence and hidden owners open.
 
-Prioritize the shared write semantics across initialization, replacement
-and worker publication. Compare a vacant destination, an occupied owner
-and a loaned destination. Preserve the evaluated destination across RHS
-effects and cleanup. Rerun the matrix to identify which boundaries become
-reachable. Keep the independent heap and worker controls even when System
-advances. A different first blocker is evidence of reachability only.
+The indirect record write now transports stored reference leaves through
+the ordinary value transfer. Direct and forwarded tests distinguish the
+old and new referents. When a second parameter of the same record type
+can expose another view, the summary currently requires separate places
+at the write or forwarding call. This is conservative. Replace the
+requirement with conditional field versions before claiming precise
+alias support. Keep the negative that reads the second view after
+destroying the newly installed referent.
+
+The matrix still has four object builds, three intended rejections and
+21 blockers. The 13 System cases now stop at the foreign signature or
+access contract of `_standard_stream` in File.rg. Reaching that call
+does not demonstrate that the complete initializer works. Check foreign
+access bounds independently of stream logic. Keep the heap and worker
+controls independent of System.
 
 At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`

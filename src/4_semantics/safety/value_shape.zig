@@ -272,6 +272,20 @@ fn isRegularRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalT
     return layout == .regular;
 }
 
+/// A stored snapshot needs a definite field path. Indexed and guarded
+/// observations require a selection or a discriminant of their own.
+pub fn supportsRecordStore(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
+    if (!isRegularRecord(semantic, ty) or !transport(semantic, ty).copiesObservations()) return false;
+    const shape = describe(semantic, ty);
+    if (shape != .record or Value.fromType(semantic, ty).observesStorage()) return false;
+    var children: Children = .{ .shape = shape };
+    while (children.next(semantic)) |child| {
+        if (describe(semantic, child.ty) == .reference or isPlainValue(semantic, child.ty)) continue;
+        if (!supportsRecordStore(semantic, child.ty)) return false;
+    }
+    return true;
+}
+
 pub fn independentFields(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return !types.isCUnion(semantic, types.representationType(semantic, ty) orelse return false);
 }

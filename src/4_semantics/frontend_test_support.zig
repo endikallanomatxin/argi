@@ -7099,3 +7099,65 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         });
     }
 }
+
+test "compositional indirect record writes publish the new observation and preserve saved copies" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.value: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Holder := (.view: &Item)
+        \\install := (.p: $&Holder, .x: &Item) -> () { p&= (.view = x) }
+        \\forward := (.p: $&Holder, .x: &Item) -> () { install(p, x) }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x ::= Item(42)
+        \\    a ::= Holder(&x)
+        \\    saved ::= a.view
+        \\    y ::= Item(13)
+    ;
+    inline for (.{ "install", "forward" }) |callee| {
+        const call = prefix ++ "\n    " ++ callee ++ "($&a, &y)\n";
+        try std.testing.expectEqual(@as(i128, 13), try environment.execute(.{
+            .name = "record_write_" ++ callee,
+            .files = &.{.{ .path = "main.rg", .code = call ++ "deinit($&x)\nstatus_code = a.view&.value\n}" }},
+        }, .{}));
+        inline for (.{ "deinit($&y)\nstatus_code = a.view&.value\n}", "deinit($&x)\nstatus_code = saved&.value\n}" }, 0..) |suffix, index| {
+            _ = try environment.check(.{
+                .name = std.fmt.comptimePrint("record_stale_{s}_{d}", .{ callee, index }),
+                .files = &.{.{ .path = "main.rg", .code = call ++ suffix }},
+                .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "value\n}" },
+            });
+        }
+    }
+}
+
+test "compositional indirect record writes cannot leave a second view with stale contents" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.value: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Holder := (.view: &Item)
+        \\install := (.p: $&Holder, .x: &Item) -> () { p&= (.view = x) }
+        \\read_after := (.p: $&Holder, .x: &Item, .q: &Holder) -> (.r: &Item) {
+    ;
+    const suffix =
+        \\    r = q&.view
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x ::= Item(42)
+        \\    a ::= Holder(&x)
+        \\    y ::= Item(13)
+        \\    r ::= read_after($&a, &y, &a).r
+        \\    deinit($&y)
+        \\    status_code = r&.value
+        \\}
+    ;
+    inline for (.{ "p&= (.view = x)", "install(p, x)" }, 0..) |write, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("record_alias_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ write ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = "operands alias the same storage" },
+        });
+    }
+}
