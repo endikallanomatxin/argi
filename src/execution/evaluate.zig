@@ -28,16 +28,30 @@ pub fn evaluateBudgeted(allocator: std.mem.Allocator, graph: *g.GlobalSemanticGr
     // Exported constants commit separately from evaluation scratch.
     var transaction = graph.beginTransaction(allocator);
     defer transaction.deinit();
-    var checker = @import("../4_semantics/safety/compositional_checker.zig").Checker.init(temporary, diagnostics, graph);
-    defer checker.deinit();
-    try checker.analyzeUnit(&.{entry});
     var lower = try Lower.init(temporary, graph, .{});
-    lower.annotations = &checker.annotations;
-    lower.diagnostics = diagnostics;
     const function = graph.function(entry);
-    for (graph.fields.items[function.input.start..][0..function.input.len]) |field| {
+    const inputs = graph.fields.items[function.input.start..][0..function.input.len];
+    for (inputs) |field| {
         if (!freezable(graph, lower.cleanup_types, field.ty, 0)) return error.UnfreezableEvaluationInput;
     }
+    if (args.len != inputs.len) return error.InvalidArguments;
+    // Bind only decisions backed by checked, closed data. The graph
+    // consumes the same control literals as an ordinary call and never
+    // depends on the executor's value representation.
+    const decisions = try temporary.alloc(?bool, inputs.len);
+    for (inputs, args, decisions) |field, argument, *decision| {
+        if (!bytecode.valueFits(graph, field.ty, argument)) return error.InvalidArguments;
+        decision.* = switch (argument) {
+            .boolean => |value| value,
+            .choice => |value| if (types.variants(graph, field.ty).?.len == 2) value.variant != 0 else null,
+            else => null,
+        };
+    }
+    var checker = @import("../4_semantics/safety/compositional_checker.zig").Checker.init(temporary, diagnostics, graph);
+    defer checker.deinit();
+    try checker.analyzeEvaluation(entry, decisions);
+    lower.annotations = &checker.annotations;
+    lower.diagnostics = diagnostics;
     for (graph.fields.items[function.output.start..][0..function.output.len]) |field| {
         if (!freezable(graph, lower.cleanup_types, field.ty, 0)) return error.UnfreezableEvaluationResult;
     }

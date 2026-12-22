@@ -72,8 +72,17 @@ when the constructing execution never calls it. Verify repeated invocation
 and isolation at that boundary, then discharge the ordinary body summary
 without ambient module authority. A helper or destructor shared with the
 sequential entry keeps its requirements in both contexts. This covers
-address formation for closed bodies with scalar or void results. Indirect
-invocation and external inputs still need an explicit account of grants.
+address formation for closed bodies with plain inputs and scalar or void
+results. Indirect invocation still needs an explicit account of grants.
+
+A closed evaluation also lacks ambient module authority. Its caller
+checks the actual values against their freezable types before binding
+known decisions in the ordinary summary. A Bool or two-way tag can
+exclude a failing branch. Arbitrary external data cannot. Check the
+instantiated obligations before spending execution fuel. Neither an
+excluded branch nor a grant supplied at a sequential entry changes the
+publication. The bytecode compiler still rejects references to runtime
+storage that it cannot materialize in the closed evaluation.
 
 The current erased access contract only accounts for argument regions.
 Reject a hidden module requirement there. Before permitting an execution

@@ -5,6 +5,7 @@ const Diagnostics = @import("../../1_base/diagnostic.zig").Diagnostics;
 const reachability = @import("../global/reachability.zig");
 const once = @import("../global/once_verify.zig");
 const FunctionEffects = @import("function_effects.zig").FunctionEffects;
+const EffectSummary = @import("effect_summary.zig").EffectSummary;
 const Cancellation = @import("../../1_base/cancellation.zig").Token;
 
 pub const Stats = struct {
@@ -41,7 +42,21 @@ pub const Checker = struct {
         return error.Reported;
     }
 
-    pub fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId) !void {
+    // The same published function can be reached with different grants.
+    // An isolated caller supplies arbitrary data. A closed evaluation
+    // supplies checked constants, including any observable decisions.
+    const Entry = union(enum) {
+        sequential,
+        isolated,
+        frozen: []const ?bool,
+    };
+
+    pub fn analyzeEvaluation(self: *Checker, root: Graph.GlobalFunctionId, decisions: []const ?bool) !void {
+        if (decisions.len != self.graph.function(root).input.len) return error.InvalidInterface;
+        try self.analyzeUnit(&.{root}, .{ .frozen = decisions });
+    }
+
+    fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {
         self.publisher.annotations = &self.annotations;
         defer self.publisher.annotations = null;
         var unit = try reachability.dependencyUnit(self.allocator, self.graph, roots);
@@ -72,7 +87,7 @@ pub const Checker = struct {
                 return self.reject(self.graph.declaration(function.declaration).source, "external or isolated execution boundaries");
         }
         try self.checkEntries(isolated.keys(), .isolated);
-        try self.checkEntries(roots, .sequential);
+        try self.checkEntries(roots, execution);
         var descriptors = unit.virtualizes.keyIterator();
         while (descriptors.next()) |id| {
             const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
@@ -205,31 +220,60 @@ pub const Checker = struct {
         }
     }
 
-    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: enum { sequential, isolated }) !void {
+    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {
         for (roots) |id| {
             try self.cancellation.check();
             const function = self.graph.function(id);
             const source = self.graph.declaration(function.declaration).source;
-            if ((execution == .sequential and function.input.len != 0) or function.safety_primitive != .none or function.flags.is_c_abi != (execution == .isolated))
-                return self.reject(source, "external entry arguments or primitive entries");
-            const publication = try self.infer(id);
-            // The native caller can choose any data. Check every reachable
-            // alternative, including failures on paths without a normal exit.
-            if (publication.worker != null) return self.reject(source, "worker input without a verified execution handoff");
-            for (publication.inputs) |port| {
-                if (execution != .isolated or !port.property.kind.isControl())
-                    return self.reject(source, "storage requirements at this execution boundary");
+            if (function.safety_primitive != .none or function.flags.is_c_abi != (execution == .isolated))
+                return self.reject(source, "primitive entries or incompatible execution boundaries");
+            // A publication can elide an unused parameter. Check its type
+            // before permitting arbitrary data from outside the unit.
+            if (execution == .sequential) {
+                for (self.graph.fields.items[function.input.start..][0..function.input.len]) |field| {
+                    if (!@import("value_shape.zig").isPlainExecutionStorage(self.graph, field.ty))
+                        return self.reject(source, "external entry arguments with storage requirements");
+                }
             }
+            const publication = try self.infer(id);
+            if (publication.worker != null) return self.reject(source, "worker input without a verified execution handoff");
+            const substitution = if (execution == .frozen and publication.inputs.len != 0)
+                try self.allocator.alloc(u32, publication.inputs.len + publication.outputs.len)
+            else
+                null;
+            defer if (substitution) |slots| self.allocator.free(slots);
+            for (publication.inputs, 0..) |port, i| {
+                if (!port.property.kind.isControl())
+                    return self.reject(source, "storage requirements at this execution boundary");
+                if (substitution) |slots| {
+                    if (port.property.kind != .control or port.projections.len != 0 or port.property.region >= execution.frozen.len)
+                        return self.reject(source, "projected decisions at a compile-time entry");
+                    const value = execution.frozen[port.property.region] orelse return error.InvalidInterface;
+                    slots[i] = EffectSummary.literalControlBinding(value);
+                }
+            }
+            if (substitution) |slots| for (publication.inputs.len..slots.len) |i| {
+                slots[i] = @intCast(i);
+            };
+            // Instantiation removes impossible checks before examining
+            // grants, including checks before a path without a normal exit.
             // Only a sequential entry has ambient module authority.
-            for (publication.effects.effects.items) |*effect| {
+            for (publication.effects.effects.items) |*published| {
+                var bound = if (substitution) |slots| try published.rebind(self.allocator, published.ports, slots) else null;
+                defer if (bound) |*owned| owned.deinit(self.allocator);
+                const effect = if (bound) |*owned| owned else published;
                 for (effect.checks.items) |check| {
                     if (effect.moduleRequirement(check)) |permission| {
                         if (execution == .sequential) continue;
-                        const binding = self.graph.binding(@enumFromInt(permission.region));
+                        const global = self.graph.binding(@enumFromInt(permission.region));
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, source);
+                        if (execution == .frozen) {
+                            try self.diagnostics.add(location, .semantic, "#run cannot access mutable runtime global storage '{s}'", .{self.graph.text(global.name)});
+                            return error.Reported;
+                        }
                         try self.diagnostics.add(location, .semantic, "isolated callback cannot {s} mutable global storage '{s}'", .{
                             if (permission.kind == .authority) @as([]const u8, "write") else "read",
-                            self.graph.text(binding.name),
+                            self.graph.text(global.name),
                         });
                         return error.Reported;
                     }
@@ -267,7 +311,7 @@ pub const Checker = struct {
                         }
                         return error.Reported;
                     }
-                    if (execution == .isolated and effect.isEntryDecision(check, publication.inputs.len)) continue;
+                    if (execution != .frozen and effect.isEntryDecision(check, publication.inputs.len)) continue;
                     return self.reject(source, "unresolved control conditions at this entry");
                 }
             }
@@ -301,6 +345,6 @@ pub const Checker = struct {
                     try roots.append(self.allocator, id);
             }
         }
-        try self.analyzeUnit(roots.items);
+        try self.analyzeUnit(roots.items, .sequential);
     }
 };

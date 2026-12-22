@@ -1172,6 +1172,117 @@ test "bytecode retained lowering publishes stable programs for independent entri
     try std.testing.expect(failure_index < 256);
 }
 
+test "compositional entry arguments carry data without granting storage" {
+    // Check an externally supplied root, without a generated CLI caller.
+    const Case = struct { source: []const u8, message: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .source =
+        \\main := (.pick: Bool, .number: Int32) -> (.status_code: Int32) {
+        \\    if pick { status_code = number } else { status_code = 0 }
+        \\}
+        },
+        .{ .message = "binding 'selected' is constant", .source =
+        \\main := (.pick: Bool) -> () {
+        \\    selected: Int32 = 1
+        \\    if pick { selected = 2 }
+        \\}
+        },
+        .{ .source = "main := (.unused: &Int32) -> () {}", .message = "external entry arguments with storage requirements" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const files = [_]sf.SourceFile{.{ .path = "app/main.rg", .code = case.source }};
+        var diagnostics = try diag.Diagnostics.init(&a, &files);
+        defer diagnostics.deinit();
+        var pipeline = frontend.FrontendPipeline.init(a, std.testing.io, &diagnostics, .{});
+        defer pipeline.deinit();
+        const graph = pipeline.semantizeGlobalFiles(&files);
+        if (case.message) |expected| {
+            try std.testing.expectError(error.Reported, graph);
+            try std.testing.expect(diagnostics.hasErrors());
+            try std.testing.expect(std.mem.indexOf(u8, diagnostics.list.items[0].msg, expected) != null);
+        } else _ = try graph;
+    }
+}
+
+test "compile-time evaluation binds frozen decisions before discharging obligations" {
+    const evaluate = @import("evaluate.zig").evaluate;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]sf.SourceFile{.{ .path = "app/main.rg", .code =
+        \\Mode := (..keep, ..replace)
+        \\select := (.number: Int32, .enabled: Bool, .mode: Mode) -> (.result: Int32) {
+        \\    chosen: Int32 = number
+        \\    if enabled {
+        \\        match mode {
+        \\            ..keep {}
+        \\            ..replace { chosen = 0 }
+        \\        }
+        \\    }
+        \\    result = chosen
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    status_code = select(42, false, ..replace)
+        \\}
+    }};
+    var diagnostics = try diag.Diagnostics.init(&a, &files);
+    defer diagnostics.deinit();
+    var pipeline = frontend.FrontendPipeline.init(a, std.testing.io, &diagnostics, .{});
+    defer pipeline.deinit();
+    const graph = @constCast(try pipeline.semantizeGlobalFiles(&files));
+    const entry = (try graph.functionsNamed(a, "select"))[0];
+    const source = graph.declaration(graph.function(entry).declaration).source;
+    var inputs = [_]b.Value{ .{ .integer = 42 }, .{ .boolean = false }, .{ .choice = .{ .variant = 1, .payload = null } } };
+    for (0..3) |state| {
+        inputs[1].boolean = state & 1 != 0;
+        inputs[2].choice.variant = @intCast(state >> 1);
+        const result = try evaluate(a, graph, &diagnostics, entry, &inputs, source, .{});
+        try std.testing.expectEqual(@as(i128, 42), graph.node(result[0]).content.int_literal);
+    }
+    const before = graph.nodes.items.len;
+    try std.testing.expectError(error.InvalidArguments, evaluate(a, graph, &diagnostics, entry, inputs[0..2], source, .{}));
+    inputs[2].choice.variant = 2;
+    try std.testing.expectError(error.InvalidArguments, evaluate(a, graph, &diagnostics, entry, &inputs, source, .{}));
+    try std.testing.expect(!diagnostics.hasErrors());
+    inputs[1].boolean = true;
+    inputs[2].choice.variant = 1;
+    try std.testing.expectError(error.Reported, evaluate(a, graph, &diagnostics, entry, &inputs, source, .{ .instructions = 0 }));
+    try std.testing.expectEqual(before, graph.nodes.items.len);
+    try std.testing.expectEqualStrings("binding 'chosen' is constant and cannot be reassigned after initialization", diagnostics.list.items[0].msg);
+}
+
+test "compositional entry arguments never carry module permissions into compile-time evaluation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]sf.SourceFile{.{ .path = "app/main.rg", .code =
+        \\runtime_value :: Int32 = 0
+        \\change := () -> () {
+        \\    runtime_value = 42
+        \\    while true { continue }
+        \\}
+        \\choose := (.enabled: Bool) -> () { if enabled { change() } }
+        \\main := () -> () { choose(true) }
+    }};
+    var diagnostics = try diag.Diagnostics.init(&a, &files);
+    defer diagnostics.deinit();
+    var pipeline = frontend.FrontendPipeline.init(a, std.testing.io, &diagnostics, .{});
+    defer pipeline.deinit();
+    const graph = @constCast(try pipeline.semantizeGlobalFiles(&files));
+    const entry = (try graph.functionsNamed(a, "choose"))[0];
+    var checker = @import("../4_semantics/safety/compositional_checker.zig").Checker.init(std.testing.allocator, &diagnostics, graph);
+    defer checker.deinit();
+    // Discharge the same publication three times. Neither the sequential
+    // grant nor exclusion of the write can become part of the summary.
+    try checker.analyzeProgram(null, null);
+    try checker.analyzeEvaluation(entry, &.{false});
+    try std.testing.expect(!diagnostics.hasErrors());
+    try std.testing.expectError(error.Reported, checker.analyzeEvaluation(entry, &.{true}));
+    try std.testing.expectEqualStrings("#run cannot access mutable runtime global storage 'runtime_value'", diagnostics.list.items[0].msg);
+}
+
 test "compile-time evaluation proves its dependency unit before execution" {
     const evaluate = @import("evaluate.zig").evaluate;
     const g = @import("../4_semantics/global/graph.zig");
