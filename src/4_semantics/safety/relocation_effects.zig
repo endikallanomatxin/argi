@@ -3596,7 +3596,9 @@ pub const ReducedRelocations = struct {
                     for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
                         try self.lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
                 },
-                else => return error.UnsupportedBody,
+                // A computed scalar passed as data needs its operand checks.
+                // Its truth value only matters when it controls a branch.
+                else => try self.requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads),
             }
         }
 

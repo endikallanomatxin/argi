@@ -45,8 +45,8 @@ file_from_stream := (
         ._ffi           = _init_ffi
         .stream_address = _init_stream_address
         .should_close   = _init_should_close
-        ._readable      = readable
-        ._writable      = writable
+        ._readable      = descriptor == 0
+        ._writable      = descriptor != 0
     )
 }
 
@@ -98,9 +98,11 @@ open := (.p: $&File, .ffi: $&ForeignFunctionInterface, .path: &CChar, .mode: Fil
     result = ..ok 1 == 1
 }
 
+-- The descriptor selects a CRT stream without accessing Argi storage.
+-- Windows also configures process I/O, so this import is not isolated.
 _standard_stream(.descriptor: Int32) -> (.stream: UIntNative): CFunction(
     .symbol = "_argi_standard_stream"
-)
+) where { no_access() }
 
 _file_write_byte(.stream: UIntNative, .byte: UInt8) -> (.status: Int32): CFunction(
     .symbol = "_argi_file_write_byte"
@@ -114,31 +116,30 @@ _file_close(.stream: UIntNative) -> (.status: Int32): CFunction(
     .symbol = "_argi_file_close"
 )
 
-init_stdin := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
+-- Acquire the native handle before publishing any part of the File.
+_init_standard_stream := (
+    .p: $&File, .ffi: $&ForeignFunctionInterface, .descriptor: Int32
+) -> () {
+    stream ::= _standard_stream(.descriptor = descriptor, .ffi = ffi)
     p&= (
         ._ffi           = ffi
-        .stream_address = _standard_stream(.descriptor = 0, .ffi = ffi)
+        .stream_address = stream
         .should_close   = false
-        ._readable      = true
+        ._readable      = descriptor == 0
+        ._writable      = descriptor != 0
     )
+}
+
+init_stdin := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
+    _init_standard_stream(.p = p, .ffi = ffi, .descriptor = 0)
 }
 
 init_stdout := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    p&= (
-        ._ffi           = ffi
-        .stream_address = _standard_stream(.descriptor = 1, .ffi = ffi)
-        .should_close   = false
-        ._writable      = true
-    )
+    _init_standard_stream(.p = p, .ffi = ffi, .descriptor = 1)
 }
 
 init_stderr := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    p&= (
-        ._ffi           = ffi
-        .stream_address = _standard_stream(.descriptor = 2, .ffi = ffi)
-        .should_close   = false
-        ._writable      = true
-    )
+    _init_standard_stream(.p = p, .ffi = ffi, .descriptor = 2)
 }
 
 _close_File := (.self: $&File) -> (.result: Errable#(Void, (..stream_close_failed))) {

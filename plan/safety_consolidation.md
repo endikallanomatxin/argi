@@ -22,11 +22,15 @@ alias support. Keep the negative that reads the second view after
 destroying the newly installed referent.
 
 The matrix still has four object builds, three intended rejections and
-21 blockers. The 13 System cases now stop at the foreign signature or
-access contract of `_standard_stream` in File.rg. Reaching that call
-does not demonstrate that the complete initializer works. Check foreign
-access bounds independently of stream logic. Keep the heap and worker
-controls independent of System.
+21 blockers. The 13 System cases now stop at
+`init_stdin(.p = $&result.stdin)` in terminal.rg. The three standard
+stream initializers ran natively on one local File. The audited import
+has an empty Argi memory footprint but retains its FFI obligation and
+has no isolation guarantee. Windows also configures the console.
+
+Exercise call binding on projected result storage next. Publishing one
+field must preserve sibling observations and must not establish whole
+record occupancy until all required fields are initialized.
 
 At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`

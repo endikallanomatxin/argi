@@ -7161,3 +7161,31 @@ test "compositional indirect record writes cannot leave a second view with stale
         });
     }
 }
+
+test "compositional standard streams retain the foreign capability through record initialization" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    file ::= File(.ffi = $&ffi)
+    ;
+    _ = try environment.check(.{
+        .name = "stream_initializers",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    init_stdin(.p = $&file, .ffi = $&ffi)
+            \\    init_stdout(.p = $&file, .ffi = $&ffi)
+            \\    init_stderr(.p = $&file, .ffi = $&ffi)
+            \\}
+        }},
+    });
+    _ = try environment.check(.{
+        .name = "stream_missing_capability",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    missing :: ForeignFunctionInterface
+            \\    init_stdin(.p = $&file, .ffi = $&missing)
+            \\}
+        }},
+        .diagnostic = .{ .origin = .bundled_core, .marker = "_standard_stream(.descriptor = descriptor", .message = "cannot read an uninitialized value" },
+    });
+}
