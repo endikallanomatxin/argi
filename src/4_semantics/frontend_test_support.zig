@@ -478,14 +478,16 @@ test "production compositional safety preserves observation snapshots and absenc
     });
 }
 
-test "production compositional safety binds the captured receiver through an addressed Virtual parameter" {
+test "production compositional safety follows the captured receiver through copies of a Virtual input" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
     const prefix =
         \\run := (.provider: Virtual#(Allocator)) -> () {
+        \\    snapshot := provider
+        \\    active ::= snapshot
         \\    i :: UIntNative = 0
         \\    while i < 10000 {
-        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&provider, .count = 4)
+        \\        attempt ::= allocate#(.t: UIntNative)(.self = $&active, .count = 4)
         \\        match attempt {
         \\            ..error _ {}
         \\            ..ok ~owner {}

@@ -540,7 +540,7 @@ pub const FunctionEffects = struct {
             defer flow.deinit(allocator);
             var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
             defer body_nodes.deinit();
-            var traversed: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
+            var traversed: std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
             defer traversed.deinit(allocator);
             var ingress: ?Graph.GlobalBindingId = null;
             var output_type: ?Graph.GlobalTypeId = null;
@@ -572,7 +572,7 @@ pub const FunctionEffects = struct {
                         output_type = ty;
                     }
                     if (call.callee_value == null)
-                        try self.demandForwardedPointees(graph, allocator, call.input, call.callee, input, &traversed);
+                        try self.demandForwardedPointees(graph, allocator, call.input, call.callee, &traversed);
                 }
                 if (node.content == .address_of) {
                     const target = graph.node(node.content.address_of).content;
@@ -580,7 +580,7 @@ pub const FunctionEffects = struct {
                 }
                 if (node.content == .virtual_call) {
                     const call = graph.virtual_calls.items[@intFromEnum(node.content.virtual_call)];
-                    try self.demandForwardedPointees(graph, allocator, call.input, null, input, &traversed);
+                    try self.demandForwardedPointees(graph, allocator, call.input, null, &traversed);
                     const handle = graph.node(call.handle).content;
                     const source = if (handle == .address_of) graph.node(handle.address_of).content else handle;
                     if (source == .binding_use) try traversed.put(allocator, source.binding_use, {});
@@ -592,6 +592,20 @@ pub const FunctionEffects = struct {
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;
                 if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
+            }
+
+            // A local copy can expose its source's dependencies. Close
+            // demand over definitions in this body, never parameter defaults.
+            // This requests ports only. It proves neither equal slot identity
+            // nor that a later read still sees the initial value.
+            var traversal_index: usize = 0;
+            while (traversal_index < traversed.count()) : (traversal_index += 1) {
+                const binding = traversed.keys()[traversal_index];
+                const initializer = graph.binding(binding).initialization orelse continue;
+                if (!body_nodes.contains(initializer) or std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null) continue;
+                const value = graph.node(initializer).content;
+                const source = if (value == .move_value) graph.node(value.move_value).content else value;
+                if (source == .binding_use) try traversed.put(allocator, source.binding_use, {});
             }
 
             // The typed buffer is an extra symbolic parameter. The native
@@ -5537,7 +5551,7 @@ pub const FunctionEffects = struct {
             return graph.virtualizes.items[@intFromEnum(id)];
         }
 
-        fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, formals: []const Graph.GlobalBindingId, traversed: *std.AutoHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
+        fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, traversed: *std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
             if (target) |id| {
                 const function = graph.function(id);
                 if (function.safety_primitive != .relocate and function.safety_primitive != .execution_lend and (function.safety_primitive != .none or function.body == null)) return;
@@ -5548,8 +5562,7 @@ pub const FunctionEffects = struct {
             const arguments = graph.value_fields.items[fields.start..][0..fields.len];
             for (arguments) |argument| {
                 const node = graph.node(argument.value).content;
-                if (node != .binding_use or std.mem.indexOfScalar(Graph.GlobalBindingId, formals, node.binding_use) == null)
-                    continue;
+                if (node != .binding_use) continue;
                 const shape = value_shape.describe(graph, graph.binding(node.binding_use).ty);
                 if (shape == .virtual) {
                     const id = target orelse {

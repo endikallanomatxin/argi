@@ -37,7 +37,8 @@ string_with_length := (
     }
 
     allocation_size ::= length + 1
-    allocation ::= allocate_bytes($&allocator, .size = allocation_size)!
+    provider ::= allocator
+    allocation ::= allocate_bytes($&provider, .size = allocation_size)!
     out :: String = (._allocation = ~allocation, ._length = length, ._shape = (.marker = 0))
     i :: UIntNative = 0
 
@@ -82,7 +83,8 @@ string_with_capacity := (
     }
 
     allocation_size ::= actual_capacity + 1
-    allocation ::= allocate_bytes($&allocator, .size = allocation_size)!
+    provider ::= allocator
+    allocation ::= allocate_bytes($&provider, .size = allocation_size)!
     out :: String = (._allocation = ~allocation, ._length = 0, ._shape = (.marker = 0))
     _string_set_byte(.string = $&out, .index = 0, .value = 0)
 
@@ -125,7 +127,8 @@ implement FalliblyCopyable#(String) (
         }
 
         allocation_size ::= self&._length + 1
-        allocation ::= allocate_bytes($&allocator, .size = allocation_size)!
+        provider ::= allocator
+        allocation ::= allocate_bytes($&provider, .size = allocation_size)!
         out :: String = (
             ._allocation = ~allocation, ._length = self&._length, ._shape = (.marker = 0)
         )
@@ -275,7 +278,8 @@ ensure_capacity_growing := (
     }
 
     new_allocation_size ::= target_capacity + 1
-    allocate_result ::= allocate_bytes($&allocator, .size = new_allocation_size)
+    provider ::= allocator
+    allocate_result ::= allocate_bytes($&provider, .size = new_allocation_size)
 
     match allocate_result {
         ..ok ~payload {

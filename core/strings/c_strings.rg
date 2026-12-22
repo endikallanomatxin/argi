@@ -30,7 +30,8 @@ copy_c_string := (
         return
     }
     size :: UIntNative = self._length + 1
-    allocated ::= allocate_bytes(.self = $&allocator, .size = size, .alignment = 1)
+    provider ::= allocator
+    allocated ::= allocate_bytes(.self = $&provider, .size = size, .alignment = 1)
 
     match allocated {
         ..error _ {

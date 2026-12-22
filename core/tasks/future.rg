@@ -51,7 +51,8 @@ async := #(.F: Function) (
             .input = snapshot,
             .access = _execution_lend#(inputs_of#(F), result_of#(F))(.inputs = snapshot, .entry = entry))
         output_slot ::= request._output_slot
-        task ::= Executor#().submit(.self = $&executor, .request = ~request)!
+        provider ::= executor
+        task ::= Executor#().submit(.self = $&provider, .request = ~request)!
         -- A provider cannot substitute a task with a different typed worker.
         -- The private entry comes from the authenticated native submission.
         if task._entry != entry or task._output_slot != output_slot {
@@ -100,7 +101,8 @@ async_owned := #(.F: Function) (
     bound_slot ::= _bind_task_output(.slot = reservation._slot, .receipt = &access)
     request ::= _prepare_task_request#(F)(.entry = entry, .output_slot = reservation._slot,
         .input = &prepared, .access = ~access)
-    submitted ::= Executor#().submit(.self = $&executor, .request = ~request)
+    provider ::= executor
+    submitted ::= Executor#().submit(.self = $&provider, .request = ~request)
     accepted ::= _task_output_accepted(.slot = reservation._slot, .entry = entry, .ffi = ffi) != 0
     if accepted { _retire_task_input#(inputs_of#(F))(.value = ~prepared) }
     match submitted {

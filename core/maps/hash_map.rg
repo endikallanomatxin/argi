@@ -59,8 +59,9 @@ _init_hash_map := #(
 
     if count < 8 { count = 8 }
     slots ::= _hash_slots(.capacity = count, .allocator = allocator)!
+    provider ::= allocator
     entries ::= allocate#(.t: HashMapEntry#(.key: key, .value: value))(
-        $&allocator, .count = count
+        $&provider, .count = count
     )!
     constructed = (
         ._table  = (._entries = ~entries, ._slots = ~slots)
@@ -248,8 +249,9 @@ _map_reserve_hash_map := #(
     -- failure therefore preserves the old table and its entries. Reacquire loans
     -- after a mutating call because safety summaries conservatively join outcomes.
     slots ::= _hash_slots(.capacity = capacity, .allocator = allocator)!
+    provider ::= allocator
     entries ::= allocate#(.t: HashMapEntry#(.key: key, .value: value))(
-        $&allocator, .count = capacity
+        $&provider, .count = capacity
     )!
     index :: UIntNative = 0
 

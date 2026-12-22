@@ -66,7 +66,8 @@ _init_dynamic_array := #(.t: Type) (
     actual_capacity ::= capacity
     if actual_capacity == 0 { actual_capacity = 1 }
 
-    allocated ::= allocate#(t)($&allocator, .count = actual_capacity)
+    provider ::= allocator
+    allocated ::= allocate#(t)($&provider, .count = actual_capacity)
     match allocated {
         ..ok ~payload {
             result = ..ok(
@@ -192,7 +193,8 @@ _grow_dynamic_array := #(.t: Type) (
     if new_capacity > maximum { new_capacity = maximum }
     -- Relocation needs the same typed slot metadata as initial construction.
     preserve: ?&Allocation = ..some(.value = &array&._allocation)
-    allocate_result ::= allocate#(.t: t)(.self = $&allocator, .count = new_capacity, .preserve = preserve)
+    provider ::= allocator
+    allocate_result ::= allocate#(.t: t)(.self = $&provider, .count = new_capacity, .preserve = preserve)
 
     match allocate_result {
         ..ok ~payload {

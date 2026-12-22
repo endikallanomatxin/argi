@@ -44,7 +44,8 @@ reserve := #(.t: Type) (
         return
     }
 
-    new_allocation ::= allocate#(.t: t)($&allocator, .count = capacity)!
+    provider ::= allocator
+    new_allocation ::= allocate#(.t: t)($&provider, .count = capacity)!
     index :: UIntNative = 0
 
     while index < self&._ring._length {
