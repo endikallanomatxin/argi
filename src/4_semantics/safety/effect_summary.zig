@@ -1860,7 +1860,7 @@ pub const EffectSummary = struct {
                     }
                     continue;
                 },
-                .access_observation, .observe_storage => return error.UnsupportedBody,
+                .access_observation => return error.UnsupportedBody,
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
@@ -2793,7 +2793,7 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: union(enum) { complete, validate, commit, backing: []const u32 }) !EffectSummary {
+    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit }) !EffectSummary {
         if (!self.has_normal_exit) return self.share();
 
         var builder = try Builder.init(allocator, self.ports, self);
@@ -2820,7 +2820,11 @@ pub const EffectSummary = struct {
             else => return error.InvalidProperty,
         };
         var consumed: ?ConsumeSelection = null;
-        const slot = if (access.use == .read) access.use.read.consume_slot else null;
+        const slot = if (access.use == .read and access.use.read.consume == .slot) access.use.read.consume.slot else null;
+        if (access.use == .read and access.use.read.consume != .none) {
+            if (access.use.read.write_authority == null or access.use.read.occupancy != null) return error.InvalidProperty;
+            if (access.checked_inputs == null and (slot != null or access.origin.kind != .generation)) return error.InvalidProperty;
+        }
         const move = if (access.use == .initialize) access.use.initialize else null;
         var prepared: ?struct { source: u32, writer: u32, generation: Id } = null;
         if (access.use == .available or move != null) {
@@ -2858,8 +2862,8 @@ pub const EffectSummary = struct {
                 .origin = location,
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
-            if (slot) |transfer| {
-                if (!try observation.requirePresent(&builder, allocator, transfer.unavailable, &resolved))
+            if (slot) |unavailable| {
+                if (!try observation.requirePresent(&builder, allocator, unavailable, &resolved))
                     return builder.sealTerminal(allocator);
                 // Restrictions add obligations without changing the selection.
                 // A borrow grants read access only and cannot be peeled here.
@@ -2875,8 +2879,8 @@ pub const EffectSummary = struct {
                 location = observation.origin;
             }
             if (!try observation.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
-            if (phase == .backing or slot != null) {
-                const parent = try observation.parent(&builder, allocator, versions, coordinates, if (slot) |transfer| transfer.checked_inputs else phase.backing);
+            if (access.checked_inputs) |inputs| {
+                const parent = try observation.parent(&builder, allocator, versions, coordinates, inputs);
                 if (!try parent.validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
             }
         }
@@ -2946,30 +2950,21 @@ pub const EffectSummary = struct {
         defer current.deinit(allocator);
         var start: usize = 0;
         for (operations, 0..) |instruction, position| {
-            switch (instruction.operation) {
-                .access_observation, .observe_storage => {},
-                else => continue,
-            }
+            if (instruction.operation != .access_observation) continue;
             try current.applyInstructionSegment(allocator, operations[start..position]);
             start = position + 1;
-            if (instruction.operation == .observe_storage) {
-                if (!current.has_normal_exit) continue;
-                const selected = instruction.operation.observe_storage;
-                var validated = try current.thenObservationAccess(allocator, .{ .origin = selected.origin, .use = .{ .observe = selected.validation } }, .{ .backing = selected.checked_inputs });
-                defer validated.deinit(allocator);
-                if (selected.retire and validated.has_normal_exit) {
-                    const region = try validated.selectedStorage(allocator, selected.origin) orelse return error.UnsupportedStorageEstablishment;
-                    try validated.applyInstructionSegment(allocator, &.{.{ .operation = .{ .retire_storage = region }, .diagnostic = instruction.diagnostic }});
-                }
-                current.deinit(allocator);
-                current = validated.share();
-                continue;
-            }
             const access = instruction.operation.access_observation;
             const staged = access.use == .write and access.use.write.operands.len != 0;
             const checked = try current.thenObservationAccess(allocator, access, if (staged) .validate else .complete);
             current.deinit(allocator);
             current = checked;
+            if (current.has_normal_exit and access.use == .read and access.use.read.consume == .storage) {
+                const region = if (access.origin.kind == .generation) access.origin.region else try current.selectedStorage(allocator, access.origin) orelse return error.UnsupportedStorageEstablishment;
+                try current.applyInstructionSegment(allocator, &.{.{
+                    .operation = .{ .retire_storage = region },
+                    .diagnostic = access.use.read.consume.storage,
+                }});
+            }
             if (staged and current.has_normal_exit) {
                 // Commit follows the evaluated pointer. Private control and
                 // initialization bits may change without retargeting it or
@@ -2983,7 +2978,7 @@ pub const EffectSummary = struct {
                     .require_module_access => {},
                     .access_observation => |nested| switch (nested.use) {
                         .observe, .available => {},
-                        .read => |read| if (read.consume_slot != null) return error.UnsupportedProjection,
+                        .read => |read| if (read.consume != .none) return error.UnsupportedProjection,
                         .write, .initialize => return error.UnsupportedProjection,
                     },
                     else => return error.UnsupportedProjection,
@@ -9282,6 +9277,28 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqual(.normal, try observed.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     try std.testing.expect(!outputs[4].boolean);
 
+    // A live region can still be on loan. Custody alone does not permit
+    // release, even when the region contains no initialized payload.
+    const denied: DiagnosticId = @enumFromInt(24);
+    var release_access = access;
+    const demand = &release_access.operation.access_observation;
+    demand.origin = ports[2];
+    demand.use.read.validation.generation = ports[2];
+    demand.use.read.occupancy = null;
+    demand.use.read.write_authority = denied;
+    demand.use.read.consume = .{ .storage = occupied };
+    var entry = try EffectSummary.publishIdentity(allocator, &ports);
+    defer entry.deinit(allocator);
+    var checked_release = try entry.thenAccessInstructions(allocator, &.{release_access});
+    defer checked_release.deinit(allocator);
+    var live_input = outputs;
+    for ([_]bool{ false, true }) |writable| {
+        live_input[5].boolean = writable;
+        const expected: EffectSummary.Outcome = if (writable) .normal else .{ .failure = denied };
+        try std.testing.expectEqualDeep(expected, try checked_release.executeChecked(allocator, &mapping, &live_input, &outputs, 2));
+        if (writable) try std.testing.expect(outputs[1].custody == null and !outputs[3].boolean);
+    }
+
     var initialize: InstructionList = .{};
     defer initialize.deinit(allocator);
     try initialize.emit(allocator, ports[4], .{ .set = true });
@@ -9846,10 +9863,10 @@ test "compositional backing follows conditional parent snapshots without joining
     defer prefix.deinit(a);
     const stale: DiagnosticId = @enumFromInt(1);
     const dead: DiagnosticId = @enumFromInt(2);
-    var effect = try prefix.thenAccessInstructions(a, &.{.{ .operation = .{ .observe_storage = .{
-        .retire = false,
+    var effect = try prefix.thenAccessInstructions(a, &.{.{ .operation = .{ .access_observation = .{
+        .checked_inputs = &.{},
         .origin = ports[1],
-        .validation = .{ .generation = ports[2], .backing = dead, .temporal = stale },
+        .use = .{ .observe = .{ .generation = ports[2], .backing = dead, .temporal = stale } },
     } } }});
     defer effect.deinit(a);
     var mapping: [ports.len]u32 = undefined;
@@ -9942,13 +9959,14 @@ test "compositional opaque slot access retains independent snapshots and backing
     const dead: DiagnosticId = @enumFromInt(1);
     const denied: DiagnosticId = @enumFromInt(2);
     const consume: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .checked_inputs = &.{0},
         .origin = ports[10],
         .use = .{ .read = .{
             .validation = .{ .generation = ports[11], .backing = dead, .temporal = stale },
             .authority = denied,
             .write_authority = denied,
             .occupancy = null,
-            .consume_slot = .{ .checked_inputs = &.{0}, .unavailable = @enumFromInt(3) },
+            .consume = .{ .slot = @enumFromInt(3) },
         } },
     } } };
     var checked = try selected.thenAccessInstructions(a, &.{consume});
@@ -9990,7 +10008,8 @@ test "compositional opaque slot access retains independent snapshots and backing
     read.operation.access_observation.origin = ports[14];
     const request = &read.operation.access_observation.use.read;
     request.validation.generation = ports[15];
-    request.consume_slot = null;
+    read.operation.access_observation.checked_inputs = null;
+    request.consume = .none;
     request.occupancy = denied;
     try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenAccessInstructions(a, &.{read}));
     request.write_authority = null;

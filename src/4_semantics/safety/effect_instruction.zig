@@ -266,6 +266,9 @@ pub const Instruction = struct {
 
     pub const ObservationAccess = struct {
         origin: Property,
+        /// Validate the selected backing's parent as well. Formal inputs
+        /// in this set carry the parent obligation to their callers.
+        checked_inputs: ?[]const u32 = null,
         use: union(enum) {
             /// Establishes only temporal validity. Forming a dependency
             /// does not read the referent or initialize its storage.
@@ -280,9 +283,9 @@ pub const Instruction = struct {
                 authority: DiagnosticId,
                 occupancy: ?DiagnosticId,
                 write_authority: ?DiagnosticId = null,
-                /// An explicit opaque transfer supplies element occupancy.
-                /// The backing and anchor still require ordinary validation.
-                consume_slot: ?struct { checked_inputs: []const u32, unavailable: DiagnosticId } = null,
+                /// Both transitions require write authority without
+                /// demanding an initialized payload.
+                consume: union(enum) { none, slot: DiagnosticId, storage: DiagnosticId } = .none,
             },
             write: struct {
                 validation: Validation,
@@ -329,7 +332,6 @@ pub const Instruction = struct {
         retire_storage: u32,
         /// Resolve the selected region against the reaching graph before
         /// validating its parent and optionally committing retirement.
-        observe_storage: struct { retire: bool, origin: Property, validation: ObservationAccess.Validation, checked_inputs: []const u32 = &.{} },
         access_observation: ObservationAccess,
         require_separation: struct {
             operands: [2]Property,

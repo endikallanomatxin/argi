@@ -1984,7 +1984,7 @@ pub const ReducedRelocations = struct {
                                             // Only a formal backing can defer its provenance proof to the caller.
                                             try requireFormalBacking(snapshots.checked_inputs.items, address);
                                             try accessValue(allocator, graph, boundary.items, &snapshots, operand, .read, &sites, &reads);
-                                            try requireLiveObservation(allocator, address, statement, &sites, &reads);
+                                            if (!retire) try requireLiveObservation(allocator, address, statement, &sites, &reads);
                                             // Retirement must leave independent borrowed capabilities intact.
                                             if (retire) for (boundary.items) |other| {
                                                 if (other.property.kind != .generation or other.property.region == address.region or try isAddressPort(graph, other)) continue;
@@ -1995,19 +1995,10 @@ pub const ReducedRelocations = struct {
                                                     .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.separation_step),
                                                 });
                                             };
-                                            if (retire) try reads.append(allocator, .{
-                                                .operation = .{ .retire_storage = address.region },
-                                                .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
-                                            });
-                                        } else try reads.append(allocator, .{
-                                            .operation = .{ .observe_storage = .{
-                                                .retire = retire,
-                                                .checked_inputs = if (retire) &.{} else snapshots.checked_inputs.items,
-                                                .origin = address.originProperty() orelse return error.UnsupportedStorageEstablishment,
-                                                .validation = try observationValidation(allocator, address, statement, .observe, &sites),
-                                            } },
-                                            .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.cleanup_retirement_step),
-                                        });
+                                        } else if (!retire) {
+                                            try validateBacking(snapshots.checked_inputs.items, allocator, allocator, address, statement, &sites, &reads);
+                                        }
+                                        if (retire) try requireObservationAccess(allocator, address, statement, .retire, &sites, &reads);
                                     }
                                     // Only the observation travels with the address.
                                     // Parent access rights and custody stay in place.
@@ -4603,27 +4594,33 @@ pub const ReducedRelocations = struct {
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
             site: Site,
-            demand: union(enum) { address, value: bool, backing_write, opaque_slot: []const u32 },
+            demand: union(enum) { address, value: bool, backing_write, retire, opaque_slot: []const u32 },
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const writable = switch (demand) {
                 .address => false,
                 .value => |write| write,
-                .backing_write, .opaque_slot => true,
+                .backing_write, .retire, .opaque_slot => true,
             };
             const requires_value = demand == .value;
-            const validation = try observationValidation(allocator, reference, site, if (demand == .opaque_slot or demand == .backing_write) .write else .read, sites);
+            const validation = try observationValidation(allocator, reference, site, if (writable and !requires_value) .write else .read, sites);
             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                .checked_inputs = switch (demand) {
+                    .opaque_slot => |inputs| inputs,
+                    .retire => if (reference.originProperty() != null) &.{} else null,
+                    else => null,
+                },
                 .origin = reference.selection(),
                 .use = .{ .read = .{
                     .validation = validation,
                     .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
                     .write_authority = if (writable) try recordDiagnostic(allocator, sites, site, DiagnosticSite.write_authority_step) else null,
-                    .consume_slot = if (demand == .opaque_slot) .{
-                        .checked_inputs = demand.opaque_slot,
-                        .unavailable = try recordDiagnostic(allocator, sites, site, DiagnosticSite.slot_required_step),
-                    } else null,
+                    .consume = switch (demand) {
+                        .opaque_slot => .{ .slot = try recordDiagnostic(allocator, sites, site, DiagnosticSite.slot_required_step) },
+                        .retire => .{ .storage = try recordDiagnostic(allocator, sites, site, DiagnosticSite.cleanup_retirement_step) },
+                        else => .none,
+                    },
                     .occupancy = if (requires_value) try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_occupancy_step) else null,
                 } },
             } } });
@@ -4655,7 +4652,7 @@ pub const ReducedRelocations = struct {
         ) !void {
             try transitions.ensureUnusedCapacity(allocator, 1);
             for (operations) |instruction| {
-                if (instruction.operation == .access_observation or instruction.operation == .observe_storage) break;
+                if (instruction.operation == .access_observation) break;
             } else {
                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations };
                 transitions.appendAssumeCapacity(.{
@@ -5485,11 +5482,10 @@ pub const ReducedRelocations = struct {
 
         fn validateBacking(inputs: []const u32, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const origin = reference.originProperty() orelse return requireFormalBacking(inputs, reference);
-            try operations.append(arena, .{ .operation = .{ .observe_storage = .{
+            try operations.append(arena, .{ .operation = .{ .access_observation = .{
                 .origin = origin,
                 .checked_inputs = inputs,
-                .validation = try observationValidation(allocator, reference, site, .observe, sites),
-                .retire = false,
+                .use = .{ .observe = try observationValidation(allocator, reference, site, .observe, sites) },
             } } });
         }
 
