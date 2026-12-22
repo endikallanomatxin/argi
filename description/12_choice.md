@@ -91,8 +91,8 @@ Rules:
 - `payload` is a by-value binding.
 - `& payload` is a read-only reference binding of type `&T`.
 - `$& payload` is a mutable reference binding of type `$&T`.
-- `~ payload` moves the payload; if the scrutinee is an existing binding,
-  `match` consumes it.
+- `~ payload` moves the payload into a fresh mutable local. If the
+  scrutinee is an existing binding, `match` consumes it.
 - `_` ignores the payload.
 
 This follows the same general access mode model as the rest of the language:

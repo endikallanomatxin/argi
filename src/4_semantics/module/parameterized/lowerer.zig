@@ -1904,7 +1904,7 @@ pub const Context = struct {
                         .name = try self.writer.addString(name),
                         .source = self.sourceRef(case_node),
                         .ty = ir.unresolved_binding_type_poison,
-                        .mutability = .constant,
+                        .mutability = graph_mod.matchCaseModeFromSyntax(case.mode).bindingMutability(),
                     });
                     try self.graph.semantic.parameterized_storage.ir.unresolved_binding_types.append(self.allocator, binding);
                     try self.captureBindingCleanup(case_node, binding);

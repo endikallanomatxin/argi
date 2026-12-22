@@ -238,6 +238,11 @@ pub const Checker = struct {
                         const failure = site.operation orelse site.call;
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
                         switch (site.step) {
+                            FunctionEffects.DiagnosticSite.initialization_step => {
+                                const write = self.graph.node(site.operation orelse return error.InvalidInterface).content;
+                                const binding = self.graph.binding(write.assignment.binding);
+                                try self.diagnostics.add(location, .semantic, "binding '{s}' is constant and cannot be reassigned after initialization", .{self.graph.text(binding.name)});
+                            },
                             FunctionEffects.DiagnosticSite.output_vacancy_step => try self.diagnostics.add(location, .semantic, "task output is already initialized", .{}),
                             FunctionEffects.DiagnosticSite.output_required_step => try self.diagnostics.add(location, .semantic, "worker returns without initializing its output", .{}),
                             FunctionEffects.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),

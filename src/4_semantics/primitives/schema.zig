@@ -136,7 +136,19 @@ pub const PointerMutability = enum(u8) {
 };
 pub const Mutability = enum(u8) { constant, variable };
 pub const ForMode = enum(u8) { value, borrow, mut_borrow, move };
-pub const MatchCaseMode = enum(u8) { value, borrow, mut_borrow, move };
+pub const MatchCaseMode = enum(u8) {
+    value,
+    borrow,
+    mut_borrow,
+    move,
+
+    pub fn bindingMutability(self: MatchCaseMode) Mutability {
+        return switch (self) {
+            .value, .borrow => .constant,
+            .move, .mut_borrow => .variable,
+        };
+    }
+};
 pub const BinaryOperator = enum(u8) { addition, subtraction, multiplication, division, modulo };
 pub const ComparisonOperator = enum(u8) { equal, not_equal, less_than, greater_than, less_than_or_equal, greater_than_or_equal };
 

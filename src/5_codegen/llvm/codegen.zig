@@ -25,7 +25,6 @@ pub const CodegenError = error{
     OutOfMemory,
     UnknownNode,
     ValueNotFound,
-    ConstantReassignment,
     CompilationFailed,
     ExpressionNotFound,
     InvalidType,
@@ -48,7 +47,6 @@ const BindingStorage = struct {
     ref: llvm.c.LLVMValueRef,
     type_ref: llvm.c.LLVMTypeRef,
     ty: graph_mod.GlobalTypeId,
-    initialized: bool = false,
     drop_state: ?DropState = null,
     // Address of the reference value's companion evidence, when needed.
     reference_view: ?c.LLVMValueRef = null,
@@ -946,7 +944,6 @@ pub const CodeGenerator = struct {
                 break :blk try self.decodeCRecord(carrier, input);
             } else c.LLVMBuildExtractValue(self.builder, input_value, @intCast(index), "arg");
             _ = c.LLVMBuildStore(self.builder, value, storage.ref);
-            storage.initialized = true;
             if (storage.drop_state) |drop| self.storeDropState(drop, true);
             if (symbol.argiSignature()) |signature| if (signature.inputEvidence(symbol.ref)) |evidence| {
                 try self.storeReferenceView(binding, try self.fieldEvidence(function.input, index, evidence));
@@ -990,7 +987,6 @@ pub const CodeGenerator = struct {
             "test.initial.ok.payload",
         );
         _ = c.LLVMBuildStore(self.builder, result, storage.ref);
-        storage.initialized = true;
         if (storage.drop_state) |drop| self.storeDropState(drop, true);
     }
 
@@ -1024,7 +1020,6 @@ pub const CodeGenerator = struct {
             _ = c.LLVMBuildStore(self.builder, value.value_ref, storage);
             try self.storeReferenceView(binding, value.reference_view);
         }
-        self.bindings.getPtr(binding).?.initialized = true;
         if (drop) |state| self.storeDropState(state, true);
     }
 
@@ -1171,19 +1166,15 @@ pub const CodeGenerator = struct {
             .assignment => |assignment| blk: {
                 // Evaluating a value sequence may allocate branch-local
                 // bindings and rehash the map. Keep a storage copy across
-                // recursive emission, then reacquire the entry to publish it.
+                // recursive emission.
                 const storage = self.bindings.get(assignment.binding) orelse return CodegenError.SymbolNotFound;
-                if (self.graph.bindings.items[@intFromEnum(assignment.binding)].mutability == .constant and storage.initialized)
-                    return CodegenError.ConstantReassignment;
                 const destination: WriteDestination = .{ .address = storage.ref, .type_ref = storage.type_ref, .cleanup = storage.drop_state, .references = if (try self.reference_layouts.count(self.allocator, self.graph, storage.ty) != 0) try self.referenceViewStorage(assignment.binding) else null, .reference_type = try self.optionalReferenceValueType(storage.ty) };
                 if (try self.storeLargeNode(assignment.value, destination.address)) {
-                    self.bindings.getPtr(assignment.binding).?.initialized = true;
                     destination.activate(self);
                     break :blk null;
                 }
                 const value = try self.prepareWriteValue(assignment.value, destination);
                 try destination.commit(self, value);
-                self.bindings.getPtr(assignment.binding).?.initialized = true;
                 break :blk value;
             },
             .move_value => |value| blk: {
@@ -1830,7 +1821,6 @@ pub const CodeGenerator = struct {
                 };
                 if (storage.type_ref != expected_type) return CodegenError.InvalidType;
                 _ = c.LLVMBuildStore(self.builder, payload, storage.ref);
-                storage.initialized = true;
                 if (storage.drop_state) |drop| self.storeDropState(drop, true);
                 try self.storeReferenceView(binding, evidence);
                 if (case.payload_mode == .move)
@@ -3627,7 +3617,6 @@ test "native identity casts retain reference storage evidence" {
         .ref = storage,
         .type_ref = pointer,
         .ty = @enumFromInt(1),
-        .initialized = true,
         .reference_view = companion,
     });
     const converted = try generator.explicitCast(.{

@@ -14,6 +14,10 @@ pub const Flow = struct {
             none,
             statement: graph.GlobalNodeId,
             evaluate: graph.GlobalNodeId,
+            // A direct assignment can initialize a constant once. Place
+            // the obligation on the normal edge of the complete write,
+            // including when a call supplies the value.
+            initialize_once: graph.GlobalNodeId,
             // Evaluate the destination once, before preparing the RHS. The
             // write site identifies the same selection at cleanup and commit.
             destination: struct { write: graph.GlobalNodeId, phase: DestinationPhase },
@@ -229,6 +233,12 @@ const Builder = struct {
         return self.append(.{ .action = .{ .destination = .{ .write = write, .phase = phase } }, .successors = .{ next, null } });
     }
 
+    fn afterWrite(self: *Builder, write: graph.GlobalNodeId, next: usize) !usize {
+        const node = self.semantic.node(write).content;
+        if (node != .assignment or self.semantic.binding(node.assignment.binding).mutability != .constant) return next;
+        return self.append(.{ .action = .{ .initialize_once = write }, .successors = .{ next, null } });
+    }
+
     fn lowerNode(self: *Builder, id: graph.GlobalNodeId, next: usize, on_return: usize, parent: ?LoopTargets) anyerror!usize {
         const node = self.semantic.node(id);
         switch (node.content) {
@@ -268,6 +278,7 @@ const Builder = struct {
                 return self.lowerCondition(branch.condition, id, take, skip);
             },
             .code_block, .value_sequence => |block| return self.lowerBlock(block, next, on_return, parent),
+            .assignment => return self.append(.{ .action = .{ .statement = id }, .successors = .{ try self.afterWrite(id, next), null } }),
             .pointer_assignment => {
                 if (Flow.Block.selectedBinding(self.semantic, id) == null)
                     return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
@@ -293,7 +304,7 @@ const Builder = struct {
                 const commit = try self.append(.{
                     .action = .{ .statement = replacement.write },
                     .operand = .{ .replacement = replacement.result },
-                    .successors = .{ tail, null },
+                    .successors = .{ try self.afterWrite(replacement.write, tail), null },
                 });
                 const cleanup = try self.lowerNode(nodes[1], commit, on_return, parent);
                 if (self.semantic.node(replacement.write).content == .assignment)

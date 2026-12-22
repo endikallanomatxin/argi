@@ -1522,7 +1522,13 @@ fn advanceResolution(
             }
             if (graph.functions.items[raw].body == null) continue;
             const finalize_start = if (options.profile_io) |io| std.Io.Timestamp.now(io, .boot).nanoseconds else 0;
-            const did_finalize = try ownership.finalizeFunctionBody(id);
+            const did_finalize = ownership.finalizeFunctionBody(id) catch |err| {
+                if (err == error.InvalidPointerOperation) if (ownership.invalid_borrow) |address| {
+                    if (try diagnoseImmutableBorrow(graph, graph.node(address), options.diagnostics))
+                        return if (options.diagnostics != null) error.Reported else err;
+                };
+                return err;
+            };
             if (options.profile_io) |io| progress.profile_finalize_ns += std.Io.Timestamp.now(io, .boot).nanoseconds - finalize_start;
             progress.profile_finalize_count += 1;
             if (!did_finalize) continue;
@@ -2152,37 +2158,26 @@ fn diagnoseInvalidPointerOperations(
             else => {},
         }
     }
+    // Module initializers can be outside all finalized function bodies.
     for (graph.bindings.items, 0..) |destination, raw| {
         const destination_id: global_sg.GlobalBindingId = @enumFromInt(@as(u32, @intCast(raw)));
         const initialization = destination.initialization orelse continue;
-        const node = graph.node(initialization);
-        const child = switch (node.content) {
-            .address_of => |value| value,
-            else => continue,
-        };
-        const pointer_ty = node.ty orelse continue;
-        const pointer = switch (graph.semanticType(pointer_ty)) {
-            .pointer => |value| value,
-            else => continue,
-        };
-        if (pointer.mutability != .read_write) continue;
         if (reachable) |set| if (!set.containsBinding(destination_id)) continue;
-        const binding = switch (graph.node(child).content) {
-            .binding_use => |value| value,
-            else => continue,
-        };
-        const source = graph.binding(binding);
-        if (source.mutability != .constant) continue;
-        if (diagnostics) |sink|
-            try sink.add(
-                diagnosticLocation(graph, sink, graph.node(child).source),
-                .semantic,
-                "binding '{s}' is immutable; declare it with '::' or use '&{s}'",
-                .{ graph.text(source.name), graph.text(source.name) },
-            );
-        return true;
+        if (try diagnoseImmutableBorrow(graph, graph.node(initialization), diagnostics)) return true;
     }
     return false;
+}
+
+fn diagnoseImmutableBorrow(graph: *const global_sg.GlobalSemanticGraph, node: global_sg.Node, diagnostics: ?*diagnostics_mod.Diagnostics) !bool {
+    const binding = @import("lexical_storage.zig").immutableBorrow(graph, node) orelse return false;
+    const name = graph.text(graph.binding(binding).name);
+    if (diagnostics) |sink| try sink.add(
+        diagnosticLocation(graph, sink, graph.node(node.content.address_of).source),
+        .semantic,
+        "binding '{s}' is immutable; declare it with '::' or use '&{s}'",
+        .{ name, name },
+    );
+    return true;
 }
 
 fn constantArrayIndex(graph: *const global_sg.GlobalSemanticGraph, node_id: global_sg.GlobalNodeId, depth: u8) ?i128 {

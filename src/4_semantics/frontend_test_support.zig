@@ -3488,6 +3488,33 @@ test "production compositional safety rejects cleanup borrowing mutable module s
     });
 }
 
+test "compositional first initialization is a lexical grant independent of occupancy" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    var status: i128 = undefined;
+    _ = try environment.inspectModule(allocator, "tests/feature_tests/basics/92_first_initialization", null, .{ .limits = .{}, .result = &status }, null);
+    try std.testing.expectEqual(@as(i128, 0), status);
+
+    const main = "main := () -> () {\n    selected: Int32\n    ";
+    inline for (.{
+        "selected = 2\n    selected = 3",
+        "selected = 2\n    previous ::= ~selected\n    selected = 3",
+        "i :: Int32 = 0\n    while i < 2 { selected = 3\n        i = i + 1\n    }",
+    }, 0..) |body, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("first_initialization_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = main ++ body ++ "\n}" }},
+            .diagnostic = .{ .message = "binding 'selected' is constant and cannot be reassigned after initialization", .file = "main.rg", .marker = "selected = 3", .exact = true },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "late_initialization_read",
+        .files = &.{.{ .path = "main.rg", .code = main ++ "copy ::= selected\n}" }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .file = "main.rg" },
+    });
+}
+
 test "production compositional safety composes borrows of lexical storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
@@ -4109,7 +4136,7 @@ test "production compositional safety binds known Virtual receiver effects" {
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
             \\main := () -> (.status_code: Int32) {
             \\    cell :: Cell = (.number = 1)
-            \\    editor := Virtual#(Editor)($&cell)
+            \\    editor ::= Virtual#(Editor)($&cell)
             \\    write($&editor, 0)
             \\    copy :: Virtual#(Editor) = editor
             \\    second := copy
@@ -4150,7 +4177,7 @@ test "production compositional safety binds known Virtual receiver effects" {
                 \\    selected ::= choose(.a = $&a, .b = $&b, .left =
             ) ++ (if (left) "true" else "false") ++
                 \\    ).result
-                \\    editor := Virtual#(Editor)(selected)
+                \\    editor ::= Virtual#(Editor)(selected)
             ++ (if (write) "\n    write($&editor, 0)\n    status_code = 0\n}" else "\n    status_code = read(&editor)\n}") }},
             .diagnostic = if (left) null else .{ .message = if (write) "cannot write a field or element of an uninitialized value" else "cannot read an uninitialized value" },
         });
@@ -4185,7 +4212,7 @@ test "production compositional safety propagates errors through cleanup and guar
         \\    result = ..ok Void()
         \\}
         \\forward := (.fail: Bool, .count: $&Int32) -> (.result: Errable#(Void, (..denied))) {
-        \\    guard: Guard = (.counter = count)
+        \\    guard :: Guard = (.counter = count)
         \\    attempt(.fail = fail, .count = count)!
     ;
     const both =

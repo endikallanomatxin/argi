@@ -169,6 +169,16 @@ pub fn root(graph: *const g.GlobalSemanticGraph, target: g.GlobalNodeId) ?g.Glob
     return null;
 }
 
+/// Mutability belongs to the selected slot. Following a reference stored
+/// inside a constant crosses into a different slot with its own permission.
+pub fn immutableBorrow(graph: *const g.GlobalSemanticGraph, address: g.Node) ?g.GlobalBindingId {
+    if (address.content != .address_of) return null;
+    const ty = graph.semanticType(address.ty orelse return null);
+    if (ty != .pointer or ty.pointer.mutability != .read_write) return null;
+    const binding = root(graph, address.content.address_of) orelse return null;
+    return if (graph.binding(binding).mutability == .constant) binding else null;
+}
+
 pub fn addressedTarget(graph: *const g.GlobalSemanticGraph, pointer: g.GlobalNodeId) ?g.GlobalNodeId {
     var remaining = graph.nodes.items.len;
     const current = immutableValue(graph, pointer, &remaining) orelse return null;

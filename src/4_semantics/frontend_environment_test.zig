@@ -98,6 +98,52 @@ test "real core environment reuses modules without sharing rejected semantic sta
     try std.testing.expect(restored.cache_hits > 0);
 }
 
+test "a constant protects the slot through projections and calls but not its stored referent" {
+    var environment = try support.Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Owner := (.number: Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {})
+        \\borrow := (.self: $&Owner) -> () {}
+        \\part := (.self: $&Int32) -> () {}
+        \\main := () -> () {
+        \\    selected: Owner = (.number = 1)
+        \\
+    ;
+    inline for (.{ "selected.number = 2", "borrow($&selected)", "part($&selected.number)" }, 0..) |body, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("constant_projection_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ body ++ "\n}" }},
+            .diagnostic = .{ .message = "binding 'selected' is immutable", .file = "main.rg" },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "consume_constant",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "moved ::= ~selected\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "borrow_input_slot",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\inspect := (.source: $&Int32) -> () {}
+        \\run := (.argument: Int32) -> () { inspect($&argument) }
+        \\main := () -> () { run(42) }
+        }},
+        .diagnostic = .{ .message = "binding 'argument' is immutable", .file = "main.rg", .marker = "argument)" },
+    });
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "borrow_through_constant",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Handle := (.value: $&Int32)
+        \\main := () -> (.status_code: Int32) {
+        \\    number :: Int32 = 0
+        \\    selected: Handle = (.value = $&number)
+        \\    selected.value& = 42
+        \\    status_code = number
+        \\}
+        }},
+    }, .{}));
+}
+
 test "selected owner copies fail before control flow reduction" {
     var environment = try support.Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

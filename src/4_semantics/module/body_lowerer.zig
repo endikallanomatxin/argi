@@ -1644,7 +1644,7 @@ const Context = struct {
                     try self.writer.addString(text),
                     .{ .file_index = self.file_index, .offset = self.tree.tokenLocation(token_index).offset },
                     null,
-                    if (case.mode == .mut_borrow) .variable else .constant,
+                    graph_mod.matchCaseModeFromSyntax(case.mode).bindingMutability(),
                 );
                 try self.captureBindingCleanup(case_node, id);
                 payload_binding = id;

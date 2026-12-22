@@ -206,6 +206,7 @@ pub const FunctionEffects = struct {
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const result_vacancy_step = std.math.maxInt(u32) - 32;
         pub const result_required_step = std.math.maxInt(u32) - 33;
+        pub const initialization_step = std.math.maxInt(u32) - 34;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
         pub const domain_required_step = std.math.maxInt(u32) - 28;
@@ -781,6 +782,8 @@ pub const FunctionEffects = struct {
                     .address_of, .move_value => |operand| operand,
                     .assignment => |assignment| {
                         const entry = try uses.getOrPutValue(allocator, assignment.binding, .{});
+                        if (!entry.value_ptr.assigned and graph.binding(assignment.binding).mutability == .constant)
+                            try ports.append(allocator, try initializationGrant(assignment.binding));
                         entry.value_ptr.assigned = true;
                         continue;
                     },
@@ -1019,7 +1022,8 @@ pub const FunctionEffects = struct {
                     }
                 }
                 const kind = valueFact(graph, binding.ty) orelse continue;
-                if ((binding.deferred_initialization or binding.initialization == null) and !acquisitions.contains(node.binding_declaration)) continue;
+                if (binding.deferred_initialization and !acquisitions.contains(node.binding_declaration)) continue;
+                if (binding.initialization == null and kind != .initialization) continue;
                 if (kind == .boolean and binding.mutability == .constant) {
                     const value = graph.node(initializer.?).content;
                     const candidate = if (value == .struct_field_access) graph.node(value.struct_field_access.value).content else value;
@@ -1207,7 +1211,7 @@ pub const FunctionEffects = struct {
                     errdefer if (self.failure == null) {
                         const site = switch (block.action) {
                             .destination => |access| access.write,
-                            .statement, .evaluate => |statement| statement,
+                            .statement, .evaluate, .initialize_once => |statement| statement,
                             .condition => |condition| condition.expression,
                             .choice_value, .propagate => |site| site,
                             .switch_case => |case| graph.switches.items[@intFromEnum(case.selection)].expression,
@@ -2038,6 +2042,17 @@ pub const FunctionEffects = struct {
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                     const effect = switch (block.action) {
                         .destination => unreachable,
+                        .initialize_once => |statement| blk: {
+                            const grant = try initializationGrant(graph.node(statement).content.assignment.binding);
+                            var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                                .{
+                                    .operation = .{ .property = .{ .target = grant, .action = .{ .require = true } } },
+                                    .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.initialization_step),
+                                },
+                                booleanWrite(grant, false),
+                            } };
+                            break :blk try identity.publishOnInterface(allocator, &stream);
+                        },
                         .evaluate => |operand| {
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
@@ -2510,36 +2525,39 @@ pub const FunctionEffects = struct {
                             }
                             if (node == .binding_declaration) {
                                 const local = node.binding_declaration;
-                                if (graph.binding(local).initialization == null) {
+                                const declaration = graph.binding(local);
+                                if (declaration.initialization == null) {
+                                    var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer operations.deinit(allocator);
+                                    const use = uses.get(local) orelse Uses{};
+                                    if (use.assigned and declaration.mutability == .constant)
+                                        try operations.append(allocator, booleanWrite(try initializationGrant(local), true));
                                     if (ownerRegion(boundary.items, value_ports.items, local)) |region| {
                                         const owner = ownerPorts(region);
-                                        var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                            .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } },
-                                            booleanWrite(owner[1], false),
-                                        } };
-                                        break :blk try identity.publishOnInterface(allocator, &instructions);
+                                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = owner[0], .action = .clear_custody } } });
+                                        try operations.append(allocator, booleanWrite(owner[1], false));
+                                    } else if (lexicalBindingRegion(&snapshots, local)) |region| {
+                                        // The frame holds write authority to initialize
+                                        // empty storage. A constant still needs its
+                                        // one-shot grant and cannot lend write access.
+                                        try operations.appendSlice(allocator, &startLexicalStorage(region, true));
+                                        try operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, false));
+                                        try operations.append(allocator, clearStorageCustody(region));
+                                    } else {
+                                        const coordinate = locals.get(local) orelse return error.UnsupportedBody;
+                                        if (valueFact(graph, declaration.ty) != .initialization or ports.items[coordinate].kind != .local_control)
+                                            return error.UnsupportedBody;
+                                        if (acquisitions.get(local)) |acquisition| {
+                                            try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.receipt_vacancy_step, .{
+                                                .target = acquisition.receipt,
+                                                .action = .{ .require_available = false },
+                                            });
+                                            try operations.append(allocator, booleanWrite(acquisition.outcome, false));
+                                        }
+                                        try operations.append(allocator, booleanWrite(ports.items[coordinate], false));
                                     }
-                                }
-                                if (acquisitions.get(local)) |acquisition| {
-                                    const coordinate = locals.get(local) orelse return error.UnsupportedAcquisition;
-                                    var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
-                                        .{
-                                            .operation = .{ .property = .{ .target = acquisition.receipt, .action = .{ .require_available = false } } },
-                                            .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.receipt_vacancy_step),
-                                        },
-                                        booleanWrite(ports.items[coordinate], false),
-                                        booleanWrite(acquisition.outcome, false),
-                                    } };
-                                    break :blk try identity.publishOnInterface(allocator, &stream);
-                                }
-                                if (lexicalBindingRegion(&snapshots, local)) |region| {
-                                    if (graph.binding(local).initialization != null) return error.UnsupportedBody;
-                                    var stream = startLexicalStorage(region, graph.binding(local).mutability != .constant) ++ [_]effect_instruction.Instruction{
-                                        booleanWrite(.{ .region = region, .kind = .occupancy }, false),
-                                        clearStorageCustody(region),
-                                    };
-                                    var instructions: effect_instruction.Instruction.Cursor = .{ .remaining = &stream };
-                                    break :blk try identity.publishOnInterface(allocator, &instructions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    continue;
                                 }
                                 if (snapshots.coordinates.get(local)) |slot| {
                                     const region = slot.region;
@@ -2563,7 +2581,6 @@ pub const FunctionEffects = struct {
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
-                                const declaration = graph.binding(node.binding_declaration);
                                 const ty = graph.semanticType(declaration.ty);
                                 if (ty == .builtin and ty.builtin == .Bool) {
                                     if (declaration.mutability != .constant or declaration.deferred_initialization)
@@ -2741,6 +2758,8 @@ pub const FunctionEffects = struct {
                         try entry_operations.append(allocator, clearStorageCustody(property.region)),
                     .value_generation => try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .fresh } } }),
                     .value_occupied => try entry_operations.append(allocator, booleanWrite(property, false)),
+                    .local_control => if (Property.isLexicalRegion(property.region))
+                        try entry_operations.append(allocator, booleanWrite(property, false)),
                     .value_custody => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_custody } },
                     }),
@@ -3268,6 +3287,16 @@ pub const FunctionEffects = struct {
 
         fn clearStorageCustody(region: u32) effect_instruction.Instruction {
             return .{ .operation = .{ .property = .{ .target = .{ .region = region, .kind = .custody }, .action = .clear_custody } } };
+        }
+
+        // Only a new empty declaration grants first initialization. Moving
+        // or destroying a value can vacate its slot without restoring this
+        // grant. Private lexical controls never cross the call boundary.
+        fn initializationGrant(binding: Graph.GlobalBindingId) !Property {
+            return .{
+                .region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge),
+                .kind = .local_control,
+            };
         }
 
         fn booleanWrite(property: Property, value: bool) effect_instruction.Instruction {

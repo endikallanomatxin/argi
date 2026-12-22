@@ -48,6 +48,7 @@ pub const Resolver = struct {
     dispatch: ?*dispatch_mod.Resolver = null,
     deferred: std.ArrayList(Deferred) = .empty,
     auto_nodes: std.ArrayList(AutoNode) = .empty,
+    invalid_borrow: ?global_sg.GlobalNodeId = null,
 
     empty_block: ?global_sg.GlobalBlockId = null,
     // Only the designated command's direct declarations have session duration.
@@ -96,6 +97,7 @@ pub const Resolver = struct {
     }
 
     pub fn finalizeFunctionBody(self: *Resolver, function_id: global_sg.GlobalFunctionId) !bool {
+        self.invalid_borrow = null;
         const function = self.graph.functions.items[@intFromEnum(function_id)];
         const body = function.body orelse return true;
         if (function.safety_primitive == .task_input_handoff) {
@@ -647,7 +649,16 @@ pub const Resolver = struct {
                 updated.cleanup_nodes = cleanup;
                 try self.graph.setErrorPropagation(self.allocator, propagation_id, updated);
             },
-            .move_value, .denied_implicit_copy, .address_of => |child| try self.finalizeExpressionCleanup(child, active, defers, visible, owner_function, module_index, loop_cleanup, replacements),
+            .move_value, .denied_implicit_copy, .address_of => |child| {
+                // Check the evaluated address before attaching the compiler's
+                // private destructor receiver. Owning a constant authorizes
+                // consuming it but never grants a mutable borrow of its slot.
+                if (lexical_storage.immutableBorrow(self.graph, node) != null) {
+                    self.invalid_borrow = node_id;
+                    return error.InvalidPointerOperation;
+                }
+                try self.finalizeExpressionCleanup(child, active, defers, visible, owner_function, module_index, loop_cleanup, replacements);
+            },
             .assignment => |assignment| {
                 const value = try self.bindingReplacement(replacements.contains(node_id), assignment.binding, assignment.value, visible, owner_function, module_index);
                 {

@@ -36,7 +36,10 @@ total ::= 0
 > `\delta` followed by Tab to insert `δ`; that shortcut would be editor
 > behavior, not language syntax.
 
-`=` assigns a new value to an existing mutable place.
+`=` assigns a new value to an existing mutable place. A constant declared
+without an initializer may receive its first value later. Each execution
+of its declaration permits one initialization. Moving the value out does
+not permit another initialization.
 
 > [!IDEA]
 > Support simultaneous assignment such as `x, y = y, x`. Define when the

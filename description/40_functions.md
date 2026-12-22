@@ -67,6 +67,10 @@ follow the same rules as other value uses. A named value moves into a
 by-value input only with `~`; borrowing is written with `&` or `$&` at the
 call site. `$&` permits mutation but does not imply exclusive access.
 
+The local input binding is constant. A stored mutable reference still
+permits writes to its referent. To take a mutable reference to the input
+slot itself, first copy or move the value into a mutable local.
+
 ## Pipe expressions
 
 The pipe operator offers a call style similar to `object.method()` while
