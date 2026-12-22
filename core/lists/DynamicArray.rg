@@ -130,14 +130,7 @@ _trusted_dynamic_array_element_reference := #(.t: Type) (
 ) -> (.pointer: &t) {
     if offset >= array&._length { abort }
     slot ::= _trusted_uninit_slot#(.t: t)(.allocation = &array&._allocation, .index = offset)
-    slot_index: ?UIntNative = ..some(.value = slot._index)
-    mutable ::= trusted_establish_allocation_slot#(.t: t)(
-        .allocation = &array&._allocation
-        .slot       = slot._raw
-        .index      = slot_index
-        .anchor     = array&._allocation.anchor
-    ).reference
-    pointer = read_reference#(.t: t)(.base = mutable).reference
+    pointer = _trusted_uninit_borrow_ro#(.t: t)(.allocation = &array&._allocation, .slot = slot).reference
 }
 
 _trusted_dynamic_array_element_mutable_reference := #(.t: Type) (
@@ -145,13 +138,7 @@ _trusted_dynamic_array_element_mutable_reference := #(.t: Type) (
 ) -> (.pointer: $&t) {
     if offset >= array&._length { abort }
     slot ::= _trusted_uninit_slot#(.t: t)(.allocation = &array&._allocation, .index = offset)
-    slot_index: ?UIntNative = ..some(.value = slot._index)
-    pointer = trusted_establish_allocation_slot#(.t: t)(
-        .allocation = &array&._allocation
-        .slot       = slot._raw
-        .index      = slot_index
-        .anchor     = array&._allocation.anchor
-    ).reference
+    pointer = _trusted_uninit_select#(.t: t)(.allocation = &array&._allocation, .slot = slot).reference
 }
 
 -- Ensures space for at least `capacity` elements without changing length.
@@ -323,6 +310,14 @@ replace := #(.t: Type) (
         return
     }
 
+    _replace_occupied_element#(.t: t)(.self = self, .index = index, .value = ~owned)
+    result = ..ok Void()
+}
+
+-- Both callers establish the occupied prefix bound before invalidation.
+_replace_occupied_element := #(.t: Type) (
+    .self: $&DynamicArray#(.t: t), .index: UIntNative, .value: t
+) -> () {
     _invalidate_dynamic_array_shape#(.t: t)(.array = self)
     slot ::= _trusted_uninit_slot#(.t: t)(.allocation = &self&._allocation, .index = index)
     -- Extract before destroying so nested owners receive ordinary lexical
@@ -333,10 +328,8 @@ replace := #(.t: Type) (
         )
     }
     _trusted_uninit_write#(.t: t)(
-        .allocation = $&self&._allocation, .slot = slot, .value = ~owned
+        .allocation = $&self&._allocation, .slot = slot, .value = ~value
     )
-
-    result = ..ok Void()
 }
 
 -- Internal collection operations may rely on their own index invariants.
@@ -366,19 +359,11 @@ _trusted_dynamic_array_get_mutable_reference := #(.t: Type) (
     ).pointer
 }
 
--- This helper replaces copyable slot metadata. Owning values must use set,
--- which extracts the old value into a lexical owner for recursive cleanup.
 _trusted_dynamic_array_set := #(.t: Type: ImplicitlyCopyable) (
     .array: $&DynamicArray#(.t: t), .index: UIntNative, .value: t
 ) -> () {
-    ptr ::= _trusted_dynamic_array_element_mutable_reference#(.t: t)(
-        .array = array, .offset = index
-    ).pointer
-    _invalidate_dynamic_array_shape#(.t: t)(.array = array)
-    trusted_opaque_drop(.slot = ptr)
-    trusted_opaque_move_in#(.t: t, .storage_type: Allocation)(
-        .storage = $&array&._allocation, .destination = ptr, .source = ~value
-    )
+    if index >= array&._length { abort }
+    _replace_occupied_element#(.t: t)(.self = array, .index = index, .value = ~value)
 }
 
 implement#(.t: Type) Indexable#(DynamicArray#(.t: t)) (

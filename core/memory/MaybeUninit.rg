@@ -57,24 +57,9 @@ _trusted_uninit_slot := #(.t: Type) (.allocation: &Allocation, .index: UIntNativ
     slot = (._raw = raw_pointer#(.t: t)(.address = address).raw, ._index = index)
 }
 
--- Only an owner that has established occupancy may turn a slot handle into
--- a normal reference. The handle itself never claims an initialized T. Borrow
--- provenance follows the Allocation's owned root and region anchor, so
--- replacing or ending the storage invalidates aliases to its former slots.
-_trusted_uninit_borrow_ro := #(.t: Type) (.allocation: &Allocation, .slot: MaybeUninit#(.t: t)) -> (
-    .reference : &t
-) {
-    index: ?UIntNative = ..some(.value = slot._index)
-    mutable ::= trusted_establish_allocation_slot#(.t: t)(
-        .allocation = allocation
-        .slot       = slot._raw
-        .anchor     = allocation&.anchor
-        .index      = index
-    ).reference
-    reference = read_reference#(.t: t)(.base = mutable).reference
-}
-
-_trusted_uninit_borrow_rw := #(.t: Type) (.allocation: $&Allocation, .slot: MaybeUninit#(.t: t)) -> (
+-- Select once per operation. The backing and slot identify the position.
+-- Occupancy and permission to mutate remain obligations of the caller.
+_trusted_uninit_select := #(.t: Type) (.allocation: &Allocation, .slot: MaybeUninit#(.t: t)) -> (
     .reference : $&t
 ) {
     index: ?UIntNative = ..some(.value = slot._index)
@@ -86,18 +71,23 @@ _trusted_uninit_borrow_rw := #(.t: Type) (.allocation: $&Allocation, .slot: Mayb
     ).reference
 }
 
+-- Only an owner that has established occupancy may turn a slot handle into
+-- a normal reference. The handle itself never claims an initialized T. Borrow
+-- provenance follows the Allocation's owned root and region anchor, so
+-- replacing or ending the storage invalidates aliases to its former slots.
+_trusted_uninit_borrow_ro := #(.t: Type) (.allocation: &Allocation, .slot: MaybeUninit#(.t: t)) -> (
+    .reference : &t
+) {
+    mutable ::= _trusted_uninit_select#(.t: t)(.allocation = allocation, .slot = slot).reference
+    reference = read_reference#(.t: t)(.base = mutable).reference
+}
+
 -- Initializes an empty slot and transfers ownership into the allocation's
 -- opaque domain. It must be called exactly once before reading that slot.
 _trusted_uninit_write := #(.t: Type) (
     .allocation: $&Allocation, .slot: MaybeUninit#(.t: t), .value: t
 ) -> () {
-    index: ?UIntNative = ..some(.value = slot._index)
-    destination ::= trusted_establish_allocation_slot#(.t: t)(
-        .allocation = allocation
-        .slot       = slot._raw
-        .anchor     = allocation&.anchor
-        .index      = index
-    ).reference
+    destination ::= _trusted_uninit_select#(.t: t)(.allocation = allocation, .slot = slot).reference
     trusted_opaque_move_in#(.t: t, .storage_type: Allocation)(
         .storage = allocation, .destination = destination, .source = ~value
     )
@@ -108,13 +98,7 @@ _trusted_uninit_write := #(.t: Type) (
 _trusted_uninit_take := #(.t: Type) (.allocation: $&Allocation, .slot: MaybeUninit#(.t: t)) -> (
     .value : t
 ) {
-    index: ?UIntNative = ..some(.value = slot._index)
-    source ::= trusted_establish_allocation_slot#(.t: t)(
-        .allocation = allocation
-        .slot       = slot._raw
-        .anchor     = allocation&.anchor
-        .index      = index
-    ).reference
+    source ::= _trusted_uninit_select#(.t: t)(.allocation = allocation, .slot = slot).reference
     value = trusted_opaque_move_out#(.t: t, .storage_type: Allocation)(
         .storage = allocation, .slot = source
     )
@@ -129,19 +113,9 @@ _trusted_uninit_relocate := #(.t: Type) (
     .destination_allocation : &Allocation,
     .destination            : MaybeUninit#(.t: t)
 ) -> () {
-    source_index: ?UIntNative = ..some(.value = source._index)
-    destination_index: ?UIntNative = ..some(.value = destination._index)
-    source_ref ::= trusted_establish_allocation_slot#(.t: t)(
-        .allocation = source_allocation
-        .slot       = source._raw
-        .index      = source_index
-        .anchor     = source_allocation&.anchor
-    ).reference
-    destination_ref ::= trusted_establish_allocation_slot#(.t: t)(
-        .allocation = destination_allocation
-        .slot       = destination._raw
-        .index      = destination_index
-        .anchor     = destination_allocation&.anchor
+    source_ref ::= _trusted_uninit_select#(.t: t)(.allocation = source_allocation, .slot = source).reference
+    destination_ref ::= _trusted_uninit_select#(.t: t)(
+        .allocation = destination_allocation, .slot = destination
     ).reference
     size ::= size_of(.type = t)
     _require_disjoint_byte_ranges(

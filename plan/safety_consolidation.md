@@ -514,6 +514,18 @@ compare ordinary and trusted writes, including stale targets.
 This covers exact scalar stores. Owners in opaque collections still need
 the retention domain below.
 
+The typed collection paths in DynamicArray, RingBuffer and HashMap
+select through `_trusted_uninit_select` in MaybeUninit. Keep occupancy
+checks with each collection. Selection associates a position with its
+backing and anchor. It does not prove which domain retains hidden owners.
+Replacement extracts the old value, runs lexical cleanup and selects
+again to write. Do not reuse the consumed reference for the write.
+
+The scalar array replacement controls exercise this through both the
+frontend and native execution. A CAllocator ring probe stops at fallible
+allocation in its constructor and the 97_hash_map fixture at the FFI
+temporary. Neither validates the downstream selection yet.
+
 Keep the copied-selector controls in the opaque transfer tests.
 Extracting through a local, a field or a chain of copies succeeds once.
 Extracting through the original and then any copy must fail at the second
