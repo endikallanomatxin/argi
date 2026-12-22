@@ -226,11 +226,8 @@ comptime {
     _ = @import("4_semantics/safety/loop_observation.zig");
     _ = @import("4_semantics/safety/finite_dataflow.zig");
     _ = @import("4_semantics/safety/structured_flow.zig");
-    _ = @import("4_semantics/safety/transformer_experiment.zig");
-    _ = @import("4_semantics/safety/transformer_ownership_experiment.zig");
-    _ = @import("4_semantics/safety/recursive_transformer.zig");
+    _ = @import("4_semantics/safety/owner_transfer_test.zig");
     _ = @import("4_semantics/safety/contract_outputs.zig");
-    _ = @import("4_semantics/safety/summary_view.zig");
     _ = @import("4_semantics/safety/access_bounds.zig");
     _ = @import("4_semantics/safety/domains.zig");
     _ = global_lsp_index;

@@ -273,28 +273,17 @@ test "loop observation of the previous singleton stays stale when a new singleto
 }
 
 test "safety observation summaries converge for mutually recursive memory effects" {
-    const Evaluator = struct {
-        pub fn evaluate(_: @This(), index: usize, current: []const Transformer) error{}!Transformer {
-            const retire = Transformer.lift(.retire);
-            const read = Transformer.lift(.use_current);
-            // f = identity | retire ; g
-            // g = read ; f
-            return if (index == 0)
-                Transformer.identity().join(retire.then(current[1]))
-            else
-                read.then(current[0]);
-        }
-    };
-    const a = std.testing.allocator;
-    var callers: [2]std.ArrayList(usize) = @splat(.empty);
-    defer for (&callers) |*list| list.deinit(a);
-    try callers[0].append(a, 1);
-    try callers[1].append(a, 0);
-    var result: [2]Transformer = undefined;
-    const evaluator: Evaluator = .{};
-    try @import("recursive_transformer.zig").solveWorklist(&callers, result[0..], a, .{}, evaluator);
-    for (result, 0..) |summary, index|
-        try std.testing.expectEqualDeep(summary, try evaluator.evaluate(index, &result));
+    const retire = Transformer.lift(.retire);
+    const read = Transformer.lift(.use_current);
+    var result: [2]Transformer = .{ .{}, .{} };
+    while (true) {
+        const next = [2]Transformer{
+            Transformer.identity().join(retire.then(result[1])),
+            read.then(result[0]),
+        };
+        if (std.meta.eql(result, next)) break;
+        result = next;
+    }
 
     // A direct return from f preserves the input. Every recursive path
     // through f retires the observation before g reads it.
