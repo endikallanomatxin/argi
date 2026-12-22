@@ -5082,7 +5082,7 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
 test "compositional array growth returns replacement backing through a borrowed owner" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
-    const source =
+    const setup =
         \\append := (
         \\    .destination: $&DynamicArray#(UIntNative),
         \\    .count: UIntNative,
@@ -5104,10 +5104,16 @@ test "compositional array growth returns replacement backing through a borrowed 
         \\    match attempt {
         \\        ..error _ { abort }
         \\        ..ok ~owner {
+        \\
+    ;
+    const growth =
         \\            match append(.destination = $&owner, .count = 32, .allocator = allocator) {
         \\                ..error _ { abort }
         \\                ..ok _ {}
         \\            }
+        \\
+    ;
+    const source = setup ++ growth ++
         \\            i :: UIntNative = 32
         \\            count ::= length(.self = &owner)
         \\            if count != 32 { abort }
@@ -5126,6 +5132,49 @@ test "compositional array growth returns replacement backing through a borrowed 
         .name = "array_grow_through_parameter",
         .files = &.{.{ .path = "main.rg", .code = source }},
     }, .{}));
+
+    // Both reads select index zero. Only the observation made after
+    // returning from the loop belongs to the replacement backing.
+    const save = setup ++
+        \\            match push($&owner, .value = 1, .allocator = allocator) {
+        \\                ..error _ { abort }
+        \\                ..ok _ {}
+        \\            }
+        \\            match get_reference(&owner, .index = 0) {
+        \\                ..error _ { abort }
+        \\                ..ok saved {
+        \\
+    ;
+    const refresh =
+        \\                    match get_reference(&owner, .index = 0) {
+        \\                        ..error _ { abort }
+        \\                        ..ok fresh {
+        \\
+    ;
+    const finish =
+        \\                        }
+        \\                    }
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const saved = refresh ++ "if saved& != 1 { abort }\n" ++ finish;
+    const fresh = refresh ++ "if fresh& != 1 { abort }\n" ++ finish;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "array_grow_through_parameter_unchanged",
+        .files = &.{.{ .path = "main.rg", .code = save ++ saved }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "array_grow_through_parameter_refresh",
+        .files = &.{.{ .path = "main.rg", .code = save ++ growth ++ fresh }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "array_grow_through_parameter_stale",
+        .files = &.{.{ .path = "main.rg", .code = save ++ growth ++ saved }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "saved& != 1", .exact = true },
+    });
 }
 
 test "compositional array growth transfers backing through repeated calls and preserves all elements" {
