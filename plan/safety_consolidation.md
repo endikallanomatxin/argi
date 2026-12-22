@@ -25,12 +25,11 @@ overlap and opaque element identity remain open.
 The matrix has five object builds, three intended rejections and 21
 blockers. All 13 System cases reach the native network initialization
 boundary. The independent projected_init case also ran natively on Linux.
-Borrowing immediate fields of a copyable result record across calls
-materializes private lexical places. Every field must be occupied on
-normal return. A stored observation written into a detached result
-takes its backing validity from the selected storage at call exit.
-Tests destroy one referent and distinguish sibling reads, stale reads
-and incomplete publication.
+Borrowing a subtree of a copyable result record across a call
+materializes a private lexical place. A stored observation written
+into a detached result takes its backing validity from the selected
+storage at call exit. Tests destroy one referent and distinguish
+sibling reads, stale reads and incomplete publication.
 
 The three stream initializers and process argument acquisition ran
 natively on Linux. Startup queries retain FFI obligations. Their audited
@@ -44,11 +43,16 @@ source paths relative to the selected destination subtree. The projected
 result controls alternate direct and call-mediated writes in both orders
 and check that the last write determines the observed referent.
 
-The current place partition stops at immediate result fields. A deeper
-write cannot establish occupancy of its entire parent. Generalizing that
-partition requires tracking complete child coverage and preserving each
-independent child version through whole-value writes, including when a
-field carries custody or is addressed through opaque storage.
+Each separately addressable subtree has one storage version. The other
+leaves of these reference-bearing records need only an occupancy bit.
+A write to a parent commits its descendants. Reading a subtree checks
+the covered positions at the load, even if a subsequent write would
+make the eventual return complete. This includes passing a value to an
+unused parameter and copying a reference without dereferencing it.
+Normal publication checks the entire result. These controls cover
+direct and call-mediated construction. Simultaneous exposure of a
+parent and a descendant still requires an overlap relation. Giving
+them independent lexical identities would falsely prove separation.
 
 At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`

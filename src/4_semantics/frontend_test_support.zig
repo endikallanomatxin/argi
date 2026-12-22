@@ -4681,7 +4681,7 @@ test "production compositional safety publishes individually written record fiel
     _ = try environment.check(.{
         .name = "record_result_field_missing_on_one_branch",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    if number < 0 { result.inner.number = number }\n" ++ suffix }},
-        .diagnostic = .{ .message = "cannot prove that a local value is initialized" },
+        .diagnostic = .{ .message = "cannot return a partially initialized result" },
     });
 }
 
@@ -7234,6 +7234,57 @@ test "compositional projected result storage requires every sibling and preserve
     _ = try environment.check(.{
         .name = "projected_missing",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ caller ++ right }},
-        .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        .diagnostic = .{ .message = "cannot return a partially initialized result" },
+    });
+}
+
+test "compositional nested results check each load before later construction" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.view: &Int32, .plain: Int32)
+        \\Row := (.a: Cell, .b: Cell)
+        \\Envelope := (.row: Row, .tail: Cell)
+        \\discard := (.value: Cell) -> () {}
+        \\put := (.destination: $&Cell, .value: &Int32) -> () {
+        \\    destination&= (.view = value, .plain = 10)
+        \\}
+        \\make := (.a: &Int32, .b: &Int32) -> (.result: Envelope) {
+    ;
+    const suffix =
+        \\    result.tail = Cell(a, 10)
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x :: Int32 = 1
+        \\    y :: Int32 = 2
+        \\    pair ::= make(&x, &y)
+        \\    if pair.row.a.view& != 1 { abort }
+        \\    if pair.tail.view& != 1 { abort }
+        \\    status_code = pair.row.b.view& + pair.row.b.plain
+        \\}
+    ;
+    const left = "\nput($&result.row.a, a)\n";
+    const called = left ++ "put($&result.row.b, b)\n";
+    const direct = "\nresult.row = Row(Cell(a, 10), Cell(b, 10))\n";
+    const mixed = "\nresult.row = Row(Cell(a, 10), Cell(a, 11))\nput($&result.row.b, b)\n";
+    inline for (.{ called, direct, mixed }, 0..) |stores, i| {
+        try std.testing.expectEqual(@as(i128, 12), try environment.execute(.{
+            .name = std.fmt.comptimePrint("nested_complete_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ stores ++ "discard(result.row.b)\n" ++ suffix }},
+        }, .{}));
+    }
+    inline for (.{ "\ndiscard(result.row.b)", "\nresult.tail = Cell(result.row.b.view, 11)", "\nif result.row.b.plain == 0 { abort }" }, 0..) |load, i| {
+        inline for (.{ called, direct }, 0..) |stores, j| {
+            _ = try environment.check(.{
+                .name = std.fmt.comptimePrint("nested_early_{d}_{d}", .{ i, j }),
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ load ++ stores ++ suffix }},
+                .diagnostic = .{ .message = "cannot read an uninitialized value" },
+            });
+        }
+    }
+    _ = try environment.check(.{
+        .name = "nested_incomplete",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ left ++ "result.row.b.view = b\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot return a partially initialized result" },
     });
 }
