@@ -42,6 +42,8 @@ probe() {
 p=plan/safety_repros
 t=tests/feature_tests
 expired='reference requires live backing storage|reference observes an expired storage generation'
+probe "$t/types/432_acquisition_receipt_loop"
+probe "$t/types/433X_acquisition_receipt_stale" 'second ::= forward' "$expired"
 for name in projected_init decision_outcome decision_custody allocation_outcome_forwarding array_view_live array_loop_heap array_view_failed_growth array_view_two_allocators array_owner_custody dynamic_array_straight dynamic_array_reserved dynamic_array_growth string_straight string_growth array_owned_strings_straight array_owned_strings array_owned_strings_loop_refreshed; do
     probe "$p/$name"
 done

@@ -61,6 +61,19 @@ pub const Environment = struct {
         self.* = undefined;
     }
 
+    /// Install a test-only declaration in this environment's private core.
+    /// The source and its replacement have the same owning allocator.
+    fn extendCore(self: *Environment, suffix: []const u8, extra: []const u8) !void {
+        for (self.core.items) |*file| {
+            if (!std.mem.endsWith(u8, file.path, suffix)) continue;
+            const source = try std.mem.concat(self.allocator, u8, &.{ file.code, "\n", extra });
+            self.allocator.free(file.code);
+            file.code = source;
+            return;
+        }
+        return error.MissingCoreSource;
+    }
+
     pub fn check(self: *Environment, case: Case) !Stats {
         return self.checkWithExecution(case, null);
     }
@@ -637,10 +650,6 @@ test "compositional publication retains exactly the storage reachable through th
     inline for (.{ "first", "second", "both" }) |kept| {
         var environment = try Environment.init(allocator, std.testing.io);
         defer environment.deinit();
-        const file = for (environment.core.items) |*candidate| {
-            if (std.mem.endsWith(u8, candidate.path, "/heap_allocation/AcquiredStorage.rg")) break candidate;
-        } else return error.MissingCoreAcquiredStorage;
-        const original = file.code;
         const both = comptime std.mem.eql(u8, kept, "both");
         const local = if (comptime std.mem.eql(u8, kept, "first")) "second" else "first";
         const export_owner = if (both)
@@ -670,10 +679,7 @@ test "compositional publication retains exactly the storage reachable through th
             \\    if twice { _retire_storage(.storage = lease.other) }
             \\}
         ;
-        const extended = try std.mem.concat(allocator, u8, &.{ original, "\n", source });
-        defer allocator.free(extended);
-        file.code = extended;
-        defer file.code = original;
+        try environment.extendCore("/heap_allocation/AcquiredStorage.rg", source);
         inline for (.{ "false", "true" }) |twice| {
             _ = try environment.check(.{
                 .name = "export_" ++ kept ++ "_" ++ twice,
@@ -689,6 +695,86 @@ test "compositional publication retains exactly the storage reachable through th
                     null,
             });
         }
+    }
+}
+
+test "compositional receipt transfer follows the selected owner through results and calls" {
+    const allocator = std.testing.allocator;
+    inline for (.{ "~owner", "~view&", "~[$&owner]&", "test_forward_receipt(.value = ~owner)" }, 0..) |move, index| {
+        var environment = try Environment.init(allocator, std.testing.io);
+        defer environment.deinit();
+        const source = (
+            \\test_forward_receipt := (.value: AcquiredStorage) -> (.result: AcquiredStorage) {
+            \\    result = ~value
+            \\}
+            \\test_move_receipt := (.ffi: $&ForeignFunctionInterface) -> (.result: AcquiredStorage) {
+            \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+            \\    if address == 0 { abort }
+            \\    owner :: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8)
+            \\    view ::= $&owner
+            \\    result =
+        ) ++ move ++ "\n}\n" ++
+            \\test_use_receipt := (.ffi: $&ForeignFunctionInterface, .root: &Any, .twice: Bool) -> () {
+            \\    selected ::= test_move_receipt(.ffi = ffi)
+            \\    _require_storage_capability(.address = selected._receipt.address)
+            \\    trusted_establish_inherited_storage(.address = selected._receipt.address, .root = root)
+            \\    if twice { _require_storage_capability(.address = selected._receipt.address) }
+            \\}
+        ;
+        try environment.extendCore("/heap_allocation/AcquiredStorage.rg", source);
+        inline for (.{ "false", "true" }) |twice| {
+            _ = try environment.check(.{
+                .name = std.fmt.comptimePrint("transfer_receipt_{d}_{s}", .{ index, twice }),
+                .files = &.{.{ .path = "main.rg", .code = (
+                    \\main := () -> () {
+                    \\    ffi ::= ForeignFunctionInterface()
+                    \\    parent: UInt8 = 0
+                    \\    test_use_receipt(.ffi = $&ffi, .root = erase_reference#(UInt8)(.base = &parent).reference, .twice =
+                ) ++ twice ++ ")\n}" }},
+                .diagnostic = if (comptime std.mem.eql(u8, twice, "true"))
+                    .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "_require_storage_capability(.address = selected._receipt.address) }" }
+                else
+                    null,
+            });
+        }
+    }
+}
+
+test "compositional receipt authority stays attached to the issued address" {
+    const allocator = std.testing.allocator;
+    inline for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "    owner._receipt.address = 123", "owner._receipt.address = 123" },
+        .{ "    tamper_owner(.item = $&owner)", "item&._receipt.address = 123" },
+        .{ "    forward(.item = $&owner)", "item&._receipt.address = 123" },
+        .{ "    resize(.item = $&owner)", null },
+    }, 0..) |edit, index| {
+        var environment = try Environment.init(allocator, std.testing.io);
+        defer environment.deinit();
+        const source = (
+            \\resize := (.item: $&AcquiredStorage) -> () { item&._size = 4 }
+            \\forward := (.item: $&AcquiredStorage) -> () { tamper_owner(.item = item) }
+            \\tamper_owner := (.item: $&AcquiredStorage) -> () { item&._receipt.address = 123 }
+            \\test_rewrite := (.ffi: $&ForeignFunctionInterface) -> () {
+            \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+            \\    if address == 0 { return }
+            \\    owner :: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8)
+            \\
+        ) ++ edit[0] ++ "\n" ++
+            \\    _require_storage_capability(.address = owner._receipt.address)
+            \\    abort
+            \\}
+        ;
+        try environment.extendCore("/heap_allocation/AcquiredStorage.rg", source);
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("rewrite_receipt_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code =
+            \\main := () -> () {
+            \\    ffi ::= ForeignFunctionInterface()
+            \\    test_rewrite(.ffi = $&ffi)
+            \\}
+            }},
+            .diagnostic = if (comptime edit[1] != null) .{ .origin = .bundled_core, .message = "cannot overwrite an outstanding receipt", .marker = edit[1] } else null,
+        });
     }
 }
 
@@ -870,7 +956,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    address :: UIntNative
         \\    address = _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { result = ..error(.reason = ..out_of_memory); return }
-        \\    local: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
+        \\    local: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8)
         \\    result = ..ok ~local
         \\}
         \\test_unpack_acquisition := (.ffi: $&ForeignFunctionInterface) -> () {
@@ -880,7 +966,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\        ..error _ { return }
         \\        ..ok ~owner {
         \\            moved ::= ~owner
-        \\            _require_storage_capability(.address = moved._address)
+        \\            _require_storage_capability(.address = moved._receipt.address)
         \\            abort
         \\        }
         \\    }
@@ -888,16 +974,16 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\test_reuse_transferred_receipt := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
-        \\    owner: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
-        \\    _require_storage_capability(.address = owner._address)
+        \\    owner: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8)
+        \\    _require_storage_capability(.address = owner._receipt.address)
         \\    _require_storage_capability(.address = address) -- The receipt was moved into owner.
         \\    abort
         \\}
         \\test_duplicate_pack := (.ffi: $&ForeignFunctionInterface) -> () {
         \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
         \\    if address == 0 { return }
-        \\    first: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8)
-        \\    second: AcquiredStorage = (._address = address, ._size = 8, ._alignment = 8) -- Duplicate pack.
+        \\    first: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8)
+        \\    second: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8) -- Duplicate pack.
         \\    abort
         \\}
         \\test_overwrite_receipt := (.ffi: $&ForeignFunctionInterface) -> () {
@@ -1216,7 +1302,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_duplicate_pack(.ffi = $&ffi)
         \\}
         }},
-        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "(._address = address, ._size = 8, ._alignment = 8) -- Duplicate pack." },
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "(._receipt = (.address = address), ._size = 8, ._alignment = 8) -- Duplicate pack." },
     });
     _ = try environment.check(.{
         .name = "overwrite_live_receipt",

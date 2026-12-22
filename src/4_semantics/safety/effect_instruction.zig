@@ -51,6 +51,10 @@ pub const Property = struct {
             };
         }
 
+        pub fn isValueProperty(self: Kind) bool {
+            return self == .value_custody or self == .value_generation or self == .value_occupied or self.isReceipt();
+        }
+
         pub fn isReceipt(self: Kind) bool {
             return self == .acquisition_receipt or self == .execution_receipt;
         }

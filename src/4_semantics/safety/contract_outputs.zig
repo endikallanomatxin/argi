@@ -37,7 +37,7 @@ const Builder = struct {
         // Execution obligations are value receipts, not the entire lifetime
         // envelope of a request (which may also borrow a transient byte buffer).
         // Only receipt leaves receive their identities through type erasure.
-        if (types.isExecutionReceiptType(self.graph, ty))
+        if (types.receiptKind(self.graph, ty) == .execution)
             result.input_execution_receipts = allowed.execution_transfers;
         if (allowed.ownership_transfers.len != 0) return result;
         const semantic = self.graph.semanticType(ty);

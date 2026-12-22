@@ -210,8 +210,9 @@ pub const FunctionFlags = packed struct(u32) {
     is_comptime_host_entry: bool = false,
     is_isolated_callback: bool = false,
     is_audited_isolated_import: bool = false,
-    reserved: u15 = 0,
+    reserved: u14 = 0,
     // Trusted metadata identities retain ordinary function-body safety.
+    is_acquisition_discard: bool = false,
     is_source_location_id: bool = false,
     is_source_location_resolver: bool = false,
 

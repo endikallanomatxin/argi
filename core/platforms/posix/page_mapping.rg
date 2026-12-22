@@ -105,7 +105,7 @@
             result = ..error(.reason = ..out_of_memory)
             return
         }
-        result = ..ok(._address = address, ._size = length, ._alignment = alignment)
+        result = ..ok(._receipt = (.address = address), ._size = length, ._alignment = alignment)
     }
 
     _memory_release_aligned := (

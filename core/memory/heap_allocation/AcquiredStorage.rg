@@ -2,17 +2,15 @@
 -- temporal owner. Moving the receipt transfers its authorization; establishment
 -- consumes it before references to the acquired bytes can escape.
 AcquiredStorage := (
-    ._address   : UIntNative
+    ._receipt   : _AcquisitionReceipt
     ._size      : UIntNative
     ._alignment : UIntNative
 )
 
--- The receipt owns establishment authority, not physical cleanup. Dropping it
--- requires explicit move semantics and does not release the acquired bytes;
--- the low-level caller must establish an owner or arrange trusted cleanup.
+-- Keep explicit disposal available to low-level callers. The acquisition
+-- grant expires with this owner. Physical release remains their responsibility.
 implement Deinit#(AcquiredStorage) (
-    .deinit = (.self: $&AcquiredStorage) -> () {
-    }
+    .deinit = (.self: $&AcquiredStorage) -> () {}
 )
 
 -- This attaches acquired bytes to an existing temporal domain. The caller
@@ -20,11 +18,11 @@ implement Deinit#(AcquiredStorage) (
 establish_inherited_storage := (.storage: AcquiredStorage, .root: &Any) -> (
     .raw : RawPointer#(.t: UInt8)
 ) {
-    raw = trusted_establish_inherited_storage(.address = storage._address, .root = root).raw
+    raw = trusted_establish_inherited_storage(.address = storage._receipt.address, .root = root).raw
 }
 
 acquired_storage_address := (.storage: &AcquiredStorage) -> (.address: UIntNative) {
-    address = storage&._address
+    address = storage&._receipt.address
 }
 
 acquired_storage_size := (.storage: &AcquiredStorage) -> (.size: UIntNative) {
@@ -72,7 +70,7 @@ acquire_heap_storage := (
 
     if address + physical_size < address { abort }
 
-    result = ..ok(._address = address, ._size = size, ._alignment = alignment)
+    result = ..ok(._receipt = (.address = address), ._size = size, ._alignment = alignment)
 }
 
 -- This operation initializes only the newly acquired physical block. Its

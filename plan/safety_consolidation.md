@@ -5,15 +5,17 @@
 
 ## Cross-boundary evidence
 
-The [matrix](safety_repros/check.sh) at `e849a63e6` has 29 programs.
-Debug object emission on Linux with one frontend worker gave six builds,
-four intended rejections and 19 unsupported programs. Thirteen share
+The [matrix](safety_repros/check.sh) has 31 programs after adding the
+acquisition controls. Debug object emission on Linux with one frontend
+worker gave seven builds, five intended rejections and 19 unsupported
+programs. Thirteen share
 one System dependency. A blocked negative supplies no evidence of detection.
 An object build alone cannot establish that cleanup runs correctly.
 
 | Boundary | Programs | First result |
 | --- | --- | --- |
 | Structural values | projected_init | Built |
+| Acquisition | types 432 and 433X | Repeated acquisition through an owner and helper built, second move through the saved reference rejected |
 | Backing lifetime | array_loop_heap, array_view_live, array_view_failed_growth, array_view_stale | Three built, stale view rejected at the saved read |
 | Hidden owner | array_owner_custody | Opaque transfer in MaybeUninit |
 | Erasure | array_view_two_allocators, polymorphism 173 | Dispatch blocked, relocation built |
@@ -562,13 +564,17 @@ to any payload with custody or retained dependencies.
 * Keep the acquisition success test tied to the native provider's failure
   sentinel. The receipt belongs to that acquisition. An integer comparison
   on an unrelated address cannot authorize establishment.
-  The native producer seeds a private receipt leaf at the address slot.
-  Packing, forwarding and extraction follow structural paths. Acquisition
-  and execution receipts share operand resolution and linear moves, while
-  their issuance and discharge remain distinct. The deferred acquisition
-  test rejects packing one address into a second owner even before abort.
-  This finite worklist discovers paths in by-value types only. It does
-  not bound the number of owners retained in an opaque region.
+  The native producer seeds a private receipt at the address slot.
+  A [typed carrier](../core/memory/acquisition_receipt.rg) gives ordinary
+  value transport the position of the grant through packing, extraction,
+  helpers, moves and cleanup. The acquisition receipt reuses the address
+  word. Its destructor permits discarding the grant without freeing storage.
+  Execution receipts use the same layout traversal and linear transfer
+  with their own issuance and completion rules. Tests reject packing one
+  address twice and overwriting a live grant directly or through a helper.
+  They accept rewriting a sibling and forwarding through a function with
+  no knowledge of the producer. This covers named owners. A population
+  of owners retained in opaque storage still needs a coverage argument.
 * Trust opaque traversal locally for the selected slot's occupancy and
   separation. The active transfer path covers plain payloads. Extending it
   to owners requires preserving their obligations across partial transfers

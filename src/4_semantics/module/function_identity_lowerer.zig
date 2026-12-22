@@ -20,6 +20,7 @@ pub fn lower(
         if (file.is_bundled_core) if (registry.findBundled(graph.text(declaration.name), file.path)) |spec| {
             semantic.safety_primitive = spec.primitive;
             semantic.acquisition_failure = spec.acquisition_failure;
+            semantic.flags.is_acquisition_discard = spec.flags.is_acquisition_discard;
             semantic.flags.is_source_location_id = spec.flags.is_source_location_id;
             semantic.flags.is_source_location_resolver = spec.flags.is_source_location_resolver;
         };
@@ -111,16 +112,20 @@ fn validatePrimitiveDeclaration(
     return error.PrimitiveContractMismatch;
 }
 
-test "source metadata identities require canonical trusted declarations" {
+test "source and acquisition metadata require canonical trusted declarations" {
     const source =
+        "_AcquisitionReceipt := (.address: UIntNative)\n" ++
+        "_discard_acquisition := (.self: $&_AcquisitionReceipt) -> () {}\n" ++
         "SourceLocationId := (.value: UInt32)\n" ++
         "SourceLocation := (.line: UIntNative)\n" ++
         "error_location_id := () -> (.location: SourceLocationId)  { location = (.value = 0) }\n" ++
         "source_location := (.id: SourceLocationId) -> (.location: SourceLocation)  { location = (.line = 42) }\n";
-    const cases = [_]struct { path: []const u8, trusted: bool, selected: bool }{
-        .{ .path = "core/errors/source_location.rg", .trusted = true, .selected = true },
-        .{ .path = "core/errors/other.rg", .trusted = true, .selected = false },
-        .{ .path = "core/errors/source_location.rg", .trusted = false, .selected = false },
+    const cases = [_]struct { path: []const u8, trusted: bool, location: bool = false, acquisition: bool = false }{
+        .{ .path = "core/errors/source_location.rg", .trusted = true, .location = true },
+        .{ .path = "core/memory/acquisition_receipt.rg", .trusted = true, .acquisition = true },
+        .{ .path = "core/errors/other.rg", .trusted = true },
+        .{ .path = "core/errors/source_location.rg", .trusted = false },
+        .{ .path = "core/memory/acquisition_receipt.rg", .trusted = false },
     };
     for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -140,12 +145,15 @@ test "source metadata identities require canonical trusted declarations" {
         defer built.graph.deinit(a);
         var location_id = false;
         var resolver = false;
+        var acquisition = false;
         for (built.graph.functions.items) |semantic| {
+            acquisition = acquisition or semantic.flags.is_acquisition_discard;
             location_id = location_id or semantic.flags.is_source_location_id;
             resolver = resolver or semantic.flags.is_source_location_resolver;
             try std.testing.expectEqual(.none, semantic.safety_primitive);
         }
-        try std.testing.expectEqual(case.selected, location_id);
-        try std.testing.expectEqual(case.selected, resolver);
+        try std.testing.expectEqual(case.location, location_id);
+        try std.testing.expectEqual(case.location, resolver);
+        try std.testing.expectEqual(case.acquisition, acquisition);
     }
 }

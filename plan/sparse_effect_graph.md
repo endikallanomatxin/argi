@@ -373,6 +373,23 @@ transporting inactive fields without manufacturing an owner. Plain copy
 rejects linear properties. Moving occupancy, retiring generations and
 consuming a token in a destructor remain separate effects.
 
+The nominal carrier describes a position that can hold permission.
+Its declaration alone cannot grant permission. The bundled boundary
+identifies that position by the type in its checked signature. Packing
+an acquisition moves the grant from the successful producer's address
+into the carrier's address word. A helper can forward this owner without
+ever requesting access to the bytes. A projection through a borrow must
+protect the same word against replacement while the grant is live.
+Writing a sibling such as the visible extent leaves the grant alone.
+An ordinary integer or a field that happens to contain an address has
+no such position. A raw address parameter at a low-level boundary may
+require an existing grant from its caller.
+
+An unspent acquisition permits explicit disposal. It authorizes no
+further establishment after disposal. The physical storage policy belongs
+to the library. A pending execution still requires certified completion
+even when the carrier is destroyed.
+
 Fresh custody requires vacancy just like a move. An inactive constructor
 leaf must also leave a vacant slot rather than clear a surviving owner.
 A callee constructs results in private storage. On normal return, check

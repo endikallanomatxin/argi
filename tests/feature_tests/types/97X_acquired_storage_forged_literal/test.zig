@@ -4,5 +4,5 @@ const expectFrontendFailure = support.expectFrontendFailure;
 pub const isolation: support.Isolation = .fixture;
 
 test "feature_tests/types/97X_acquired_storage_forged_literal" {
-    try expectFrontendFailure("tests/feature_tests/types/97X_acquired_storage_forged_literal", "field '_address' is private to its module");
+    try expectFrontendFailure("tests/feature_tests/types/97X_acquired_storage_forged_literal", "field '_receipt' is private to its module");
 }

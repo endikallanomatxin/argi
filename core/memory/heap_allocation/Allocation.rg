@@ -100,7 +100,7 @@ establish_allocation := (
     ).reference
 ) -> (.allocation: Allocation) {
     data ::= _establish_storage(
-        .address = storage._address, .extent = storage._size,
+        .address = storage._receipt.address, .extent = storage._size,
         .size = size, .alignment = alignment, .root = anchor
     ).raw
     allocation = _bind_storage_release(

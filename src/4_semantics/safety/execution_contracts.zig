@@ -31,7 +31,7 @@ fn selectedType(graph: *const graph_mod.GlobalSemanticGraph, function: graph_mod
 
 fn appendLeaves(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, ty: graph_mod.GlobalTypeId, path: facts.InputPath, leaves: *std.ArrayList(facts.InputPath), depth: usize) anyerror!void {
     if (depth > 128) return error.ExecutionTransferHasNoReceipt;
-    if (types.isExecutionReceiptType(graph, ty)) {
+    if (types.receiptKind(graph, ty) == .execution) {
         try leaves.append(allocator, path);
         return;
     }
@@ -111,7 +111,7 @@ pub fn normalize(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSem
 
 fn canContainReceipt(graph: *const graph_mod.GlobalSemanticGraph, ty: graph_mod.GlobalTypeId, depth: usize) bool {
     if (depth > 128) return true;
-    if (types.isExecutionReceiptType(graph, ty)) return true;
+    if (types.receiptKind(graph, ty) == .execution) return true;
     const semantic = graph.resolvedSemanticType(ty) orelse return true;
     if (semantic == .pointer) return canContainReceipt(graph, semantic.pointer.child, depth + 1);
     if (types.arrayElement(graph, ty)) |element| return canContainReceipt(graph, element, depth + 1);

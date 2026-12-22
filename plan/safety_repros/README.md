@@ -27,7 +27,7 @@ a syntax update before the checker can see its original semantics.
 | Distinct allocator implementations | `array_view_two_allocators` constructs with CAllocator and requests growth from a rejecting provider | A dispatch limitation blocks this positive control. Never accept by assuming all allocators share one receiver layout. |
 | Owned elements | `array_owned_strings_straight`, `array_owned_strings`, `array_owned_strings_loop_refreshed` | `array_owned_strings_stale` and `array_owned_strings_loop_saved` retain old observations |
 | String | `string_straight`, `string_growth` | `string_stale` uses an expired borrow |
-| Allocation outcomes | `allocation_outcome_forwarding` preserves success and failure through wrappers | Add a negative for duplicated or forged authority when integrating |
+| Acquisition and forwarding | types 432 repeatedly acquires, moves through an observation, forwards and establishes storage. `allocation_outcome_forwarding` exercises the System entry. | types 433X reuses the saved observation after establishment |
 | Control and ownership | `decision_outcome`, `decision_custody` | `decision_custody_stale` consumes through an alias saved before replacement |
 
 The System controls share an entry dependency. The independent

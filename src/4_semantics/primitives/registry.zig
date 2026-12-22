@@ -35,6 +35,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .execution_input, .path = "core/memory/execution_access.rg", .name = "_execution_input", .signatures = &.{"#(.t: Type)(.invocation: _ExecutionInvocation, .anchor: &Any) -> (.reference: $&t)"} },
     .{ .primitive = .prepare_storage_metadata, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_prepare_storage_metadata", .signatures = &.{"#(.t: Type)(.window: _StorageWindow) -> (.state: UIntNative)"} },
     .{ .primitive = .allocation_metadata_layout, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_allocation_metadata_layout", .signatures = &.{"#(.t: Type)() -> (.layout: _AllocationMetadataLayout)"} },
+    .{ .flags = .{ .is_acquisition_discard = true }, .path = "core/memory/acquisition_receipt.rg", .name = "_discard_acquisition", .signatures = &.{"(.self: $&_AcquisitionReceipt) -> ()"} },
     .{ .flags = .{ .is_source_location_id = true }, .path = "core/errors/source_location.rg", .name = "error_location_id", .signatures = &.{"() -> (.location: SourceLocationId)"} },
     .{ .flags = .{ .is_source_location_resolver = true }, .path = "core/errors/source_location.rg", .name = "source_location", .signatures = &.{"(.id: SourceLocationId) -> (.location: SourceLocation)"} },
     .{ .primitive = .float_math, .path = "core/numbers/math.rg", .name = "_float_math", .signatures = &.{"#(.t: Type: Float)(.operation: UInt32, .left: t, .right: t) -> (.result: t)"} },

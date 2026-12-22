@@ -21,7 +21,7 @@
                 return
             }
         }
-        result = ..ok(._address = address, ._size = length, ._alignment = alignment)
+        result = ..ok(._receipt = (.address = address), ._size = length, ._alignment = alignment)
     }
 
     -- Callers hold custody of the reservation, including the private header
