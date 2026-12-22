@@ -7218,17 +7218,19 @@ test "compositional projected result storage requires every sibling and preserve
         \\    pair ::= make(&x, &y)
         \\    deinit($&x)
     ;
-    const complete = prefix ++ "\nput($&result.right, b)\n" ++ caller;
     const right = "\nstatus_code = pair.right.view&.value\n}";
-    try std.testing.expectEqual(@as(i128, 13), try environment.execute(.{
-        .name = "projected_live",
-        .files = &.{.{ .path = "main.rg", .code = complete ++ right }},
-    }, .{}));
-    _ = try environment.check(.{
-        .name = "projected_stale",
-        .files = &.{.{ .path = "main.rg", .code = complete ++ "\nstatus_code = pair.left.view&.value\n}" }},
-        .diagnostic = .{ .message = "reference observes an expired storage generation" },
-    });
+    inline for (.{ "put($&result.right, b)", "result.right = Cell(b)", "result.right = Cell(a)\nput($&result.right, b)", "put($&result.right, a)\nresult.right = Cell(b)" }, 0..) |store, index| {
+        const complete = prefix ++ "\n" ++ store ++ "\n" ++ caller;
+        try std.testing.expectEqual(@as(i128, 13), try environment.execute(.{
+            .name = std.fmt.comptimePrint("projected_live_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = complete ++ right }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("projected_stale_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = complete ++ "\nstatus_code = pair.left.view&.value\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
     _ = try environment.check(.{
         .name = "projected_missing",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ caller ++ right }},

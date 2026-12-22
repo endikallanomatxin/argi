@@ -38,11 +38,17 @@ empty footprint covers Argi memory only. Windows can configure the
 console or prepare a process-wide argument cache. Neither operation
 establishes isolation or grants reference validity to an integer address.
 
-Unify direct field stores and call-mediated writes on the same place
-versions next. Mixed construction can still fail when an ordinary
-assignment only updates the value ports. Whole-record replacement,
-nested paths and opaque element access must preserve the same distinction
-between a place's occupancy and its contents' temporal dependencies.
+A direct store into a materialized result field and an indirect store
+now use the same storage write operation. Structural transfer resolves
+source paths relative to the selected destination subtree. The projected
+result controls alternate direct and call-mediated writes in both orders
+and check that the last write determines the observed referent.
+
+The current place partition stops at immediate result fields. A deeper
+write cannot establish occupancy of its entire parent. Generalizing that
+partition requires tracking complete child coverage and preserving each
+independent child version through whole-value writes, including when a
+field carries custody or is addressed through opaque storage.
 
 At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`
