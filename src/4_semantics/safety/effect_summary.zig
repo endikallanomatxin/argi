@@ -2699,6 +2699,27 @@ pub const EffectSummary = struct {
         origin: Id,
         snapshot: Id,
 
+        // Presence is independent of temporal validity and authority. Keep
+        // the decision on which a copy disappeared as an ordered obligation.
+        const Presence = struct {
+            fn descend(_: @This(), node: Node) bool {
+                return node == .select;
+            }
+
+            fn map(_: @This(), _: *Builder, _: std.mem.Allocator, node: Node) !Id {
+                return if (node == .absent_observation) .no else .yes;
+            }
+        };
+
+        fn requirePresent(self: *Observation, builder: *Builder, allocator: std.mem.Allocator, diagnostic: DiagnosticId, resolved: *std.AutoHashMapUnmanaged(Id, Id)) !bool {
+            const present = try mapTerms(builder, allocator, self.origin, Presence{}, resolved);
+            resolved.clearRetainingCapacity();
+            if (!try builder.recordCheck(allocator, .{ .operand = present, .expected = true, .origin = diagnostic })) return false;
+            self.origin = builder.followKnownDecision(self.origin);
+            self.snapshot = builder.followKnownDecision(self.snapshot);
+            return true;
+        }
+
         fn parts(self: Observation, builder: *const Builder, comptime kind: std.meta.Tag(Node)) ![2]Observation {
             const origins = builder.effect.nodes.items[@intFromEnum(self.origin)];
             const snapshots = builder.effect.nodes.items[@intFromEnum(self.snapshot)];
@@ -2838,10 +2859,8 @@ pub const EffectSummary = struct {
                 .snapshot = versions.at(coordinates.get(validation.generation) orelse return error.InvalidInterface),
             };
             if (slot) |transfer| {
-                if (builder.effect.nodes.items[@intFromEnum(observation.origin)] == .absent_observation) {
-                    _ = try builder.recordCheck(allocator, .{ .operand = .no, .expected = true, .origin = transfer.unavailable });
+                if (!try observation.requirePresent(&builder, allocator, transfer.unavailable, &resolved))
                     return builder.sealTerminal(allocator);
-                }
                 // Restrictions add obligations without changing the selection.
                 // A borrow grants read access only and cannot be peeled here.
                 while (builder.effect.nodes.items[@intFromEnum(observation.origin)] == .restricted) {
@@ -9910,6 +9929,7 @@ test "compositional opaque slot access retains independent snapshots and backing
         .{ .region = 4, .kind = .reference_origin },    .{ .region = 4, .kind = .generation_snapshot },
         .{ .region = 4, .kind = .backing_valid },       .{ .region = 5, .kind = .generation },
         .{ .region = 5, .kind = .generation_snapshot }, .{ .region = 5, .kind = .backing_valid },
+        .{ .region = 6, .kind = .control },
     };
     var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[1] }, .destination = 2 } } },
@@ -10013,13 +10033,38 @@ test "compositional opaque slot access retains independent snapshots and backing
     try std.testing.expect(emptied.has_normal_exit);
     for (emptied.nodes.items) |node| try std.testing.expect(node != .dependent);
 
+    // Consume on one branch, then use a saved copy after the join.
+    var arms: [2]EffectSummary = undefined;
+    var count: usize = 0;
+    defer for (arms[0..count]) |*arm| arm.deinit(a);
+    for (&arms, [_]bool{ false, true }) |*arm, early| {
+        var block: InstructionList = .{};
+        defer block.deinit(a);
+        try block.emit(a, ports[20], .{ .require = early });
+        var guard = try EffectSummary.publishBlock(a, &block, &ports, 0);
+        defer guard.deinit(a);
+        var branch = try aliased.then(a, &guard);
+        defer branch.deinit(a);
+        arm.* = if (early) try branch.thenAccessInstructions(a, &.{consume}) else branch.share();
+        count += 1;
+    }
+    var late = try arms[0].thenAccessInstructions(a, &.{use_saved});
+    defer late.deinit(a);
+    var twice = try arms[1].thenAccessInstructions(a, &.{use_saved});
+    defer twice.deinit(a);
+    var joined = (try EffectSummary.Closure.factorPair(a, &arms[0], &arms[1], aliased.checks.items.len)).?;
+    defer joined.deinit(a);
+    var final = try joined.thenAccessInstructions(a, &.{use_saved});
+    defer final.deinit(a);
+    for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(final.exitIsAbsentObservation(port));
+
     const backing: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const anchor: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
     const yes: EffectSummary.Value = .{ .boolean = true };
-    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3, 4, 4, 4, 5, 5, 5 };
+    const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3, 4, 4, 4, 5, 5, 5, 6 };
     var output: [ports.len]EffectSummary.Value = undefined;
     for (0..128) |bits| {
-        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes, .absent_observation, .absent_observation, yes, anchor, anchor, yes };
+        var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes, .absent_observation, .absent_observation, yes, anchor, anchor, yes, yes };
         if (bits & 1 != 0) input[7].boolean = false;
         if (bits & 2 != 0) input[6] = backing;
         if (bits & 4 != 0) input[2].boolean = false;
@@ -10031,6 +10076,12 @@ test "compositional opaque slot access retains independent snapshots and backing
             1, 3 => stale,
             else => denied,
         } };
+        for ([_]*const EffectSummary{ &late, &twice }, [_]bool{ false, true }) |path, early| {
+            input[20].boolean = early;
+            const wanted: EffectSummary.Outcome = if (early and expected == .normal) .{ .failure = @enumFromInt(3) } else expected;
+            try std.testing.expectEqualDeep(wanted, try path.executeChecked(a, &mapping, &input, &output, 1));
+            try std.testing.expectEqualDeep(wanted, try final.executeChecked(a, &mapping, &input, &output, 1));
+        }
         const bounded_expected: EffectSummary.Outcome = if (bits & 64 != 0 and bits & 3 == 0) .{ .failure = stale } else expected;
         if (bits & 64 != 0) input[18] = backing;
         try std.testing.expectEqualDeep(bounded_expected, try through_bounds.executeChecked(a, &mapping, &input, &output, 1));

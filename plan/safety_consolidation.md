@@ -518,9 +518,13 @@ Keep the copied-selector controls in the opaque transfer tests.
 Extracting through a local, a field or a chain of copies succeeds once.
 Extracting through the original and then any copy must fail at the second
 transfer. Independent selections of the same backing and anchor keep
-independent uses under
-the library's slot premise. Test equality up to renaming and removal of
-consumed selection terms. This covers one selection event. Reselecting
+independent uses under the library's slot premise. At a factored join,
+a copy consumed on just one arm carries conditional absence. Check its
+presence at the next transfer, then resolve both origin and snapshot
+under the surviving decision. Compare with consuming separately on each
+path, including earlier lifetime and authority failures. This leaves
+choices between distinct live selections unresolved. Test equality up
+to renaming and removal of consumed selection terms. This covers one selection event. Reselecting
 an empty physical slot would violate the library's occupancy promise.
 
 An empty `DynamicArray#(String)` also needs its element cleanup body
