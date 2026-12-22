@@ -5,446 +5,305 @@
 
 ## Cross-boundary evidence
 
-The [matrix](safety_repros/check.sh) has 31 programs after adding the
-acquisition controls. Debug object emission on Linux with one frontend
-worker gave seven builds, five intended rejections and 19 unsupported
-programs. Thirteen share
-one System dependency. A blocked negative supplies no evidence of detection.
-An object build alone cannot establish that cleanup runs correctly.
+**The graph is the production checker. The open question is whether one
+evaluated value can keep its identity, dependencies and obligations when
+its original place stops being visible.** A named lexical owner can now
+move through a saved observation, a call and a replacement. A hidden
+member or a submitted worker still cannot complete the same lifecycle.
 
-| Boundary | Programs | First result |
+The Linux Debug [matrix](safety_repros/check.sh) with one frontend
+worker and `--run-positives` has 31 programs. Seven returned zero and
+five failed at the intended use. Fourteen positives and five negatives
+stopped at unsupported semantics. None had an unexpected result.
+The default object-only run checks less. Neither mode substitutes for
+the release suite.
+
+| Question | Evidence | Missing proof |
 | --- | --- | --- |
-| Structural values | projected_init | Built |
-| Acquisition | types 432 and 433X | Repeated acquisition through an owner and helper built, second move through the saved reference rejected |
-| Backing lifetime | array_loop_heap, array_view_live, array_view_failed_growth, array_view_stale | Three built, stale view rejected at the saved read |
-| Hidden owner | array_owner_custody | Opaque transfer in MaybeUninit |
-| Erasure | array_view_two_allocators, polymorphism 173 | Dispatch blocked, relocation built |
-| Control and custody | decision_outcome, decision_custody, decision_custody_stale | Outcome blocked, owner loop built, old observation rejected at the saved move |
-| System | Allocation, DynamicArray and String controls including four negatives | Foreign signature or access contract in network.rg |
-| Cyclic calls | polymorphism 41 | Recursive effects unsupported |
-| Outstanding loan | concurrency 01 and 06X | Worker input in future.rg lacks a verified handoff |
-| Isolation | c_interop 141X and 143X | Rejected nonplain global storage and unknown native effects respectively |
+| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control | `decision_outcome` stops at a decision read from a call result |
+| Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
+| Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
+| Can a contract hide the implementation? | Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
+| Can authority cross an execution? | C interop 141X and 143X reject ambient global and unknown native access | Concurrency 01 and 06X both stop at the missing worker handoff in future.rg |
+| Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
+| Can the full System entry reach those operations? | Thirteen programs stop at the same network import, including four negatives | Audit the native footprint once. Repeat the independent controls even after System builds |
+
+On the original 29 programs, two outcomes changed since `2b6a8d7c0`.
+The two custody controls now reach their intended use. Types 432 and
+433X are new evidence. Report changes on the common set separately from
+new cases. Moving a first diagnostic past a shared dependency can change
+many rows without proving another safety property.
 
 ### What to change next
 
-Keep the reduced graph. Concentrate work on **which value crosses a
-boundary and what the continuation still owes**. The first implementation
-test is the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries).
-A direct move, a move through an observation and a forwarded call must
-agree on the selected owner, its saved observations, the vacated place and
-the destructor that can still fail. Replace independent syntax walks for
-these facts. Use the same selection when an owner enters hidden storage,
-a Virtual implementation or an execution request.
+Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries).
+Move one of two owners with distinct captures through a boundary. Retire
+one capture. Ask **which destructor can fail, and who still owes the other
+destruction**. Reverse the selection and then alias the two captures.
+Repeat on refusal and on a path with no return. A count of owners or a
+list of reachable roots cannot answer those questions.
 
-* Test a continuation that never returns alongside one that does. Checks
-  in argument evaluation, cleanup and earlier iterations still matter.
-  A nonreturning callee must block later effects even when it has no
-  checks of its own.
-* Test rejection, acceptance and residual responsibility separately.
-  A refused reservation or start preserves the actual prefix. A successful
-  transfer leaves exactly one responsible carrier. Completion restores
-  only the matching permissions. Destruction of a selected member still
-  leaves the other members to account for.
-* Require inclusion of another iteration, including failures and surviving
-  captures, before using an abstraction on recursive calls. Scalar growth
-  on a heap exercises a loop but leaves dynamic ownership open.
-* Keep the independent probes. Fixing one System prerequisite may move
-  thirteen first diagnostics without changing any of the above proofs.
-  Compare released publications and peak live memory separately with
-  [the active frontend benchmark](../docs/compiler-performance.md).
+| Change to the same example | Acceptance condition | Shortcut ruled out |
+| --- | --- | --- |
+| Hide the local name behind a call | Inline and forwarded results agree on the selected value and the remaining obligation | Walking a callee's initializer to find the original binding |
+| Hide the representation | The public effect alone describes the result, retained captures and failure path | Looking up the concrete provider during dispatch |
+| Hide the number of transfers | Extracting one member leaves the others live. A further iteration adds no uncovered transition or failure | Minting an owner on extraction or equating historical membership with validity |
+| Hide the executing thread | The actual submitted packet, entry and receipt refer to the same transfer. Refusal and matching completion have different effects | Treating a signature, a receipt or a join as proof of all three |
 
-### Structural evidence
+Start with the selected value and its remainder at an ordinary boundary.
+Carry that same distinction through erasure, hidden storage and handoff
+before adding further forms of operands. If a change only advances a
+shared prerequisite, classify it as integration work. If it introduces
+another way of recovering an evaluated operand, revisit the representation.
+A safety violation observed on any path takes precedence.
 
-Indirect record writes transport stored reference leaves through the
-ordinary value transfer. Direct stores and normal call continuations
-reflect each changed projection into competing borrowed views using a
-symbolic identity test on the enclosing places. Both origin and observed
-generation follow that decision. The direct and forwarded controls read
-the new referent through an alias, reject its use after destruction and
-retain the old referent in a distinct record holding the same address.
-This covers matching paths on same-typed root borrows. General subobject
-overlap and opaque element identity remain open.
+Keep [design and deletion criteria](sparse_effect_graph.md#implementation-order-and-deletion-criteria)
+separate from release coverage. Removing old solvers reduced the repository
+size. The active `compileFlow` still plans storage, resolves operands,
+emits transfers and projects the interface. Retire those repeated routes
+as each crossing acquires a single producer. Measure live working memory
+and retained publications separately with the
+[frontend benchmark](../docs/compiler-performance.md).
 
-The independent `projected_init` and `array_loop_heap` programs ran
-natively on Linux.
-Borrowing a subtree of a copyable result record across a call
-materializes a private lexical place. A stored observation written
-into a detached result takes its backing validity from the selected
-storage at call exit. Tests destroy one referent and distinguish
-sibling reads, stale reads and incomplete publication.
+### What is already established
 
-The three stream initializers and process argument acquisition ran
-natively on Linux. Startup queries retain FFI obligations. Their audited
-empty footprint covers Argi memory only. Windows can configure the
-console or prepare a process-wide argument cache. Neither operation
-establishes isolation or grants reference validity to an integer address.
+* **Storage.** A parent write commits its descendants. A subtree read
+  checks every covered leaf even for an unused argument. Publication on
+  normal return requires the complete result. `projected_init` borrows
+  sibling result fields across calls. Simultaneous exposure of a parent
+  and a descendant still needs typed overlap.
+* **Observations.** Direct and call-mediated writes update same-typed
+  views of an enclosing record under an identity test. The origin and
+  saved generation of the new observation follow the same guard. A
+  detached copy keeps its previous referent. The tests retire alternate
+  referents to distinguish retargeting from stale reads.
+* **Selection.** `compositional cleanup follows the surviving owner`
+  covers eight combinations of direct and forwarded calls, selected
+  owner and aliased captures. The first owner is destroyed before return,
+  the second after the caller retires a capture. The storage publication
+  test independently retires either of two regions or returns both.
+  Aliasing those results must make a repeated retirement fail. Permuting
+  the ports must preserve any outstanding destruction obligation.
+* **Replacement.** With a known lexical destination the plan freezes
+  the generation before preparing the new value. The VM tests compare
+  destructor order for direct and indirect writes. Consuming the old
+  destination during preparation fails before cleanup. Only the writer
+  observes the new generation. The nested control repeats a replacement
+  in a loop and checks the surviving sibling, a saved child view and
+  expiration of the new referent independently.
+* **Erasure.** A checked Virtual transfer can forward an owner with a
+  captured observation. Rebuilding the owner with the same capture
+  violates the contract. Retiring the capture before cleanup fails at
+  the destructor. This tests conformance and a statically resolved call.
+  Dispatch using only the public effect is a separate obligation.
+* **Execution order.** An embedded block result executes once before
+  trailing cleanup. A detached result runs after the statements. The
+  `compositional sequence` tests cover both positions, empty packed
+  arguments and a failing read. Checks during argument evaluation and
+  before divergence survive even without a normal result.
+* **System startup.** The three stream initializers and process argument
+  acquisition ran natively on Linux. Their audited empty footprint covers
+  Argi memory only. Windows can configure the console or prepare a
+  process-wide argument cache. This grants neither isolation nor reference
+  validity to an integer address.
 
-A direct store into a materialized result field and an indirect store
-now use the same storage write operation. Structural transfer resolves
-source paths relative to the selected destination subtree. The projected
-result controls alternate direct and call-mediated writes in both orders
-and check that the last write determines the observed referent.
-
-Each separately addressable subtree has one storage version. The other
-leaves of these reference-bearing records need only an occupancy bit.
-A write to a parent commits its descendants. Reading a subtree checks
-the covered positions at the load, even if a subsequent write would
-make the eventual return complete. This includes passing a value to an
-unused parameter and copying a reference without dereferencing it.
-Normal publication checks the entire result. These controls cover
-direct and call-mediated construction. Simultaneous exposure of a
-parent and a descendant still requires an overlap relation. Giving
-them independent lexical identities would falsely prove separation.
-
-Argument checks also run before a nonreturning call and before an
-infinite loop. A covered backedge still publishes all reachable failures.
-The isolated entry controls check that a conditional global access
-survives that reduction. Check observable destructor counts on both
-backends separately from static acceptance.
-
-### Two owners across a call
-
-The storage publication test establishes two regions, retires either one
-or keeps both, then returns an owner through an intermediate function.
-Its two fields can denote the same live region or two independent ones.
-The caller can retire each live region once. The repeated retirement
-fails at the second use of that region. A graph control permutes the
-result interface and hides a still-owned local to check that projection
-retains the destruction obligation. This covers named storage, leaving
-an unbounded population of hidden members open.
-
-The frontend test `compositional cleanup follows the surviving owner`
-checks eight combinations of direct and forwarded calls, selected owner
-and aliased captures. Move both arguments into lexical owners. One is
-destroyed before return and the other after the caller retires p. Only
-the latter destructor can observe expiration. The result depends on the
-selected capture, even when both arguments refer to p. A consuming check
-must resolve its token after substitution whether the actual carrier is
-a lexical place or another parameter.
-
-`decision_custody` also ran natively on Linux. For a known lexical
-destination the replacement plan freezes the selected generation before
-preparing the new value. The VM tests compare destructor order and the
-captured arguments after direct and indirect writes. Consuming the old
-destination during preparation fails before its cleanup. Only the writer
-observes the renewed generation. This leaves unknown destinations and
-overlapping projections open.
-
-The Virtual transfer test uses the same forwarding proof on an owner
-with a captured observation. A helper can preserve the owner. Rebuilding
-it with the same capture fails the contract. Retiring the capture before
-cleanup fails at the destructor. This checks descriptor conformance and
-a statically resolved call. It leaves dispatch through the public effect
-alone, hidden membership and pending loans open. Keep the two cleanup
-sites distinguishable when selection hides the other member.
-
-### Moving a subtree between known places
-
-Relocation and initialization of a vacant owner field use the same
-structural transfer. Each owned child moves its custody and changes
-the versions of the two places. Stored references carry their original
-observations. The transfer does not move the referents. The nested
-replacement test repeats the call in a loop and checks the surviving
-sibling, an old child view and expiration of the new referent separately.
-
-An opaque selection currently proves access to a slot for one operation.
-It cannot supply the source subtree for a later extraction. The missing
-relation is membership of the stored value in the retention domain,
-including its dependencies and outstanding custody. Repeated insertions
-must preserve prior members even when the selection handle is consumed.
-Do not infer that the domain is empty from one extraction.
+The [borrowed loop](../src/4_semantics/frontend_test_support.zig) uses
+CAllocator and passes a mutable array to a helper. It inserts 32 integers,
+then verifies each pop in reverse order. Native executions with initial
+capacities 1 and 32 both returned zero. Two observations of index zero
+can coexist. Insert the loop between observations and only the fresh
+one remains usable. The stale test checks the exact source of the read.
+This tests replacement of a backing with a bounded set of observers.
+It leaves the survival of multiple owned elements untested.
 
 ## Next integration slice
 
-**A place keeps one current state across direct access, borrowing, calls
-and cleanup.** See the [design invariant](sparse_effect_graph.md#one-current-state-per-place).
-Whole lexical owners now use their place's occupancy and custody directly.
-An address expression captures the entry generation without a writable
-snapshot slot. A saved reference captures its origin, generation and backing validity
-at the definition. Each copy reads its immediate producer. Retargeting
-the source field leaves that copy unchanged. Resolve projected borrows
-after connecting the copies so that a borrow through a copied parameter
-still depends on the selected owner's field generation. By-value parameters
-still use a temporary receiver when addressed.
+**Resolve once, then transfer the selected value and account for what
+remains.** See the [place invariant](sparse_effect_graph.md#one-current-state-per-place).
+Whole lexical owners already use their place's occupancy and custody.
+An address captures the reaching generation. A saved reference captures
+its origin, backing and version at definition. Retargeting the source
+field leaves that snapshot unchanged. By-value parameters still use a
+temporary receiver when addressed.
 
-### Authority across an effect boundary
+### A name should be optional
+
+The smallest failing comparison uses a live scalar and a vacant one.
+At `4963d7d53`, with a fresh frontend on Linux, this program builds.
+
+```argi
+select := (.left: &Int32, .right: &Int32, .flag: Bool) -> (.result: &Int32) {
+    if flag { result = left } else { result = right }
+}
+main := () -> (.status_code: Int32) {
+    live: Int32 = 42
+    empty :: Int32
+    value := select(&live, &empty, true)
+    status_code = value&
+}
+```
+
+Replace the last two statements with
+`status_code = select(&live, &empty, true)&`. The checker stops at
+unsupported lowering. Swap the actual places. The named version now
+rejects the empty read and the direct one still stops before the check.
+Neither version extends the lifetime of a referent. The decision,
+evaluation order and read are identical.
+
+Repeat with a function that always returns its first input and one
+returning a record with the selected reference in a field. For all
+three producers, also pass the loaded scalar to an unused parameter.
+Across these 24 independent compile-only checks, six named cases built
+and six rejected the uninitialized read. All twelve direct forms were
+unsupported. Keep these observations separate from the 31-program matrix.
+
+This identifies a missing producer at the point of use. Connect the
+ordinary call's output ports to the consumer, including guards, before
+projecting out private identities. Evaluate the call once. A named
+binding can store the same value. Only a use requiring an address needs
+a place for the result itself. Preserve the checks for an unused
+argument. A nested call can fail or change storage during evaluation.
+Do not replace it by chasing a forwarded formal or by recursively
+interpreting its body. Retire the syntax-dependent resolution when the
+two forms agree on both the read and its obligations.
+
+### Transfer and remainder
+
+For a value stored behind a selection, transport every active typed leaf
+together. A reference leaf retains the observed versions of its own
+referent. A moved child transfers custody and changes the versions of the
+source and destination places. Consuming a selector does not account for
+the transferred contents or the rest of the domain. See the
+[opaque storage audit](#opaque-storage-audit) and
+[worker acceptance conditions](transferability.md#native-input-handoff).
+
+### Grants and initialization
 
 The graph test `compositional fixed and stored selections` compares a
-fixed place with an observation copied from it. Across all combinations
-of backing validity, generation equality, read grant, write grant and
-occupancy, an RHS read precedes the write check. A grant supplied by the
-callee can authorize its continuation. It cannot authorize an argument
-already evaluated. This test assumes an authorized grant transition.
+fixed place with an observation copied from it across backing validity,
+generation equality, read grant, write grant and occupancy. The RHS
+precedes the write check. A callee can grant access to its continuation
+but cannot retroactively authorize an argument.
 
-A lexical owner starts with disposal authority even when declared
-constant. Binding a reference restricts what the formal can do with
-the reaching grant. A readonly formal receives no write grant and must
-preserve that port on normal return. A writable formal receives only
-the reaching grant. Multiple views can therefore disagree about
-mutability while sharing one custody obligation. Moving or destroying
-an occupied owner requires write authority even for an empty destructor.
-Inactive cleanup does not demand that authority.
+A binding's initial write, access through a reference and authority to
+dispose of a lexical owner are distinct. A declaration without an
+initializer can consume its first write on either branch. Moving out
+does not recreate that permission. A by-value input has a constant
+slot. Its stored mutable references can still write their referents.
+A moved match payload owns a fresh local slot. A mutable local copy of
+a borrowed handle preserves its original dependencies.
 
-The graph test `compositional binding withholds` covers independent read
-and write grants. The frontend test `compositional owner views` exercises
-both argument orders and automatic cleanup. The two graph tests
-`compositional exclusive loan` check a full exclusive handoff. A movable
-execution receipt names one execution. Each lent place retains a matching
-identity that follows storage aliasing. Issuing the receipt and consuming
-it bracket the transfers so one execution can cover several places.
-Both grants must be present at handoff. Restoration requires the matching
-live receipt and both grants suspended. It changes neither occupancy nor
-generation. A pending place cannot be projected out of a retiring frame,
-even when the receipt remains visible.
+A readonly formal receives no write grant and must preserve its restricted
+port. A writable formal receives only the reaching grant. The
+`compositional binding withholds` and `compositional owner views` tests
+vary both grants and argument order. Moving or destroying an occupied
+owner requires write authority even for an empty destructor. Inactive
+cleanup does not demand that authority.
 
-The frontend publishes a typed lend effect and composes it at ordinary
-call boundaries. The packet must remain readable for the synchronous
-copy. Each unconditional mutable reference to plain storage supplies an
-observed generation and two grants. One fresh receipt suspends the grants
-and identifies the pending execution on each selected place. The
-`compositional worker lend` test inspects a real Argi wrapper and executes
-its summary on two captures. It checks preserved occupancy and generations,
-the common token, revoked access, missing authority, stale observations,
-an existing loan and late aliasing.
+### Different entries into one publication
 
-This first protocol requires separation between the packet and loans and
-among exclusive loans. Pairwise obligations cost quadratic space in the
-number of captured references. Coalescing identical loans for a single
-worker still needs a proof that their uses are compatible. Shared,
-conditional and indexed captures remain unsupported. A private temporary
-opened for a by-value argument still assumes exclusive access. Connect restoration only to a certified completion
-or a failed submission that never handed off its inputs. The native
-adapter in `core/memory/execution_access.rg` checks the accepted handle
-and performs the join. Receipt equality alone cannot certify that event.
-Keep shared loans and worker payload access unsupported until their
-respective grant and payload obligations are represented.
+| Entry | Inputs and grants | Control |
+| --- | --- | --- |
+| Ordinary program | Plain external data and ambient mutable module authority | Check all reachable decisions |
+| Isolated callback | Plain signature checked before dropping unused inputs, no ambient module authority | Reject conditional hidden global access and unknown effects |
+| Closed evaluation | Freezable arguments checked against their actual types, no ambient module authority | Bind known Bool and two-way tag decisions before checking obligations |
+| Submitted worker | The actual entry, packet, receipt and transferred grants must agree | No independent grant at a callback address |
 
-### Isolated entry and payload access
+The [execution tests](../src/execution/tests.zig) reuse a publication
+with different entry grants and a write before divergence. They also
+check invalid closed arguments, a failing decision with zero VM fuel
+and rollback before any constants escape. A closed evaluation proves
+nothing about a persistent session. Keep session state, retained values,
+source provenance and transaction rollback as separate release checks.
 
-An isolated native callback may receive structurally plain data by value.
-Check the entire signature before reducing unused inputs. A control input
-can select any branch, so discharge obligations in every alternative
-without granting ambient module access. The frontend tests exercise
-native records, a nested unused raw pointer, conditional global access
-and helper calls.
+### Submission and recovery
 
-The worker buffer enters the graph as a hidden reference parameter.
-Its receipt is required even if no field is read. The declaration checks
-the invocation operand and the anchor. Its typed contents use the same
-projection path as copying a record through an ordinary reference.
-The two `compositional worker` tests check that an unbound callback
-cannot obtain the buffer and that a copied record preserves which field
-selects a vacant referent. The latter runs through ordinary functions.
+The [lend and worker checks](../src/4_semantics/safety/function_effects.zig)
+establish the following parts of the protocol independently.
 
-The semantic graph lowers `invoke` to a value sequence that prepares an
-argument record and calls through its projected fields. Structured flow
-now routes a declaration's initializer to the point where its result is
-evaluated. An embedded result runs once before trailing cleanup. A detached
-result runs after the statements. Discovery of acquisition and custody
-paths and transfer use the same binding and operand. This also applies
-to the prepared operand of a replacement. A call returning Void initializes
-its destination on normal return.
+1. **Lend.** Read the packet for its synchronous copy. Bind captures
+   using exact entry paths and saved observations. Check both grants,
+   separation between the packet and loans and separation among exclusive
+   loans. Suspend access to each place with the same fresh receipt.
+   A pending place cannot be projected out of a retiring frame.
+2. **Bind.** The checker verifies the typed worker input and output,
+   including unused inputs and same-width signedness substitutions.
+   The receipt names the selected worker independently of its signature.
+   Two receipts can be packed in reverse order through a helper without
+   merging their identities. Binding both inputs to one receipt fails.
+3. **Check the worker.** Its private branch of the lend effect receives
+   fresh buffers and restores only matching suspended grants. Captured
+   occupancy stays symbolic. Direct entry occupancy requirements flow
+   back to the caller before suspension, including reads before abort.
+   The test writes one capture and reads another vacant one. Private
+   requirements, unresolved guards and derived predicates fail closed.
+   Worker writes do not reach the submitter through this projection.
+4. **Publish.** The existing `_initialize_task_output` operation requires
+   the receipt, valid backing and generation, write access and vacancy.
+   The plain output must be initialized on every normal return after
+   cleanup. A second publication fails. An abort owes no output. The
+   adapter supplies aligned, disjoint buffers live for the callback.
+   A local anchor alone cannot establish those facts.
+5. **Recover.** The graph tests restore both suspended grants only with
+   the matching live receipt. Occupancy and generation are unchanged.
+   Completion requires the authenticated event in
+   [the native adapter](../core/memory/execution_access.rg). An outstanding
+   result still needs extraction or destruction.
 
-The `compositional sequence` tests check both result positions, execution
-of a counter update with empty packed arguments and an invalid read in
-the invoked function.
+The missing link is the identity of the packet actually submitted after
+erasure. Test a swapped entry of identical type, a different snapshot,
+a repeated submission and a join for another task. Refusal must preserve
+the sender unless an earlier operation already transferred responsibility.
+Until this holds, keep the standalone worker entry blocked. Checking the
+worker's graph inside a rejected program supplies no end-to-end handoff
+evidence. The current pairwise checks cost quadratic space in the number
+of captures. Shared, conditional and indexed loans, output with custody
+and borrowed receipt mutation remain open.
 
-Private records carrying observations now track occupancy at the leaves
-when a move can consume them. Taking a field empties its slot and keeps
-the snapshot available to the destination. Two fields may observe the
-same referent and still move independently. Taking the whole record
-requires all its parts, including plain fields. The same rules apply to
-the temporary prepared by `invoke`. Exposed slots need updates visible
-through aliases and cannot use private occupancy alone.
+### Conservation after substitution
 
-The `compositional private` tests exercise packed invocation, field moves,
-conditional consumption, reuse and a mixed record returned by a call.
-Keep checking stale referents independently of slot occupancy.
+Primitive relocation and Virtual relocation publish the same structural
+transfer over their formal places. Each owned child must deliver its exact
+token to the matching destination path and expire the old generation.
+Reject a partial source or a transfer that occurs on only one arm of an
+unconditional contract. Destruction through a reference consumes the
+referent's token and preserves its backing.
 
-The trusted core boundary now includes the existing
-`_initialize_task_output` operation. Its body checks layout and performs
-the native move. The adapter must supply aligned, disjoint buffers that
-remain live for the callback. The local anchor cannot establish those
-facts. No new runtime metadata is generated.
+A caller can vacate A when a flag is true and B otherwise. A helper can
+use the same flag to choose which way to move. Resolve that decision and
+late aliases against the incoming state. A preceding write can make the
+token conditional on aliasing. Unknown overlap preserves order. An
+unresolved selection cannot certify vacancy. A slot can enter and leave
+vacant while changing generation.
 
-The worker summary carries the plain output type and a separate place
-bound to the invocation. Publication consumes the supplied argument
-according to its ordinary lowering, requires the execution receipt, checks
-backing, generation, write access and vacancy, then sets occupancy.
-The worker test executes the inferred graph with distinct buffers and
-rejects a second write, stale generation, missing receipt, expired
-backing and denied write access. For workers declaring an output through the primitive, the graph requires
-vacancy at entry and occupancy on the common normal exit after cleanup.
-An early return that skips publication retains a failing obligation.
-An abort does not owe an output. Output carrying dependencies or custody
-remains unsupported.
+Retention, forwarding and destruction compete for the same entry token.
+The destructor's availability check roots a terminal use even after the
+place is emptied. Until each transfer preserves linearity through
+substitution, joins and projection, keep checking every normal exit.
 
-In the December 20 single-worker Debug rerun, concurrency 01 and 06X
-reach the unbound worker entry at `future.rg:22`. The other fourteen
-first results are unchanged. Neither case reaches the caller conflict.
+For a factored output, follow only decisions demanded by the selected
+occupancy, custody, generation and children. Two claims on a token must
+disagree on a shared decision. A path fixing d distinct Boolean inputs
+covers 2^-d of assignments. Disjoint paths account for the token exactly
+when their weights sum to one. Binary carries check this without rounding.
+The publication retains the conditional terms. A single destination can
+still have exponentially many paths and pairwise exclusion is quadratic
+in uses of a token. The check conservatively includes unresolved infeasible
+paths.
 
-Borrowed submission now passes the same immutable entry and typed
-snapshot to the lend operation and request builder. Only the builder
-erases the input pointer. The checker compares the specialized lend
-signature against the cached worker interface, including an unused
-input and the presence and type of its output. The worker handoff test
-rejects same-width signedness substitutions on either side. An ordinary
-callback cannot supply this interface.
+Private record moves consume occupied slots independently of their
+referents. The `compositional private` controls move two fields pointing
+to the same referent, invoke a packed argument and return a mixed record.
+Reading a whole record still requires every part, including plain fields.
+After transferring a stored observation, retiring the old destination
+referent must leave the new value usable. Retiring the source referent
+must fail at the next read. Repeat through a forwarding call.
 
-The signature check grants no authority. The worker entry rejection
-remains in force.
-
-A by-value execution receipt now has a linear leaf in addition to
-custody. The selected primitive signature identifies its type. Packing
-and forwarding use the same move and vacancy rules as storage receipts.
-The worker handoff test inspects a helper that reverses two receipts
-through a call. Both sources must be empty and each field must retain
-the corresponding entry identity. Binding both inputs to one receipt
-fails independently of the owners. This tests the helper summary inside
-a rejected program. Borrowed receipt mutation and completion remain open.
-
-The checker now composes the worker with a private branch of the lend
-summary. The native adapter supplies fresh input and output buffers.
-Captured leaves bind by projection to the lend interface. Each pending
-place must match the receipt before the worker gets its grants. The
-submitter keeps the original suspended state. Occupancy of a capture
-remains symbolic. The two-field test writes and reads the first capture,
-then checks that a read of the second still needs initialization, even
-on a branch ending in abort.
-
-Direct occupancy predicates on captured entry cells now become ordinary
-requirements before the lend transition. A wrapper carries them to its
-caller with the worker diagnostic. The same summary accepts a vacant
-first capture written before use and rejects a vacant second capture
-read before initialization, even on a path that aborts. Derived checks,
-private buffer obligations and unresolved guards still fail closed.
-Worker writes do not reach the submitter through this projection.
-
-The fresh receipt term now binds the selected worker at the lend call.
-The primitive stays parametric. The returned receipt and pending captures
-share the same producer. Composition renames the fresh instance but keeps
-the function identity fixed. Contract comparison distinguishes callbacks
-with identical signatures. The worker identity exists only in the checker.
-
-This records which worker the loan authorized. It does not prove which
-entry and packet reach the native adapter. Next, prove that submission
-preserves the entry, snapshot and receipt together. A different request
-must not reuse a matching signature as authorization. The standalone
-callback entry stays blocked until that use is accounted for.
-
-Prove the buffer lifetime through callback return, including the anchor
-after ingress. Keep it separate from generations and grants of captured
-places. Reject unbound, mismatched and repeated handoffs. Passing a
-receipt availability check alone cannot authorize an invocation.
-
-### What the current binding proves
-
-[173_virtual_relocates](../tests/feature_tests/polymorphism/173_virtual_relocates/main.rg)
-executes through both the VM and LLVM. The call boundary resolves exact
-place identities, matches each outgoing custody token to its destination,
-and checks entry obligations. The VM also checks a helper which
-refills its first source through a different argument. A failed separation
-obligation rules out normal cleanup while remaining in the composed graph.
-
-[178](../tests/feature_tests/polymorphism/178_virtual_relocates_aliases/main.rg)
-uses saved aliases in both backends. [182X](../tests/feature_tests/polymorphism/182X_virtual_relocates_old_reference/main.rg)
-reaches the stale field read. Addressable owner positions come from the
-value layout. Direct borrows and saved aliases select that same position
-with distinct observation inputs. Local and by-value moves expire prior
-field observations, including copies.
-
-Local and borrowed fields use the same custody paths. Destruction retires
-the selected subtree on normal return. Keep both controls for a saved
-sibling and a stale child, plus the failed write through an older copy
-after destruction.
-
-The relocation primitive publishes one reusable effect over its formal
-places. Virtual relocation clauses use the same structural transfer.
-Every independently owned field must deliver its exact token to the
-corresponding destination path and expire the source version. The VM
-compares destructor identities and stale observations for a two-owner
-record moved directly, through one and two helpers and through Virtual.
-A partially destroyed source must fail at the move.
-
-Elementary writes and composed post-values use the same memory frontier.
-A proven separation permits adjacent definitions to commute. An unknown
-alias preserves their order. Earlier checks retain their captured terms.
-
-Each reachable normal exit must conserve custody independently. A
-transfer updates the evaluated referents' flags in
-[VM storage](../src/execution/storage.zig) and
-[LLVM](../src/5_codegen/llvm/codegen.zig). Callers must never replay these
-updates on return. A skipped transfer leaves both flags alone. Tests
-compare destructor order on both paths and reject a subsequent read of
-the skipped destination. A boolean guard with known opposite arms
-constrains the underlying control input and all correlated outputs.
-
-For a factored output, project one place at a time. Follow the control
-decisions demanded by its occupancy, custody, generation and child paths.
-An entry token may stay in place or move. Two claims must disagree on at
-least one shared decision. Each path fixes d distinct boolean inputs and
-covers exactly 2^-d of assignments. Disjoint paths account for the whole
-token exactly when their weights sum to one. Binary carries prove this
-without rounding or enumerating assignments. A transferred source must
-renew its generation. The converse fails for a vacant intermediate that
-is filled, drained and filled again.
-
-Only the projection needs these paths. The published graph keeps the
-conditional terms. Independent destinations do not multiply each other's
-paths. A single destination can still have exponentially many paths and
-the pairwise exclusion check is quadratic in the uses of one token.
-The proof conservatively includes unresolved infeasible paths.
-
-Destruction through a formal reference uses the referent's own custody,
-occupancy and generation. Both the direct and forwarded summaries prove
-vacancy while preserving the backing. Fixtures 174X and 181X must reach
-contract comparison at erasure. Destroying a source or transferring it
-on just one path cannot implement an unconditional relocation.
-
-A normal destructor return consumes the current custody token. Its
-availability check also roots this terminal use in the graph. Substitution
-can resolve it to an entry token from a different position. Retention,
-transfer and destruction compete for the same token under the same guards.
-A fresh local token discharges the use during reduction. Clearing a slot
-alone cannot certify consumption. A slot used as a temporary may enter
-and exit vacant even though its generation changes. The caller must
-establish vacancy whenever no entry token from that slot is accounted for.
-
-### Guarded entry requirements
-
-A caller may vacate A when a flag is true and B otherwise. A helper can
-use that same flag to choose B to A or A to B. Each operation requires
-a live source and an empty destination only on the path executing it.
-The two exits cannot supply a common occupancy requirement. Keep those
-checks on the graph when the caller binds the flag and places. A constant
-direction incompatible with either incoming state must fail at the move.
-
-A preceding write can make the checked token conditional on aliasing.
-Resolve that selection with the same bound identities used for outputs.
-An unresolved selection cannot certify vacancy. A vacancy check proves
-absence of an incoming token and never counts as destruction.
-
-The remaining per-exit conservation proof is a migration constraint.
-Retire it only when each operation preserves linearity through alias
-substitution, branch joins and projection. Test loss and duplication of
-tokens independently of final occupancy. Keep earlier violations even
-when a later operation overwrites all normal results.
-
-### Next structural boundary
-
-A borrowed record can expose its contents without traversing the
-referents of its fields. A stored safe reference contributes its origin
-and captured generation. Move both together and clear the source pair.
-Keep the referent's backing and authority independent. Taking an address
-requires live backing. Only storing the result needs a snapshot slot.
-
-Check both direct relocation and a forwarding call. Destroying the old
-destination referent must leave the transferred observation usable.
-Destroying the source referent before or after transfer must fail at
-the subsequent read. This control covers safe references in owner
-records. Opaque addresses, erased captures and indexed or conditional
-child custody need their own evidence before broadening that boundary.
-An unsupported diagnostic is not evidence that the intended check ran.
+The [VM](../src/execution/storage.zig) and
+[LLVM](../src/5_codegen/llvm/codegen.zig) update flags at the evaluated
+referents on the executed path only. A skipped transfer leaves both
+flags alone. Replaying a transition at the caller could destroy the
+wrong value when the helper refills its first source through an alias.
 
 ### Acceptance sequence
 
@@ -490,7 +349,7 @@ unsupported lowering before reaching its overlap diagnostic.
 
 | Area | Keep as evidence | Still open |
 | --- | --- | --- |
-| Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Indirect replacement, saved borrows of replaced records, partial destruction under a parent destructor |
+| Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Replacement with a retargetable destination, overlapping projections, partial destruction under a parent destructor |
 | Virtual | Missing and reversed moves, invalidation by an empty implementation, access through field and parameter handles with distinct receiver layouts | Conditional outcomes, receiver domains and transport of owned results through erased calls |
 | Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check multiple Virtual implementations, mutable views and payload dependencies |
 | System | Keep the isolated controls independent of System | Audit native access at network initialization before drawing conclusions about the collection programs |
@@ -554,7 +413,7 @@ negative and the graph controls for missing authority, independent selection
 and consumed aliases. Test failure paths before generalizing the promise
 to any payload with custody or retained dependencies.
 
-### Decisions from the first audit
+### Trust and invalidation
 
 * Keep byte containment and disjointness in ordinary Argi. The checks
   abort on failure and export no proof about future accesses.
@@ -711,7 +570,23 @@ mkdir -p "$ZIG_LOCAL_CACHE_DIR"
 export TMPDIR="$ZIG_LOCAL_CACHE_DIR"
 zig build -j1
 zig build test-internal -j1 -Dtest-jobs=1 -Dtest-filter=compositional --summary all
+bash plan/safety_repros/check.sh --run-positives
 ```
+
+The [matrix](safety_repros/README.md) reports unsupported cases separately
+and exits 2 while any remain. Compare its results with the following
+release controls before crediting wider coverage.
+
+* Collections 183 and 184X both stop at the System import. Run the
+  borrowed loop independently and preserve the ordinary System cases.
+* Execution 66X checks the exact second destruction before VM execution.
+  Execution 49X stops at the tracer borrow before it can test an abort.
+  Closed evaluation also leaves persistent revisions, module borrows
+  and some result projections unresolved.
+* Polymorphism 176X rejects the intended read of the moved field but
+  reports an uninitialized value. Preserve the diagnostic requirement
+  that distinguishes a move. Keep the union relocation test blocked
+  in reports until it reaches the layout check.
 
 Record failing test names and first diagnostics, including newly unmasked
 failures. Never treat a stable failure count as equivalence. Widen to the
