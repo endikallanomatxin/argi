@@ -743,6 +743,22 @@ CLI builds persist canonical module snapshots in `.argi-cache/frontend/`.
 and code generation still run. Measure complete CLI builds separately from the
 in-memory frontend benchmark.
 
+Use `zig build benchmark-frontend -- MODULE --safety-footprint 1` for one
+ordinary frontend invocation. `--effect-dags` also lists the publications
+and cached unsupported dependencies of that same invocation. Both modes
+read the live production cache, so a failed run reports partial work.
+Several callers can share one unsupported cause. Omitted functions have
+no cached result and contribute nothing to these counts. Node and check
+totals sum the alternatives of each publication, including control guards.
+The maxima are per function. These logical counts need not equal physical
+allocations when graphs share data.
+
+The safety allocator reports cumulative successful requests, peak live
+bytes and bytes retained when checking ends, before pipeline teardown.
+These counts exclude allocator overhead, the semantic graph, codegen and
+other process memory. Measure RSS separately. Compare the same program,
+outcome, build mode and worker count when attributing a change in cost.
+
 In-memory snapshots own their storage independently of source collection arenas.
 Compilations hold leases on immutable completed modules, so cache replacement or
 eviction does not invalidate active consumers. Releasing the last lease frees the
