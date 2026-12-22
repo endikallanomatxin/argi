@@ -3681,6 +3681,68 @@ test "production compositional safety composes cleanup of a receiver with borrow
     });
 }
 
+test "compositional moves keep the selected owner and its captured destructor inputs together" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\drops :: Int32 = 0
+        \\Owner := (.number: Int32, .borrow: &Int32)
+        \\implement Deinit#(Owner) (.deinit = (.self: $&Owner) -> () {
+        \\    drops = drops + self&.borrow&
+        \\})
+        \\forward := (.value: Owner) -> (.result: Owner) { result = ~value }
+        \\route := (.value: Owner) -> (.result: Owner) {
+        \\    local ::= ~value
+        \\    view := $&local
+        \\    via := view
+        \\
+    ;
+    const live =
+        \\
+        \\}
+        \\consume := (.p: &Int32) -> () {
+        \\    first: Owner = (.number = 7, .borrow = p)
+        \\    selected := route(.value = ~first)
+        \\    if selected.number != 7 { abort }
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    num: Int32 = 31
+        \\    consume(.p = &num)
+        \\    status_code = drops
+        \\}
+    ;
+    const expired =
+        \\
+        \\}
+        \\main := () -> () {
+        \\    p :: Int32 = 31
+        \\    target :: Int32
+        \\    first: Owner = (.number = 7, .borrow = &p)
+        \\    selected := route(.value = ~first)
+        \\    relocate(.source = $&p, .destination = $&target)
+        \\}
+    ;
+    inline for (.{ "~local", "~[$&local]&", "~via&", "forward(.value = ~via&).result" }, 0..) |selection, index| {
+        const route = prefix ++ "    result = " ++ selection;
+        try std.testing.expectEqual(@as(i128, 31), try environment.execute(.{
+            .name = std.fmt.comptimePrint("owner_carrier_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = route ++ live }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("owner_expired_capture_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = route ++ expired }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "&\n})" },
+        });
+    }
+    inline for (.{ "second ::= ~local", "second ::= ~view&", "second ::= forward(.value = ~via&).result", "deinit(.self = $&local)" }, 0..) |take, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("owner_expired_place_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ take ++ "\n    result = ~via&" ++ live }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "~via&\n}" },
+        });
+    }
+}
+
 test "compositional cleanup follows the surviving owner across call boundaries and aliasing" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
