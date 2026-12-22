@@ -1,6 +1,5 @@
-//! Structured statement edges in the specialized semantic graph.
-//! Expression transfers are lowered separately, including short circuit
-//! evaluation and exceptional exits inside expressions.
+//! Execution edges for safety effects. Evaluation, cleanup, propagation
+//! and exit order are explicit before any function effects are published.
 const std = @import("std");
 const primitives = @import("../primitives/schema.zig");
 const types = @import("../global/types.zig");
@@ -109,17 +108,7 @@ pub const Flow = struct {
     return_exit: ?usize = null,
 
     pub fn lower(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
-        return lowerBody(allocator, semantic, body, false);
-    }
-
-    /// Expose statement-position value sequences to clients that only need
-    /// their effects. Expression clients still evaluate the result as a value.
-    pub fn lowerEffects(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId) !Flow {
-        return lowerBody(allocator, semantic, body, true);
-    }
-
-    fn lowerBody(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, body: graph.GlobalBlockId, expand_sequences: bool) !Flow {
-        var builder: Builder = .{ .allocator = allocator, .semantic = semantic, .expand_sequences = expand_sequences };
+        var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
         defer builder.blocks.deinit(allocator);
         defer builder.cleanup_steps.deinit(allocator);
         const terminal: Block = .{ .action = .none, .successors = .{ null, null } };
@@ -130,73 +119,6 @@ pub const Flow = struct {
         const steps = try builder.cleanup_steps.toOwnedSlice(allocator);
         errdefer allocator.free(steps);
         return .{ .cleanup_steps = steps, .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = entry, .normal_exit = exit, .return_exit = return_exit };
-    }
-
-    /// Lower a consecutive statement interval without leaving the
-    /// enclosing scope at its end.
-    pub fn lowerStatements(allocator: std.mem.Allocator, semantic: *const graph.GlobalSemanticGraph, statements: []const graph.GlobalNodeId) !Flow {
-        var builder: Builder = .{ .allocator = allocator, .semantic = semantic };
-        defer builder.blocks.deinit(allocator);
-        const terminal: Block = .{ .action = .none, .successors = .{ null, null } };
-        const exit = try builder.append(terminal);
-        const return_exit = try builder.append(terminal);
-        builder.abort_exit = try builder.append(terminal);
-        var next = exit;
-        var remaining = statements.len;
-        while (remaining != 0) {
-            remaining -= 1;
-            next = try builder.lowerNode(statements[remaining], next, return_exit, null);
-        }
-        return .{ .blocks = try builder.blocks.toOwnedSlice(allocator), .entry = next, .normal_exit = exit, .return_exit = return_exit };
-    }
-
-    /// Solve a lowered body using the operation semantics of a finite
-    /// domain. The transfer receives the selected edge, including its
-    /// polarity, and can omit an infeasible successor.
-    pub fn solve(self: Flow, comptime Domain: type, allocator: std.mem.Allocator, headers: []?Domain.State, initial: Domain.State, domain: Domain, cancellation: @import("finite_dataflow.zig").Cancellation) !@import("finite_dataflow.zig").SolveStats {
-        const Adapter = struct {
-            const Self = @This();
-            pub const State = Domain.State;
-
-            flow: Flow,
-            semantics: Domain,
-            buffer: *[2]Edge,
-
-            pub fn successors(adapter: Self, block: usize) []const Edge {
-                return adapter.flow.edges(block, adapter.buffer);
-            }
-
-            pub fn target(_: Self, edge: Edge) usize {
-                return edge.destination;
-            }
-
-            pub fn transfer(adapter: Self, block: usize, edge: Edge, state: State) !?State {
-                return adapter.semantics.transfer(adapter.flow.blocks[block].action, edge, state);
-            }
-
-            pub fn covers(adapter: Self, left: State, right: State) !bool {
-                return adapter.semantics.covers(left, right);
-            }
-
-            pub fn include(adapter: Self, left: *State, right: State) !void {
-                try adapter.semantics.include(left, right);
-            }
-
-            pub fn release(adapter: Self, state: State) void {
-                adapter.semantics.release(state);
-            }
-        };
-        if (headers.len != self.blocks.len or self.entry >= headers.len) {
-            domain.release(initial);
-            return error.InvalidFiniteGraph;
-        }
-        for (headers) |header| if (header != null) {
-            domain.release(initial);
-            return error.InvalidFiniteGraph;
-        };
-        var buffer: [2]Edge = undefined;
-        const adapter: Adapter = .{ .flow = self, .semantics = domain, .buffer = &buffer };
-        return @import("finite_dataflow.zig").solve(Adapter, allocator, headers, self.entry, initial, adapter, cancellation);
     }
 
     pub fn deinit(self: Flow, allocator: std.mem.Allocator) void {
@@ -211,7 +133,6 @@ const Builder = struct {
     cleanup_steps: std.ArrayList(Flow.CleanupStep) = .empty,
     blocks: std.ArrayList(Flow.Block) = .empty,
     abort_exit: ?usize = null,
-    expand_sequences: bool = false,
 
     const LoopTargets = struct { on_break: usize, on_continue: usize };
 
@@ -238,7 +159,7 @@ const Builder = struct {
             .on_break = try self.leaveScope(id, targets.on_break),
             .on_continue = try self.leaveScope(id, targets.on_continue),
         } else null;
-        const result = if (self.expand_sequences) block.ret_val else null;
+        const result = block.ret_val;
         if (destination != null and result == null) return error.UnsupportedBody;
         // A detached result runs after the statements. An embedded result
         // runs in place, before any trailing cleanup, exactly once.
@@ -312,17 +233,17 @@ const Builder = struct {
         const node = self.semantic.node(id);
         switch (node.content) {
             .binding_declaration => |binding| {
-                if (self.expand_sequences) if (self.semantic.binding(binding).initialization) |initializer| {
+                if (self.semantic.binding(binding).initialization) |initializer| {
                     const value = self.semantic.node(initializer).content;
                     if (value == .value_sequence)
                         return self.lowerBlockInto(value.value_sequence, next, on_return, parent, id);
-                };
+                }
                 return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
             },
             .auto_deinit_binding => |cleanup_id| {
                 const cleanup = self.semantic.auto_deinits.items[@intFromEnum(cleanup_id)];
                 const tail = try self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
-                if (!self.expand_sequences or cleanup.deinit_fn != null or cleanup.fields.len == 0) return tail;
+                if (cleanup.deinit_fn != null or cleanup.fields.len == 0) return tail;
                 const start = self.cleanup_steps.items.len;
                 const entry = try self.lowerFields(id, cleanup.fields, tail, null) orelse {
                     self.cleanup_steps.shrinkRetainingCapacity(start);
@@ -346,14 +267,9 @@ const Builder = struct {
                 const skip = if (branch.else_block) |other| try self.lowerBlock(other, next, on_return, parent) else next;
                 return self.lowerCondition(branch.condition, id, take, skip);
             },
-            .code_block => |block| return self.lowerBlock(block, next, on_return, parent),
-            .value_sequence => |block| {
-                if (self.expand_sequences)
-                    return self.lowerBlock(block, next, on_return, parent);
-                return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
-            },
+            .code_block, .value_sequence => |block| return self.lowerBlock(block, next, on_return, parent),
             .pointer_assignment => {
-                if (!self.expand_sequences or Flow.Block.selectedBinding(self.semantic, id) == null)
+                if (Flow.Block.selectedBinding(self.semantic, id) == null)
                     return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
                 // A vacant destination has no old destructor. Initializing
                 // its contents preserves the captured storage generation.
@@ -362,8 +278,6 @@ const Builder = struct {
                 return self.lowerDestination(id, .capture, write);
             },
             .replacement => {
-                if (!self.expand_sequences)
-                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
                 const replacement = try @import("../global/replacement.zig").plan(self.semantic, id);
                 const preparation = self.semantic.node(replacement.value).content.value_sequence;
                 const block = self.semantic.blocks.items[@intFromEnum(preparation)];
@@ -403,16 +317,12 @@ const Builder = struct {
             // Execute the return value and explicit cleanup before retiring
             // lexical storage, then publish the normal return state.
             .return_statement => |ret| {
-                if (!self.expand_sequences)
-                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ on_return, null } });
                 var target = try self.returnCleanup(ret.cleanup, on_return, parent);
                 if (ret.expression) |expression|
                     target = try self.lowerNode(expression, target, on_return, parent);
                 return target;
             },
             .error_propagation => |index| {
-                if (!self.expand_sequences)
-                    return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
                 const propagation = self.semantic.error_propagations.items[@intFromEnum(index)];
                 const failure = try self.returnCleanup(propagation.cleanup_nodes, on_return, parent);
                 const branch = try self.append(.{ .action = .{ .propagate = id }, .successors = .{ failure, next } });
@@ -434,7 +344,7 @@ const Builder = struct {
         }
         switch (self.semantic.node(expression).content) {
             .comparison => |comparison| {
-                if (self.expand_sequences and self.isBooleanEquality(comparison)) {
+                if (self.isBooleanEquality(comparison)) {
                     const equal = if (comparison.operator == .equal) take else skip;
                     const unequal = if (comparison.operator == .equal) skip else take;
                     // Each path evaluates the RHS once. Keep it as a
@@ -467,7 +377,7 @@ const Builder = struct {
             } },
             .successors = .{ take, skip },
         });
-        if (!self.expand_sequences or test_info != null) return decision;
+        if (test_info != null) return decision;
         const node = self.semantic.node(expression).content;
         if (node != .comparison) return decision;
         const comparison = node.comparison;
@@ -647,22 +557,16 @@ test "safety structured return retires nested storage before publishing the exit
     });
     const flow = try Flow.lower(a, &semantic, @enumFromInt(0));
     defer flow.deinit(a);
-    const statement = flow.blocks[flow.entry];
-    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(1)), statement.action.statement);
-    const inner = flow.blocks[statement.successors[0].?];
+    const expression = flow.blocks[flow.entry];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(2)), expression.action.statement);
+    const cleanup = flow.blocks[expression.successors[0].?];
+    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(3)), cleanup.action.statement);
+    const inner = flow.blocks[cleanup.successors[0].?];
     const outer = flow.blocks[inner.successors[0].?];
     try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), inner.action.leave_scope);
     try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(0)), outer.action.leave_scope);
     try std.testing.expectEqual(flow.return_exit, outer.successors[0]);
     try std.testing.expect(flow.return_exit.? != flow.normal_exit);
-
-    const effects = try Flow.lowerEffects(a, &semantic, @enumFromInt(0));
-    defer effects.deinit(a);
-    const expression = effects.blocks[effects.entry];
-    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(2)), expression.action.statement);
-    const cleanup = effects.blocks[expression.successors[0].?];
-    try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(3)), cleanup.action.statement);
-    try std.testing.expectEqual(@as(graph.GlobalBlockId, @enumFromInt(1)), effects.blocks[cleanup.successors[0].?].action.leave_scope);
 }
 
 test "safety structured switch preserves case identity and evaluates its subject once" {
@@ -762,35 +666,6 @@ test "safety structured false conjunction bypasses an unreachable right operand"
     try std.testing.expect(!loop.bodyIsUnreachable(&semantic));
 }
 
-test "safety structured flow solves only feasible branch edges" {
-    const Domain = struct {
-        pub const State = u8;
-
-        fn transfer(_: @This(), action: Flow.Block.Action, edge: Flow.Edge, state: State) error{}!?State {
-            if (action == .condition and edge.outcome == .unmatched) return null;
-            return state | 2;
-        }
-
-        fn covers(_: @This(), left: State, right: State) error{}!bool {
-            return left & right == right;
-        }
-
-        fn include(_: @This(), left: *State, right: State) error{}!void {
-            left.* |= right;
-        }
-
-        fn release(_: @This(), _: State) void {}
-    };
-    const flow: Flow = .{ .entry = 0, .blocks = &.{
-        .{ .action = .{ .condition = .{ .expression = @enumFromInt(0), .statement = @enumFromInt(1) } }, .successors = .{ 1, 2 } },
-        .{ .action = .none, .successors = .{ 0, null } },
-        .{ .action = .none, .successors = .{ null, null } },
-    } };
-    var headers: [3]?Domain.State = @splat(null);
-    _ = try flow.solve(Domain, std.testing.allocator, &headers, 1, .{}, .{});
-    try std.testing.expectEqual([3]?Domain.State{ 3, 3, null }, headers);
-}
-
 test "safety structured effects execute sequence results once before leaving scope" {
     const allocator = std.testing.allocator;
     var semantic: graph.GlobalSemanticGraph = .{};
@@ -806,7 +681,7 @@ test "safety structured effects execute sequence results once before leaving sco
         .{ .nodes = .{ .start = 0, .len = 1 } },
         .{ .nodes = .{ .start = 1, .len = 2 }, .ret_val = @enumFromInt(1) },
     });
-    const flow = try Flow.lowerEffects(allocator, &semantic, @enumFromInt(0));
+    const flow = try Flow.lower(allocator, &semantic, @enumFromInt(0));
     defer flow.deinit(allocator);
     const result = flow.blocks[flow.entry];
     try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(1)), result.action.statement);
@@ -842,7 +717,7 @@ test "compositional sequence binds the result at its evaluation point before cle
     });
     for ([_]bool{ true, false }) |embedded| {
         if (!embedded) semantic.blocks.items[1].nodes = .{ .start = 2, .len = 1 };
-        const flow = try Flow.lowerEffects(allocator, &semantic, @enumFromInt(0));
+        const flow = try Flow.lower(allocator, &semantic, @enumFromInt(0));
         defer flow.deinit(allocator);
         const first = flow.blocks[flow.entry];
         const second = flow.blocks[first.successors[0].?];

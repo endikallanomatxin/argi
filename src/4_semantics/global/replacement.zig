@@ -236,7 +236,7 @@ test "checked replacement owns its destination preparation cleanup and commit" {
 
 fn expectCaptureOrder(a: @import("std").mem.Allocator, graph: *const g.GlobalSemanticGraph, body: g.GlobalBlockId, transition: Plan) !void {
     const testing = @import("std").testing;
-    const flow = try @import("../safety/structured_flow.zig").Flow.lowerEffects(a, graph, body);
+    const flow = try @import("../safety/structured_flow.zig").Flow.lower(a, graph, body);
     defer flow.deinit(a);
     const capture = flow.blocks[flow.entry];
     try testing.expectEqual(transition.write, capture.action.destination.write);

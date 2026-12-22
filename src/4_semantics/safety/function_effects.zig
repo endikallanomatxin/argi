@@ -532,7 +532,7 @@ pub const FunctionEffects = struct {
 
             const body = signature.body orelse return error.UnsupportedBody;
             const Flow = @import("structured_flow.zig").Flow;
-            const flow = try Flow.lowerEffects(allocator, graph, body);
+            const flow = try Flow.lower(allocator, graph, body);
             defer flow.deinit(allocator);
             var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
             defer body_nodes.deinit();
