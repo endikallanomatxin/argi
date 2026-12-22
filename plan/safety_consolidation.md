@@ -5,6 +5,20 @@
 
 ## Cross-boundary evidence
 
+At `5a7772a40` the [matrix](safety_repros/check.sh) verified four
+object builds and three targeted rejections. Of 21 unsupported programs,
+13 stopped at the aggregate write through a reference in `init_stdin`.
+The independent `array_loop_heap` program also ran natively with exit 0.
+This establishes scalar growth under one allocator, leaving general
+convergence and hidden owners open.
+
+Prioritize the shared write semantics across initialization, replacement
+and worker publication. Compare a vacant destination, an occupied owner
+and a loaned destination. Preserve the evaluated destination across RHS
+effects and cleanup. Rerun the matrix to identify which boundaries become
+reachable. Keep the independent heap and worker controls even when System
+advances. A different first blocker is evidence of reachability only.
+
 At `fc020f972`, Debug object emission with one frontend worker gave the
 following first diagnostics. Paths are relative to `plan/safety_repros`
 or to the indicated category in `tests/feature_tests`. A blocked negative

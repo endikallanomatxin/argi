@@ -1,17 +1,18 @@
 # Safety integration programs
 
-Build each folder separately. **Compile only** until the case is known
-safe. Never run a negative even if it unexpectedly compiles. Keep objects
-outside the source tree. From the repository root after building Argi:
+Run the cross-boundary matrix from the repository root on Linux after
+`zig build`. It compiles each program separately with one frontend worker.
+It never executes a negative, even if it unexpectedly compiles.
 
 ```sh
-mkdir -p .zig-cache/plan-review
-for p in plan/safety_repros/*/main.rg; do
-    dir=$(dirname "$p")
-    name=$(basename "$dir")
-    zig-out/bin/argi build --frontend-jobs 1 --just-emit-obj ".zig-cache/plan-review/$name.o" "$dir"
-done
+bash plan/safety_repros/check.sh
 ```
+
+Exit 0 requires every positive to emit an object and every negative to
+fail at its designated source line with the expected diagnostic. Exit 2
+indicates unsupported cases with no unexpected outcomes. Exit 1 indicates
+an unexpected result. Inspect the printed log directory for details.
+Register new programs explicitly with their polarity in the script.
 
 Record the first diagnostic for each folder. Check the actual operation
 before classifying a rejection. A missing language feature, unsupported
@@ -28,7 +29,9 @@ a syntax update before the checker can see its original semantics.
 | Allocation outcomes | `allocation_outcome_forwarding` preserves success and failure through wrappers | Add a negative for duplicated or forged authority when integrating |
 | Control and ownership | `decision_outcome`, `decision_custody` | `decision_custody_stale` consumes through an alias saved before replacement |
 
-The first four families enter through System. If they stop at the same
+The System controls share an entry dependency. The independent
+`array_loop_heap` control grows from capacity one through eight pushes
+with CAllocator and checks the last element. If they stop at the same
 dependency, isolate that dependency once. Keep the independent CAllocator
 control in [frontend tests](../../src/4_semantics/frontend_test_support.zig)
 using `-Dtest-filter='compositional array growth'`. Pair the ordinary
