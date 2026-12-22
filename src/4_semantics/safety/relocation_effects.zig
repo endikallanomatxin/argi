@@ -1848,15 +1848,20 @@ pub const ReducedRelocations = struct {
                                         try self.lowerArgument(allocator, graph, arguments[1].value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                         const slot = output_slot orelse return error.InvalidInterface;
                                         const region = slot.region;
-                                        try requireObservationAccess(allocator, .{
+                                        const destination: ReferenceOperand = .{
                                             .region = region,
                                             .observation = .{ .region = region, .kind = .generation_snapshot },
-                                        }, statement, .backing_write, &sites, &reads);
-                                        try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.output_vacancy_step, .{
-                                            .target = slot,
-                                            .action = .{ .require = false },
-                                        });
-                                        try reads.append(allocator, booleanWrite(slot, true));
+                                        };
+                                        try reads.append(allocator, .{ .operation = .{ .access_observation = .{
+                                            .origin = destination.selection(),
+                                            .use = .{ .write = .{
+                                                .validation = try observationValidation(allocator, destination, statement, .write, &sites),
+                                                .operands = &.{},
+                                                .read_authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_authority_step),
+                                                .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
+                                                .mode = .{ .initialize = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.output_vacancy_step) },
+                                            } },
+                                        } } });
                                     }
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                     continue;
@@ -2246,7 +2251,7 @@ pub const ReducedRelocations = struct {
                                         .validation = validation,
                                         .operands = operands.items,
                                         .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
-                                        .projected_occupancy = if (projected) try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_occupancy_step) else null,
+                                        .mode = if (projected) .{ .projected = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_occupancy_step) } else .whole,
                                     } },
                                 } } });
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);

@@ -291,7 +291,10 @@ pub const Instruction = struct {
                 validation: Validation,
                 operands: []const Instruction,
                 authority: DiagnosticId,
-                projected_occupancy: ?DiagnosticId,
+                /// A projection preserves the containing value. Initialization
+                /// consumes vacancy. A whole plain store permits either state.
+                mode: union(enum) { whole, projected: DiagnosticId, initialize: DiagnosticId },
+                read_authority: ?DiagnosticId = null,
             },
         },
 

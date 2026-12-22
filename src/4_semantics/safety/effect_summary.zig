@@ -2886,21 +2886,22 @@ pub const EffectSummary = struct {
         }
 
         const commit = phase != .validate and access.use == .write;
-        const initialize = commit and access.use.write.projected_occupancy == null;
+        const initialize = commit and access.use.write.mode != .projected;
         if (phase != .validate and (access.use == .read or access.use == .write)) {
-            const authority: Property.Kind = if (commit) .authority else .read_authority;
-            const authority_diagnostic = if (commit) access.use.write.authority else access.use.read.authority;
-            const occupancy_diagnostic = if (commit) access.use.write.projected_occupancy else access.use.read.occupancy;
+            const vacancy = commit and access.use.write.mode == .initialize;
             const requirements = [_]struct { kind: Property.Kind, diagnostic: ?DiagnosticId }{
-                .{ .kind = authority, .diagnostic = authority_diagnostic },
-                .{ .kind = .authority, .diagnostic = if (commit) null else access.use.read.write_authority },
-                .{ .kind = .occupancy, .diagnostic = occupancy_diagnostic },
+                .{ .kind = .read_authority, .diagnostic = if (commit) access.use.write.read_authority else access.use.read.authority },
+                .{ .kind = .authority, .diagnostic = if (commit) access.use.write.authority else access.use.read.write_authority },
+                .{ .kind = .occupancy, .diagnostic = if (commit) switch (access.use.write.mode) {
+                    .whole => null,
+                    .projected, .initialize => |diagnostic| diagnostic,
+                } else access.use.read.occupancy },
             };
             for (requirements) |requirement| {
                 const diagnostic = requirement.diagnostic orelse continue;
-                const value = try mapTerms(&builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = .no }, &resolved);
+                const value = try mapTerms(&builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = if (vacancy and requirement.kind == .occupancy) .yes else .no }, &resolved);
                 resolved.clearRetainingCapacity();
-                if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = true, .origin = diagnostic }))
+                if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = !(vacancy and requirement.kind == .occupancy), .origin = diagnostic }))
                     return builder.sealTerminal(allocator);
             }
         }
@@ -8920,12 +8921,19 @@ test "compositional storage selection uses current versions and preserves the fr
     };
     const write: elementary.Instruction = .{ .operation = .{ .access_observation = .{
         .origin = origin,
-        .use = .{ .write = .{ .validation = validation, .operands = &.{}, .authority = @enumFromInt(19), .projected_occupancy = null } },
+        .use = .{ .write = .{ .validation = validation, .operands = &.{}, .authority = @enumFromInt(19), .mode = .whole } },
     } } };
     const read: elementary.Instruction = .{ .operation = .{ .access_observation = .{
         .origin = origin,
         .use = .{ .read = .{ .validation = validation, .authority = @enumFromInt(19), .occupancy = @enumFromInt(20) } },
     } } };
+    const vacancy: DiagnosticId = @enumFromInt(22);
+    var initialize = write;
+    initialize.operation.access_observation.use.write.mode = .{ .initialize = vacancy };
+    var published = try chosen.thenAccessInstructions(allocator, &.{initialize});
+    defer published.deinit(allocator);
+    var duplicate = try published.thenAccessInstructions(allocator, &.{initialize});
+    defer duplicate.deinit(allocator);
     var borrow = read;
     borrow.operation.access_observation.use.read.write_authority = @enumFromInt(21);
     var borrowed = try chosen.thenAccessInstructions(allocator, &.{borrow});
@@ -9022,6 +9030,10 @@ test "compositional storage selection uses current versions and preserves the fr
         try std.testing.expect(output[8].boolean == takes_left);
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = validation.backing.? }, try retired_access.executeChecked(allocator, &mapping, &input, &output, 1));
         const selected_occupancy: usize = if (takes_left) 13 else 14;
+        try std.testing.expectEqual(.normal, try published.executeChecked(allocator, &mapping, &input, &output, 1));
+        try std.testing.expectEqual(takes_left, output[13].boolean);
+        try std.testing.expectEqual(!takes_left, output[14].boolean);
+        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = vacancy }, try duplicate.executeChecked(allocator, &mapping, &input, &output, 1));
         try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(20) }, try borrowed.executeChecked(allocator, &mapping, &input, &output, 1));
         const permission: usize = if (takes_left) 9 else 10;
         input[permission].boolean = false;
@@ -10673,7 +10685,7 @@ test "compositional fixed and stored selections check reaching grants across a c
         } } };
         const write: elementary.Instruction = .{ .operation = .{ .access_observation = .{
             .origin = source.selection(),
-            .use = .{ .write = .{ .validation = validation, .operands = &.{read}, .authority = @enumFromInt(3), .projected_occupancy = null } },
+            .use = .{ .write = .{ .validation = validation, .operands = &.{read}, .authority = @enumFromInt(3), .mode = .whole } },
         } } };
         const call: EffectSummary.CallTransition = .{
             .coordinates = &.{4},
