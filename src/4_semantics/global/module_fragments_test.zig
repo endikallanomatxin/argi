@@ -267,6 +267,14 @@ test "semantic rollback retains bounded memory after repeated generic module add
     }
 }
 
+fn expectAnswer(a: std.mem.Allocator, graph: *g.GlobalSemanticGraph, diagnostics: *diagnostics_mod.Diagnostics, entry: g.GlobalFunctionId) !void {
+    const source = graph.declaration(graph.function(entry).declaration).source;
+    const values = try @import("../../execution/evaluate.zig").evaluate(a, graph, diagnostics, entry, &.{}, source, .{});
+    defer a.free(values);
+    try std.testing.expectEqual(@as(usize, 1), values.len);
+    try std.testing.expectEqual(@as(i128, 42), graph.node(values[0]).content.int_literal);
+}
+
 test "module fragments retain declaration identities and share lexical and qualified lookup" {
     const a = std.testing.allocator;
     const base_source = "Secret := (._value: Int32)\n_hidden := () -> (.result: Int32) { result = 42 }";
@@ -306,19 +314,7 @@ test "module fragments retain declaration identities and share lexical and quali
     try std.testing.expectEqual(@as(g.GlobalModuleId, @enumFromInt(0)), result.graph.module_aliases.items[0].target);
     try std.testing.expectEqual(@as(g.GlobalModuleId, @enumFromInt(1)), result.graph.moduleForDeclaration(result.graph.functions.items[1].declaration).?);
 
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    var diagnostics = try diagnostics_mod.Diagnostics.init(&a, &.{});
-    defer diagnostics.deinit();
-    var safety = @import("../safety/checker.zig").SafetyChecker.init(scratch.allocator(), &diagnostics, &result.graph);
-    defer safety.deinit();
-    try safety.analyze();
-    var lower = try @import("../../5_codegen/bytecode/lower.zig").Lower.init(scratch.allocator(), &result.graph, .{});
-    lower.annotations = &safety.annotations;
-    const program = try lower.compile(@enumFromInt(2));
-    var vm = try @import("../../execution/vm.zig").Vm.init(a, program, .{});
-    defer vm.deinit();
-    try std.testing.expectEqual(@as(i128, 42), (try vm.invoke(@enumFromInt(2), &.{}))[0].integer);
+    try expectAnswer(a, &result.graph, &source_diagnostics, @enumFromInt(2));
 }
 
 test "module fragments reject cross-fragment ordinary overloads" {
@@ -392,19 +388,9 @@ test "module fragments select contract implementations in the shared namespace" 
     defer result.deinit(a);
     const functions = try result.graph.functionsNamed(a, "answer");
     try std.testing.expectEqual(@as(usize, 1), functions.len);
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
     var diagnostics = try diagnostics_mod.Diagnostics.init(&a, &.{});
     defer diagnostics.deinit();
-    var safety = @import("../safety/checker.zig").SafetyChecker.init(scratch.allocator(), &diagnostics, &result.graph);
-    defer safety.deinit();
-    try safety.analyze();
-    var lower = try @import("../../5_codegen/bytecode/lower.zig").Lower.init(scratch.allocator(), &result.graph, .{});
-    lower.annotations = &safety.annotations;
-    const program = try lower.compile(functions[0]);
-    var vm = try @import("../../execution/vm.zig").Vm.init(a, program, .{});
-    defer vm.deinit();
-    try std.testing.expectEqual(@as(i128, 42), (try vm.invoke(functions[0], &.{}))[0].integer);
+    try expectAnswer(a, &result.graph, &diagnostics, functions[0]);
 }
 
 fn appendFragmentWithAllocationFailures(allocator: std.mem.Allocator, modules: *const [2]module.ModuleSemanticGraph) !void {
@@ -591,16 +577,7 @@ test "checked module decisions select source fragments without evaluating discar
     try std.testing.expectEqual(@as(usize, 1), declarations.len);
     const declaration = checked.graph.declaration(declarations[0]);
     try std.testing.expectEqual(std.mem.indexOf(u8, source, "answer").?, declaration.source.offset);
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    var safety = @import("../safety/checker.zig").SafetyChecker.init(scratch.allocator(), &diagnostics, &checked.graph);
-    defer safety.deinit();
-    try safety.analyze();
-    var lower = try @import("../../5_codegen/bytecode/lower.zig").Lower.init(scratch.allocator(), &checked.graph, .{});
-    lower.annotations = &safety.annotations;
-    var vm = try @import("../../execution/vm.zig").Vm.init(a, try lower.compile(declaration.function_id.?), .{});
-    defer vm.deinit();
-    try std.testing.expectEqual(@as(i128, 42), (try vm.invoke(declaration.function_id.?, &.{}))[0].integer);
+    try expectAnswer(a, &checked.graph, &diagnostics, declaration.function_id.?);
 }
 
 test "cached modules retain executable condition recipes and source identities" {
