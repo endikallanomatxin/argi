@@ -26,6 +26,7 @@ a syntax update before the checker can see its original semantics.
 
 | Family | Positive controls | Required rejection |
 | --- | --- | --- |
+| Ordinary authority | Concurrency 333 copies a shared handle, 344 keeps sequential aliases legal, 336 uses a sibling and 337 recovers access | 334X reads shared storage, 346X replaces it and 362X reads it after conditional sharing |
 | Projected construction | `projected_init` initializes two sibling result fields through calls and reads both references | A partial result must not publish the uninitialized sibling |
 | Dynamic array | `dynamic_array_straight`, `dynamic_array_reserved`, `dynamic_array_growth` | `dynamic_array_stale` reads an element through an alias saved before reserve |
 | Element observation without System | `array_view_live` reads the saved element and `array_view_failed_growth` reads it through two functions after the allocator rejects the second request | `array_view_stale` reads the same element after successful growth. Require a retired backing or expired generation diagnostic at the saved read. |

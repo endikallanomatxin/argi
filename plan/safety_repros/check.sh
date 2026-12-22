@@ -66,6 +66,15 @@ probe() {
 p=plan/safety_repros
 t=tests/feature_tests
 expired='reference requires live backing storage|reference observes an expired storage generation'
+overlap='ordinary access overlaps concurrently shared storage'
+# Exercise the authority transition before any worker, FFI or allocator.
+probe "$t/concurrency/344_concurrent_alias_sequential_mutation"
+probe "$t/concurrency/333_concurrent_alias_copy"
+probe "$t/concurrency/334X_concurrent_alias_owner_access" 'x ::= cell.value' "$overlap"
+probe "$t/concurrency/346X_concurrent_alias_replacement" 'cell = Cell(2)' "$overlap"
+probe "$t/concurrency/362X_concurrent_alias_branch_overlap" 'result = cell.value' "$overlap"
+probe "$t/concurrency/336_concurrent_alias_disjoint_sibling"
+probe "$t/concurrency/337_concurrent_alias_recovery"
 probe "$t/types/432_acquisition_receipt_loop"
 probe "$t/types/433X_acquisition_receipt_stale" 'second ::= forward' "$expired"
 probe "$t/ownership/425_anonymous_owner_cleanup"

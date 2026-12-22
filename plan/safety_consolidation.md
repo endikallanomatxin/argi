@@ -3,6 +3,33 @@
 [Release order](0.5.md) · [Graph design](sparse_effect_graph.md) ·
 [Programs](safety_repros/README.md)
 
+## Ordinary authority before handoff
+
+At `deea3b83a` the production compiler emits objects for concurrency
+334X, 346X and 362X. They read, replace or conditionally read a shared
+place without recovery. The [language rule](../description/32_references.md#concurrent-references)
+applies immediately on sharing, even when the handle is unused. The
+three cases need neither a task nor an allocator. Unsupported worker
+submission cannot protect them.
+
+Audit both ends of the graph. Creating `$$&place` must change ordinary
+authority even when the result dies. A read of an initialized scalar,
+an address, a move, a write and implicit cleanup must each check the
+reaching grant for the affected footprint. Preserve the transition
+through branches, summary projection and substitution of aliases.
+If the transition cannot be represented, report unsupported at creation.
+That contains the bug while leaving the acceptance condition open.
+
+* Require the overlap diagnostic at the actual use in all three negatives.
+  Keep copying a shared handle (333) and sequential mutable aliases (344)
+  legal. Permit a disjoint sibling (336) and verified recovery (337).
+* Repeat through an ordinary call and a saved reference. Check overlapping
+  union fields, an old ordinary observation, a stale shared copy and a
+  recovery with a pending loan. Recovery must preserve outstanding custody.
+* Remove any path that skips the grant by consulting occupancy alone.
+  A second visitor or a blacklist of syntactic forms would leave other
+  routes to the same storage unchecked.
+
 ## Cross-boundary evidence
 
 **The graph is the production checker. The open question is whether one
@@ -14,15 +41,17 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` has 35 programs including ownership 427 and 428X.
-Nine returned zero and seven failed at the intended use.
-Fourteen positives and five negatives stopped at unsupported semantics.
-None had an unexpected result.
+and `--run-positives` on compiler `deea3b83a` now has 42 programs.
+Eleven returned zero and seven failed at the intended use.
+Sixteen positives and five negatives stopped at unsupported semantics.
+The three unsafe acceptances above make the command exit 1. The previous
+35 controls had no unexpected outcomes and missed this entire transition.
 The default object-only run checks less. Neither mode substitutes for
 the release suite.
 
 | Question | Evidence | Missing proof |
 | --- | --- | --- |
+| Can ordinary access be suspended? | 333 and 344 execute | 334X, 346X and 362X compile. 336 and 337 are blocked |
 | Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
@@ -31,9 +60,16 @@ the release suite.
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | Thirteen programs stop at the same network import, including four negatives | Audit the native footprint once. Repeat the independent controls even after System builds |
 
-The 33 cases shared with `0cbe31a14` kept the same classifications.
-Ownership 427 and 428X are new controls. Report these separately. A shared dependency
-can change many rows without proving another safety property.
+An independent Debug spot check of `deea3b83a` passed 20 of 52 fixture
+directories (20 of 53 Zig tests, including a wrapper check). Eight of 26
+positive and twelve of 26 negative directories passed. The sample took
+two of each polarity per category, ordered by ascending SHA-256 of
+`argi-0.5/` followed by the repository-relative fixture directory without
+a trailing slash. Categories were basics, types, ownership, collections,
+concurrency, contracts, polymorphism, execution, c_interop, system, text,
+functions and control_flow. This is a breadth check, not an estimate of
+overall pass rate. Inspect failures by first cause and distinguish a
+diagnostic mismatch from an accepted negative.
 
 ### What to change next
 
