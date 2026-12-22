@@ -271,6 +271,16 @@ published effect even for an unused argument. The former closed-call
 evaluator, inference of an anonymous result from one forwarded argument
 and separate numeric comparison schedule have been removed.
 
+An owning move under a call or constructor also produces a typed operand.
+Taking a field vacates its custody position and renews its version before
+the next operand runs. Taking the entire carrier also vacates the root.
+Both operations move the selected descendants, including receipts that
+can share a path with the enclosing owner. The enclosing expression
+consumes that captured value. It has no second opportunity to inspect
+or move the original storage. Explicit destruction uses the same place
+and access checks. At the call boundary a returned token competes with
+destruction, forwarding and retention under the same guards.
+
 The remaining limit is traversal after a selection becomes opaque.
 A captured observation can already pass through a call. Reading further
 fields of its referent still needs a stable path in some cases. Reject

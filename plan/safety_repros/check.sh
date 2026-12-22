@@ -70,6 +70,8 @@ probe "$t/types/432_acquisition_receipt_loop"
 probe "$t/types/433X_acquisition_receipt_stale" 'second ::= forward' "$expired"
 probe "$t/ownership/425_anonymous_owner_cleanup"
 probe "$t/ownership/426X_anonymous_owner_expired_remainder" 'self&.number = self&.borrow&' 'reference observes an expired storage generation'
+probe "$t/ownership/427_selected_owner_remainder"
+probe "$t/ownership/428X_expired_stored_owner" 'self&.counter& = self&.counter&' 'reference observes an expired storage generation'
 for name in projected_init decision_outcome decision_custody allocation_outcome_forwarding array_view_live array_loop_heap array_view_failed_growth array_view_two_allocators array_owner_custody dynamic_array_straight dynamic_array_reserved dynamic_array_growth string_straight string_growth array_owned_strings_straight array_owned_strings array_owned_strings_loop_refreshed; do
     probe "$p/$name"
 done

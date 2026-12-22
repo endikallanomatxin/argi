@@ -4757,18 +4757,31 @@ pub const EffectSummary = struct {
             return true;
         }
 
-        /// Resolve after binding. The same incoming obligation may be
-        /// carried by a value parameter or a lexical storage position.
-        pub fn consumedCustodyRegion(self: BoundView, allocator: std.mem.Allocator, index: usize) !?u32 {
-            const check = self.effect.checks.items[index];
-            std.debug.assert(check.consumes);
-            return switch (try self.leaf(check.operand, allocator) orelse return error.UnsupportedProjection) {
+        pub const Disposition = union(enum) { destruction: usize, result: usize };
+
+        /// A consumed token and a returned one are competing destinations
+        /// for the same entry obligation. Resolve both after substitution,
+        /// under the guards of the term that actually carries the token.
+        pub fn custodyOrigin(self: BoundView, allocator: std.mem.Allocator, use: Disposition) !?u32 {
+            const root = switch (use) {
+                .destruction => |index| blk: {
+                    const check = self.effect.checks.items[index];
+                    std.debug.assert(check.consumes);
+                    break :blk check.operand;
+                },
+                .result => |port| blk: {
+                    std.debug.assert(self.effect.ports[port].kind.isCustody());
+                    break :blk self.effect.outputs.items[port];
+                },
+            };
+            return switch (try self.leaf(root, allocator) orelse return error.UnsupportedProjection) {
                 .input => |formal| blk: {
                     const actual_port = self.actual(formal) orelse return error.UnsupportedProjection;
                     if (!actual_port.kind.isCustody()) return error.InvalidInterface;
                     break :blk actual_port.region;
                 },
                 .fresh_custody => null,
+                .vacant_custody => if (use == .result) null else error.UnsupportedProjection,
                 else => error.UnsupportedProjection,
             };
         }
@@ -11273,7 +11286,7 @@ test "sparse compositional graph factors destruction without losing the selected
         defer decisions.deinit(a);
         const binding = [_]u32{ EffectSummary.literalControlBinding(choice), 1, 0 };
         const view: EffectSummary.BoundView = .{ .effect = effect, .binding = &binding, .ports = ports[1..], .decisions = &decisions };
-        try std.testing.expectEqual(@as(?u32, if (choice) 1 else 2), try view.consumedCustodyRegion(a, 0));
+        try std.testing.expectEqual(@as(?u32, if (choice) 1 else 2), try view.custodyOrigin(a, .{ .destruction = 0 }));
         var bound = try effect.rebind(a, ports[1..], &binding);
         defer bound.deinit(a);
         const live = EffectSummary.Value{ .custody = 42 };

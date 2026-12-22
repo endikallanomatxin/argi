@@ -8,13 +8,14 @@
 **The graph is the production checker. The open question is whether one
 evaluated value can keep its identity, dependencies and obligations when
 its original place stops being visible.** Two independently created
-owners can reach a selector without local bindings. The survivor retains
-the capture used by its destructor. A hidden member or a submitted worker
+owners can reach a selector without local bindings. A borrowed record
+can also give up one owner while keeping the other. Each retains the
+capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
-The Linux Debug [matrix](safety_repros/check.sh) at compiler revision
-`0b9287a1b` with one frontend worker and `--run-positives` has 33
-programs. Eight returned zero and six failed at the intended use.
+The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
+and `--run-positives` has 35 programs including ownership 427 and 428X.
+Nine returned zero and seven failed at the intended use.
 Fourteen positives and five negatives stopped at unsupported semantics.
 None had an unexpected result.
 The default object-only run checks less. Neither mode substitutes for
@@ -22,7 +23,7 @@ the release suite.
 
 | Question | Evidence | Missing proof |
 | --- | --- | --- |
-| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 and 426X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
+| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
@@ -30,9 +31,8 @@ the release suite.
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | Thirteen programs stop at the same network import, including four negatives | Audit the native footprint once. Repeat the independent controls even after System builds |
 
-The 31 cases shared with `1f8c43043` kept the same classifications.
-One first diagnostic changed in `decision_outcome`. Ownership 425 and
-426X are new controls. Report these separately. A shared dependency
+The 33 cases shared with `0cbe31a14` kept the same classifications.
+Ownership 427 and 428X are new controls. Report these separately. A shared dependency
 can change many rows without proving another safety property.
 
 ### What to change next
@@ -93,6 +93,14 @@ Measure live working memory and retained publications with the
   of two regions or returns both.
   Aliasing those results must make a repeated retirement fail. Permuting
   the ports must preserve any outstanding destruction obligation.
+* **Extraction.** Ownership 427 compares both member choices and counts
+  the two cleanups separately in native code and in the VM. In 428X
+  only the member left in the record reads an expired capture. The
+  `compositional extraction` controls compare a direct move with a
+  helper that takes a field. They check the old view of each sibling,
+  a whole-record move after extraction and two arguments that compete
+  for the same field. These tests select a statically identifiable
+  member. They provide no evidence for anonymous populations.
 * **Replacement.** With a known lexical destination the plan freezes
   the generation before preparing the new value. The VM tests compare
   destructor order for direct and indirect writes. Consuming the old

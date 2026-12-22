@@ -3488,6 +3488,74 @@ test "compositional anonymous owners account for cleanup of the selected value a
     });
 }
 
+test "compositional extraction consumes exactly the selected subtree at operand evaluation" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const schema =
+        \\Item := (.capture: &Int32, .weight: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () { self&.weight = self&.capture& })
+        \\Pair := (.left: Item, .right: Item)
+        \\take := (.p: $&Pair) -> (.out: Item) { out = ~p&.left }
+        \\pull := (.p: $&Item) -> (.out: Item) { out = ~p& }
+        \\pass := (.item: Item) -> (.out: Item) { out = ~item }
+        \\both := (.x: Item, .y: Item) -> () {
+        \\    a ::= ~x
+        \\    b ::= ~y
+        \\}
+        \\main := () -> () {
+        \\    p :: Int32 = 1
+        \\    q :: Int32 = 2
+        \\
+    ;
+    const pair = schema ++
+        \\    pair :: Pair = (
+        \\        .left = (.capture = &p, .weight = 10)
+        \\        .right = (.capture = &q, .weight = 20)
+        \\    )
+        \\    saved ::= &pair.left.weight
+        \\    sibling ::= &pair.right.weight
+        \\
+    ;
+    inline for (.{ "pass(~pair.left)", "pass(take($&pair))" }, 0..) |take, index| {
+        const code = pair ++ "    item ::= " ++ take ++ "\n";
+        const label = std.fmt.comptimePrint("extract_{d}", .{index});
+        _ = try environment.check(.{
+            .name = label ++ "_live",
+            .files = &.{.{ .path = "main.rg", .code = code ++ "    n ::= sibling&\n}" }},
+        });
+        _ = try environment.check(.{
+            .name = label ++ "_stale",
+            .files = &.{.{ .path = "main.rg", .code = code ++ "    n ::= saved&\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "saved&" },
+        });
+        _ = try environment.check(.{
+            .name = label ++ "_incomplete",
+            .files = &.{.{ .path = "main.rg", .code = code ++ "    all ::= ~pair\n}" }},
+            .diagnostic = .{ .message = "cannot move a value from an empty slot", .marker = "~pair\n}" },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "extract_distinct_arguments",
+        .files = &.{.{ .path = "main.rg", .code = pair ++ "    both(~pair.left, ~pair.right)\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "extract_alias_arguments",
+        .files = &.{.{ .path = "main.rg", .code = pair ++ "    both(~pair.left, take($&pair))\n}" }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot", .marker = "~p&.left" },
+    });
+    _ = try environment.check(.{
+        .name = "extract_whole",
+        .files = &.{.{ .path = "main.rg", .code = schema ++
+            \\    one :: Item = (.capture = &p, .weight = 1)
+            \\    before ::= &one.weight
+            \\    item ::= pull($&one)
+            \\    n ::= before&
+            \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "before&" },
+    });
+}
+
 test "production compositional safety rejects cleanup borrowing mutable module storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

@@ -1195,10 +1195,9 @@ pub const FunctionEffects = struct {
                 }
                 if (block.action != .statement) continue;
                 // Boundary discovery must not reject an unreachable call.
-                const cleanup = (cleanupAt(graph, &snapshots, block.action.statement) catch continue) orelse continue;
-                const binding = cleanup.binding;
-                if (!cleanup.through and ownerRegion(boundary.items, value_ports.items, binding) == null) continue;
-                if (field_receiver == null and (cleanup.through or block.cleanup == .field or graph.node(block.action.statement).content == .function_call)) {
+                if (field_receiver != null) continue;
+                const cleanup = (cleanupAt(graph, block.action.statement) catch continue) orelse continue;
+                if (cleanup.target == .explicit or block.cleanup == .field) {
                     // A consumed child needs a receiver distinct from its live parent.
                     field_receiver = Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + graph.nodes.items.len + 1) orelse return error.GraphTooLarge);
                     try appendStoragePorts(allocator, &ports, field_receiver.?);
@@ -1331,7 +1330,7 @@ pub const FunctionEffects = struct {
                         if (block.operand == .replacement) {
                             const prepared = block.operand.replacement;
                             const place = try Place.moved(graph, &snapshots, prepared);
-                            const source = ownerPorts(try place.take(allocator, graph, boundary.items, value_ports.items, prepared, &sites, &operations));
+                            const source = try place.requireConsumption(allocator, graph, boundary.items, value_ports.items, prepared, .move, &sites, &operations);
                             const destination = for (boundary.items) |port| {
                                 if (port.property.kind == .value_generation and port.property.region == field) break port;
                             } else return error.UnsupportedReplacement;
@@ -1343,7 +1342,7 @@ pub const FunctionEffects = struct {
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 } },
                             } } });
-                            try moveContents(allocator, value_ports.items, place.binding, boundary.items, destination.binding, destination.projections, .{
+                            try moveContents(allocator, value_ports.items, place, boundary.items, destination.binding, destination.projections, .{
                                 .source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 .destination = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
                             }, &operations);
@@ -1360,7 +1359,7 @@ pub const FunctionEffects = struct {
                         .condition => |condition| try captureWrite(graph, &snapshots, null, condition.expression),
                         else => null,
                     };
-                    const destruction = if (statement_site) |site| try cleanupAt(graph, &snapshots, site) else null;
+                    const destruction = if (statement_site) |site| try cleanupAt(graph, site) else null;
                     const evaluated_site = if (destruction == null) statement_site else null;
                     if (if (write) |update| update.operand else evaluated_site) |site| {
                         const projection: CallProjection = if (write != null) callProjection(graph, site) else .{ .site = site, .index = 0 };
@@ -1475,10 +1474,6 @@ pub const FunctionEffects = struct {
                                     if (shape != .reference) return error.UnsupportedBody;
                                     const owner_binding: Graph.GlobalBindingId = @enumFromInt(Property.lexicalOrdinal(borrow.region));
                                     const owner = ownerRegion(boundary.items, value_ports.items, owner_binding) orelse return error.InvalidInterface;
-                                    for (arguments) |other| {
-                                        const actual = graph.node(other.value).content;
-                                        if (actual == .move_value and (try Place.moved(graph, &snapshots, other.value)).binding == owner_binding) return error.UnsupportedBody;
-                                    }
                                     if (borrow.region != owner) try requireOwner(allocator, graph, boundary.items, value_ports.items, owner_binding, owner, &.{}, argument.value, .read, &sites, &reads);
                                     if (borrow.region == owner) {
                                         if (borrow.observation.kind == .generation_snapshot)
@@ -1499,15 +1494,7 @@ pub const FunctionEffects = struct {
                                     try close_borrows.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = borrow.region, .cause = .scope } } });
                                     continue;
                                 }
-                                if (operand.content == .move_value and value_shape.transport(graph, operand.ty orelse return error.UnsupportedBody).movesOwner()) {
-                                    const place = try Place.moved(graph, &snapshots, argument.value);
-                                    const region = try place.take(allocator, graph, boundary.items, value_ports.items, argument.value, &sites, &reads);
-                                    // The callee receives the value, not its former storage.
-                                    if (Property.isLexicalRegion(region))
-                                        try reads.append(allocator, semantics.retireObservation(region));
-                                } else {
-                                    try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
-                                }
+                                try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                             }
                             const selected_result = if (write != null) blk: {
                                 // A call with no output ports still initializes
@@ -1827,19 +1814,23 @@ pub const FunctionEffects = struct {
                         }
                     }
                     if (statement_site) |statement| {
-                        const node = graph.node(statement).content;
                         if (destruction) |plan| {
                             var cleanup = plan;
-                            const explicit = node == .function_call;
                             if (cleanup.allow_untracked_complete) return error.UnsupportedCleanup;
-                            const binding = cleanup.binding;
                             const arena = edge_arena.allocator();
-                            const through = cleanup.through;
-                            if (through and !explicit) return error.UnsupportedCleanup;
                             var activation_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer activation_ops.deinit(allocator);
                             var path: std.ArrayList(Projection) = .empty;
-                            var owner: ?[2]Property = if (through) null else ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup);
+                            const explicit = cleanup.target == .explicit;
+                            const place: Place = switch (cleanup.target) {
+                                .automatic => |binding| .{ .binding = binding },
+                                .explicit => |operand| try Place.resolve(graph, boundary.items, &snapshots, .{ .indirect = operand }, .{ .allocator = arena, .reverse = &path }),
+                            };
+                            const binding = place.binding;
+                            const owner = if (explicit)
+                                try place.requireConsumption(allocator, graph, boundary.items, value_ports.items, statement, .destroy, &sites, &activation_ops)
+                            else
+                                ownerPorts(ownerRegion(boundary.items, value_ports.items, binding) orelse return error.UnsupportedCleanup);
                             if (block.cleanup == .field or block.cleanup == .variant) {
                                 const step = if (block.cleanup == .field) block.cleanup.field else block.cleanup.variant;
                                 var ancestor: ?u32 = step;
@@ -1873,64 +1864,30 @@ pub const FunctionEffects = struct {
                                 self.failure = .{ .function = function, .site = cleanup_site.operation };
                                 return cleanup_site.deferred.?;
                             }
-                            var retiring_slot: ?Snapshots.Slot = null;
+                            const projected = place.member().len != 0;
                             if (explicit) {
-                                const arguments = try selectedCallArguments(graph, cleanup.input.?, graph.function(cleanup.deinit_fn.?).input);
-                                const operand = arguments[0].value;
-                                const place = try StorageOperand.selected(graph, &snapshots, operand, .{ .allocator = arena, .reverse = &path });
-                                const base = if (through) blk: {
-                                    if (place != .indirect) return error.UnsupportedCleanup;
-                                    try path.append(arena, .dereference);
-                                    const parent = if (snapshots.atOperand(graph, operand)) |slot| observed: {
-                                        try checkSelection(allocator, slot, statement, &sites, &activation_ops);
-                                        retiring_slot = slot;
-                                        break :observed try slot.observed();
-                                    } else try resolveReference(graph, allocator, boundary.items, &snapshots, place.indirect, &.{});
-                                    if (parent.originProperty() != null) return error.UnsupportedCleanup;
-                                    try requireObservationAccess(allocator, parent, statement, .{ .value = true }, &sites, &activation_ops);
-                                    if (path.items.len == 1) {
-                                        owner = storageOwnerPorts(parent.region);
-                                        try requireCustody(allocator, null, owner.?[0], true, statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
-                                    }
-                                    break :blk place.indirect;
-                                } else if (place == .direct) place.direct else return error.UnsupportedCleanup;
-                                if (try forwardedBinding(graph, base) != binding) return error.UnsupportedCleanup;
-                                std.mem.reverse(Projection, path.items);
-                                if (through) try requireIntact(.value, allocator, graph, boundary.items, snapshots.atOperand(graph, operand), binding, path.items[1..], statement, DiagnosticSite.destroy_occupancy_step, &sites, &activation_ops);
+                                if (projected and !place.through()) try place.requireIndependent(graph);
                                 if (self.annotations) |annotations| {
-                                    try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = operand });
+                                    try annotations.setCall(allocator, statement, .{ .consumes_auto_deinit = cleanup.target.explicit });
                                 }
                             }
-                            const partial = explicit and !through and path.items.len != 0;
-                            if (partial) {
-                                // A custom destructor needs a complete receiver. Its
-                                // partial-storage fallback is a different cleanup plan.
-                                var parent = graph.binding(binding).ty;
-                                for (path.items) |projection| {
-                                    if (!value_shape.independentFields(graph, parent) or @import("../global/types.zig").hasDestructor(graph, parent))
-                                        return error.UnsupportedCleanup;
-                                    parent = value_shape.projectedType(graph, parent, projection) orelse return error.UnsupportedCleanup;
-                                }
-                            }
-                            if (explicit and !through) try requireOwner(allocator, graph, boundary.items, value_ports.items, binding, owner.?[1].region, path.items, statement, .destroy, &sites, &activation_ops);
                             const owner_path = custodyPath(path.items);
-                            const custody = if (owner_path.len == 0 or (through and owner != null)) owner.?[0] else blk: {
+                            const custody = if (owner_path.len == 0 or (place.through() and !projected)) owner[0] else blk: {
                                 const leaf = findValuePort(value_ports.items, binding, owner_path, .value_custody) orelse
                                     findValuePort(boundary.items, binding, owner_path, .value_custody) orelse return error.UnsupportedCleanup;
                                 break :blk leaf.property;
                             };
-                            const projected = owner == null or partial;
                             // Every destruction has the same postcondition. A
                             // destructor call delays it until normal return.
                             var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
                             const whole = !projected and block.cleanup != .field;
                             if (whole or owner_path.len != 0)
                                 try retireSubtree(arena, boundary.items, value_ports.items, binding, owner_path, &retirement);
-                            if (whole) try vacate(arena, &retirement, owner.?[1]);
+                            if (whole) try vacate(arena, &retirement, owner[1]);
                             // The selecting operand now names the vacant position.
                             // Reads still require custody. Earlier copies keep their
                             // old version, including copies made by the destructor.
-                            if (retiring_slot) |writer| {
+                            if (projected) if (place.selected) |writer| {
                                 const field = writer.selection.?.owner orelse return error.UnsupportedProjection;
                                 if (field.region != custody.region) return error.UnsupportedProjection;
                                 try retirement.append(arena, .{ .operation = .{ .property = .{
@@ -1938,7 +1895,7 @@ pub const FunctionEffects = struct {
                                     .source = fieldVersion(field.region),
                                     .action = .copy,
                                 } } });
-                            }
+                            };
                             if (whole and custody.kind == .custody and block.cleanup != .finish) {
                                 try retirement.append(arena, .{
                                     .operation = .{ .property = .{ .target = custody, .action = .destroy_custody } },
@@ -1962,7 +1919,7 @@ pub const FunctionEffects = struct {
                                     custody.region
                                 else
                                     try lexicalOwner(binding);
-                                const direct = owner != null and owner.?[0].region == receiver;
+                                const direct = owner[0].region == receiver;
 
                                 // Materialize the consuming argument in lexical storage.
                                 // Only normal returns reach the storage retirement below.
@@ -1973,7 +1930,7 @@ pub const FunctionEffects = struct {
                                     [_]effect_instruction.Instruction{booleanWrite(.{ .region = receiver, .kind = .occupancy }, true)};
                                 var arguments_ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 try arguments_ops.appendSlice(arena, activation_ops.items);
-                                if (!explicit) try arguments_ops.append(arena, guardInstruction(owner.?[1], true));
+                                if (!explicit) try arguments_ops.append(arena, guardInstruction(owner[1], true));
                                 if (block.cleanup == .field and owner_path.len != 0) {
                                     // The envelope can remain occupied after explicit
                                     // field destruction. Skip only the vacant child.
@@ -1983,7 +1940,7 @@ pub const FunctionEffects = struct {
                                     } } };
                                     var vacant = available;
                                     vacant.operation.property.action = .{ .require_available = false };
-                                    var skip: effect_instruction.Instruction.Cursor = .{ .remaining = &.{ guardInstruction(owner.?[1], true), vacant } };
+                                    var skip: effect_instruction.Instruction.Cursor = .{ .remaining = &.{ guardInstruction(owner[1], true), vacant } };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                                     row.transitions.appendAssumeCapacity(.{
                                         .effect = try identity.publishOnInterface(allocator, &skip),
@@ -1993,8 +1950,8 @@ pub const FunctionEffects = struct {
                                 }
                                 // Check the carrier after the activation guards. A
                                 // temporary receiver cannot authorize its own extraction.
-                                if (!through and !explicit and owner.?[1].kind == .occupancy)
-                                    try arguments_ops.append(arena, try placeGrant(allocator, &sites, statement, owner.?[1].region, .write));
+                                if (!explicit and owner[1].kind == .occupancy)
+                                    try arguments_ops.append(arena, try placeGrant(allocator, &sites, statement, owner[1].region, .write));
                                 if (!direct) try arguments_ops.appendSlice(arena, &open);
                                 const mapping = try arena.alloc(u32, callee.inputs.len);
                                 var origins: std.ArrayList(?Property) = .empty;
@@ -2007,7 +1964,6 @@ pub const FunctionEffects = struct {
                                     const selected = try std.mem.concat(arena, Projection, &.{ path.items, formal.projections[1..] });
                                     const kind = formal.property.kind;
                                     if (kind.isValueProperty() or kind == .variant_tag) {
-                                        const place: Place = .{ .binding = binding };
                                         const leaf = place.property(boundary.items, value_ports.items, selected, kind) orelse return error.UnsupportedCleanup;
                                         slot.* = try propertyCoordinate(ports.items, leaf);
                                         continue;
@@ -2038,7 +1994,7 @@ pub const FunctionEffects = struct {
                                     });
                                 }
                                 if (explicit) continue;
-                                const vacant = try publishGuard(allocator, &identity, owner.?[1], false);
+                                const vacant = try publishGuard(allocator, &identity, owner[1], false);
                                 row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
                             } else {
                                 const variants = if (cleanup.deinit_fn == null)
@@ -2049,13 +2005,13 @@ pub const FunctionEffects = struct {
                                 defer operations.deinit(allocator);
                                 const diagnostic = try internSite(allocator, &sites, cleanup_site);
                                 if (variants) |range| {
-                                    var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner.?[1], false)} };
+                                    var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner[1], false)} };
                                     try row.transitions.ensureUnusedCapacity(allocator, 1);
                                     row.transitions.appendAssumeCapacity(.{
                                         .effect = try identity.publishOnInterface(allocator, &vacant_stream),
                                         .target = edge.destination,
                                     });
-                                    try operations.append(allocator, guardInstruction(owner.?[1], true));
+                                    try operations.append(allocator, guardInstruction(owner[1], true));
                                     for (graph.variants.items[range.start..][0..range.len], 0..) |variant, ordinal| {
                                         const payload = variant.payload_type orelse continue;
                                         if (!value_shape.containsCustody(graph, payload)) continue;
@@ -2064,9 +2020,9 @@ pub const FunctionEffects = struct {
                                         check.diagnostic = diagnostic;
                                         try operations.append(allocator, check);
                                     }
-                                    try clearOwner(allocator, &operations, owner.?);
+                                    try clearOwner(allocator, &operations, owner);
                                 } else {
-                                    var check = guardInstruction(owner.?[1], false);
+                                    var check = guardInstruction(owner[1], false);
                                     check.diagnostic = diagnostic;
                                     try operations.append(allocator, check);
                                 }
@@ -3215,21 +3171,20 @@ pub const FunctionEffects = struct {
         // A selected destructor has the same receiver and effects whether
         // invoked explicitly or by lexical cleanup. Only activation differs.
         const Cleanup = struct {
-            binding: Graph.GlobalBindingId,
-            through: bool,
+            target: union(enum) { automatic: Graph.GlobalBindingId, explicit: Site },
             deinit_fn: ?Graph.GlobalFunctionId,
             input: ?Site,
             self_field_index: u32 = 0,
             allow_untracked_complete: bool = false,
         };
 
-        fn cleanupAt(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, site: Site) !?Cleanup {
+        fn cleanupAt(graph: *const Graph.GlobalSemanticGraph, site: Site) !?Cleanup {
             const node = graph.node(site).content;
             if (node == .auto_deinit_binding) {
                 const plan = graph.auto_deinits.items[@intFromEnum(node.auto_deinit_binding)];
+                if (plan.storage == .projected and graph.node(plan.storage.projected.target).content != .binding_use) return error.UnsupportedCleanup;
                 return .{
-                    .binding = plan.ownerBinding() orelse return error.UnsupportedCleanup,
-                    .through = plan.storage == .projected and graph.node(plan.storage.projected.target).content != .binding_use,
+                    .target = .{ .automatic = plan.ownerBinding() orelse return error.UnsupportedCleanup },
                     .deinit_fn = plan.deinit_fn,
                     .input = plan.input,
                     .self_field_index = plan.self_field_index,
@@ -3242,14 +3197,7 @@ pub const FunctionEffects = struct {
             if (!function.flags.is_deinit) return null;
             if (call.callee_value != null or function.input.len != 1) return error.UnsupportedCleanup;
             const arguments = try selectedCallArguments(graph, call.input, function.input);
-            const operand = arguments[0].value;
-            const place = try StorageOperand.selected(graph, snapshots, operand, null);
-            const base = graph.node(switch (place) {
-                .direct => |root| root,
-                .indirect => |root| root,
-            }).content;
-            if (base != .binding_use) return error.UnsupportedCleanup;
-            return .{ .binding = base.binding_use, .through = place == .indirect, .deinit_fn = call.callee, .input = call.input };
+            return .{ .target = .{ .explicit = arguments[0].value }, .deinit_fn = call.callee, .input = call.input };
         }
 
         fn cleanupPublication(self: *Publisher, cleanup: Cleanup, failure_site: *DiagnosticSite) !?*const FunctionEffects {
@@ -3472,21 +3420,21 @@ pub const FunctionEffects = struct {
             const child = value_shape.projectedType(graph, graph.binding(source).ty, .dereference) orelse return error.UnsupportedProjection;
             const recipe = semantics.observedRelocation(regions, observations, value_shape.containsCustody(graph, child));
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
-            try moveContents(allocator, layout, source, layout, destination, &.{}, .{
+            try moveContents(allocator, layout, .{ .binding = source, .path = &.{.dereference} }, layout, destination, &.{.dereference}, .{
                 .source = @enumFromInt(semantics.source_occupancy_step),
                 .destination = @enumFromInt(semantics.destination_occupancy_step),
             }, operations);
         }
 
-        // The enclosing move handles root occupancy, authority and generation.
-        // Transfer only the contents below it. A reference moves its snapshot,
-        // never the state of the storage it observes.
+        // A transfer transports exactly the descendants of the selected
+        // carrier, independently of its enclosing record. The enclosing
+        // operation accounts for its root. Only positions have versions.
         fn moveContents(
             allocator: std.mem.Allocator,
             inputs: []const Port,
-            source: Graph.GlobalBindingId,
-            outputs: []const Port,
-            destination: Graph.GlobalBindingId,
+            source: Place,
+            outputs: anytype,
+            destination: @TypeOf(outputs[0].binding),
             prefix: []const Projection,
             diagnostics: struct { source: DiagnosticId, destination: DiagnosticId },
             operations: *std.ArrayList(effect_instruction.Instruction),
@@ -3495,39 +3443,60 @@ pub const FunctionEffects = struct {
             defer path.deinit(allocator);
             try path.appendSlice(allocator, prefix);
             for (inputs) |port| {
-                if (port.binding != source or port.projections.len == 0) continue;
-                path.shrinkRetainingCapacity(prefix.len);
-                try path.appendSlice(allocator, port.projections);
+                if (port.binding != source.binding) continue;
+                const suffix = port.relativeTo(source.path) orelse continue;
                 const property = port.property;
-                if (property.kind == .reference_origin) {
+                const kind = property.kind;
+                // Only custody belongs to the enclosing move. A receipt can
+                // occupy that very path independently of the owner's token.
+                if (suffix.len == 0 and kind == .value_custody) continue;
+                switch (kind) {
+                    .generation_snapshot, .value_custody, .variant_tag, .acquisition_receipt, .execution_receipt => {},
+                    // These properties belong to the carrier or to a
+                    // referent. Moving an observation never moves its target.
+                    else => continue,
+                }
+                path.shrinkRetainingCapacity(prefix.len);
+                try path.appendSlice(allocator, suffix);
+                if (kind == .generation_snapshot) {
                     const target = findValuePort(outputs, destination, path.items, .reference_origin) orelse return error.UnsupportedProjection;
-                    if (!target.stored_observation) return error.UnsupportedProjection;
+                    const stored = findValuePort(inputs, source.binding, port.projections, .reference_origin) != null;
+                    const observation: ReferenceOperand = if (stored) .stored(property.region) else .{ .region = property.region, .observation = property };
                     try operations.append(allocator, .{ .operation = .{ .observe = .{
-                        .source = .stored(property.region),
+                        .source = observation,
                         .destination = target.property.region,
-                        .mode = .move,
+                        .mode = if (stored) .move else .copy,
                     } } });
                     continue;
                 }
-                switch (property.kind) {
-                    // Versions belong to places. They change with the custody
-                    // transfer even when private versions have no public port.
-                    .value_generation => continue,
-                    .value_custody => {
-                        const target = findValuePort(outputs, destination, path.items, .value_custody) orelse return error.UnsupportedProjection;
-                        try operations.appendSlice(allocator, &.{
-                            .{ .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } }, .diagnostic = diagnostics.source },
-                            .{ .operation = .{ .property = .{ .target = target.property, .source = property, .action = .move_linear } }, .diagnostic = diagnostics.destination },
-                            .{ .operation = .{ .property = .{ .target = fieldVersion(property.region), .action = .fresh } } },
-                            .{ .operation = .{ .property = .{ .target = fieldVersion(target.property.region), .action = .fresh } } },
-                        });
-                    },
-                    .generation_snapshot, .backing_valid, .generation, .authority, .read_authority, .occupancy, .custody => {
-                        if (findValuePort(inputs, source, port.projections, .reference_origin) == null) return error.UnsupportedProjection;
-                    },
-                    else => return error.UnsupportedProjection,
+                const target = findValuePort(outputs, destination, path.items, kind) orelse return error.UnsupportedProjection;
+                if (kind == .variant_tag) {
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .source = property, .action = .copy } } });
+                    continue;
                 }
+                if (kind == .value_custody) {
+                    // Inactive alternatives transfer an absent token. A
+                    // projected child outside a choice must be present.
+                    for (suffix) |step| {
+                        if (step == .variant) break;
+                    } else try operations.append(allocator, .{
+                        .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } },
+                        .diagnostic = diagnostics.source,
+                    });
+                    try operations.append(allocator, renewField(property.region));
+                    if (findValuePort(outputs, destination, path.items, .value_generation) != null)
+                        try operations.append(allocator, renewField(target.property.region));
+                }
+                try operations.append(allocator, .{ .operation = .{ .property = .{
+                    .target = target.property,
+                    .source = property,
+                    .action = .move_linear,
+                } }, .diagnostic = diagnostics.destination });
             }
+        }
+
+        fn renewField(region: u32) effect_instruction.Instruction {
+            return .{ .operation = .{ .property = .{ .target = fieldVersion(region), .action = .fresh } } };
         }
 
         fn variantTag(inputs: []const Port, values: []const Port, binding: Graph.GlobalBindingId, variant: u32) ?Property {
@@ -3591,7 +3560,79 @@ pub const FunctionEffects = struct {
         // any leaf, even when the consumer ignores the value.
         const Place = struct {
             binding: Graph.GlobalBindingId,
+            path: []const Projection = &.{},
             via: ?ReferenceOperand = null,
+            selected: ?Snapshots.Slot = null,
+
+            fn through(self: Place) bool {
+                return self.path.len != 0 and self.path[0] == .dereference;
+            }
+
+            fn member(self: Place) []const Projection {
+                return self.path[@intFromBool(self.through())..];
+            }
+
+            // Resolve the typed carrier once. A saved pointer contributes
+            // the version to validate, never the contents of its old target.
+            fn resolve(graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, storage: StorageOperand, projection: ProjectionBuffer) !Place {
+                var place: Place = undefined;
+                const path = projection.reverse;
+                switch (storage) {
+                    .direct => |root| place = .{ .binding = try forwardedBinding(graph, root) },
+                    .indirect => |pointer| {
+                        const shape = value_shape.describe(graph, graph.node(pointer).ty orelse return error.UnsupportedBody);
+                        if (shape != .reference or shape.reference.mutability != .read_write) return error.UnsupportedProjection;
+                        const slot = snapshots.atOperand(graph, pointer);
+                        const operand = try StorageOperand.selected(graph, snapshots, pointer, projection);
+                        const reference = if (slot) |captured| try captured.observed() else null;
+                        switch (operand) {
+                            .direct => |root| place = .{ .binding = try forwardedBinding(graph, root) },
+                            .indirect => |root| {
+                                const view = reference orelse try resolveReference(graph, projection.allocator, boundary, snapshots, root, &.{});
+                                if (view.originProperty() != null) return error.UnsupportedProjection;
+                                const layout = if (Property.isLexicalRegion(view.region)) snapshots.aggregate_ports else boundary;
+                                const parent = Port.placeRoot(layout, view.region) orelse return error.UnsupportedProjection;
+                                if (parent.property.kind == .generation) try path.append(projection.allocator, .dereference);
+                                place = .{ .binding = parent.binding, .via = view, .selected = slot };
+                            },
+                        }
+                    },
+                }
+                std.mem.reverse(Projection, path.items);
+                place.path = path.items;
+                return place;
+            }
+
+            fn requireIndependent(self: Place, graph: *const Graph.GlobalSemanticGraph) !void {
+                var parent = graph.binding(self.binding).ty;
+                if (self.through()) parent = value_shape.projectedType(graph, parent, .dereference) orelse return error.UnsupportedProjection;
+                for (self.member()) |projection| {
+                    if (projection != .field or !value_shape.independentFields(graph, parent) or @import("../global/types.zig").hasDestructor(graph, parent))
+                        return error.UnsupportedProjection;
+                    parent = value_shape.projectedType(graph, parent, projection) orelse return error.UnsupportedProjection;
+                }
+            }
+
+            fn requireConsumption(self: Place, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, values: []const Port, site: Site, use: enum { move, destroy }, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) ![2]Property {
+                const step: u32 = if (use == .move) DiagnosticSite.move_occupancy_step else DiagnosticSite.destroy_occupancy_step;
+                if (self.selected) |slot| try checkSelection(allocator, slot, site, sites, operations);
+                if (self.through()) {
+                    const parent = self.via orelse return error.UnsupportedProjection;
+                    try requireObservationAccess(allocator, parent, site, .{ .value = true }, sites, operations);
+                    const root = storageOwnerPorts(parent.region);
+                    if (self.member().len == 0)
+                        try requireCustody(allocator, null, root[0], true, site, step, sites, operations);
+                    try requireIntact(.value, allocator, graph, boundary, self.selected, self.binding, self.member(), site, step, sites, operations);
+                    return root;
+                }
+                const region = ownerRegion(boundary, values, self.binding) orelse return error.UnsupportedBody;
+                if (self.via) |view| {
+                    if (view.region != region) return error.UnsupportedProjection;
+                    try requireLiveObservation(allocator, view, site, sites, operations);
+                }
+                try requireOwner(allocator, graph, boundary, values, self.binding, region, self.member(), site, if (use == .move) .move else .destroy, sites, operations);
+                return ownerPorts(region);
+            }
 
             fn indirect(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, pointer: Site) ?Place {
                 const address = graph.node(pointer).content;
@@ -3629,16 +3670,6 @@ pub const FunctionEffects = struct {
                 const leaf = findValuePort(values, place.binding, path, key) orelse
                     findValuePort(boundary, place.binding, path, key) orelse return null;
                 return if (kind == .value_generation) fieldVersion(leaf.property.region) else leaf.property;
-            }
-
-            fn take(place: Place, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, values: []const Port, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !u32 {
-                const region = ownerRegion(boundary, values, place.binding) orelse return error.UnsupportedBody;
-                if (place.via) |view| {
-                    if (view.region != region) return error.UnsupportedProjection;
-                    try requireLiveObservation(allocator, view, site, sites, operations);
-                }
-                try requireOwner(allocator, graph, boundary, values, place.binding, region, &.{}, site, .move, sites, operations);
-                return region;
             }
         };
 
@@ -3852,11 +3883,42 @@ pub const FunctionEffects = struct {
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const root = update.operand;
-            // Evaluate in source order. Consume occupancy immediately so a
-            // later operand cannot reuse a move. Its terms stay available to
-            // the structural transfer until the destination is committed.
-            var postconditions: std.ArrayList(effect_instruction.Instruction) = .empty;
-            defer postconditions.deinit(allocator);
+            if (graph.node(root).content == .move_value) {
+                var path: std.ArrayList(Projection) = .empty;
+                defer path.deinit(allocator);
+                const buffer: ProjectionBuffer = .{ .allocator = allocator, .reverse = &path };
+                const storage = try StorageOperand.resolvePlace(graph, graph.node(root).content.move_value, buffer);
+                const place = try Place.resolve(graph, boundary, snapshots, storage, buffer);
+                if (place.binding == update.binding) return error.UnsupportedBody;
+                const carrier = try place.requireConsumption(allocator, graph, boundary, snapshots.aggregate_ports, root, .move, sites, operations);
+                const contents = if (place.through() or !Property.isLexicalRegion(carrier[0].region)) boundary else snapshots.aggregate_ports;
+                const custody = if (place.member().len == 0) whole: {
+                    try vacate(allocator, operations, carrier[1]);
+                    break :whole carrier[0];
+                } else field: {
+                    try place.requireIndependent(graph);
+                    const field = findValuePort(contents, place.binding, place.path, .value_custody) orelse return error.UnsupportedProjection;
+                    try operations.append(allocator, renewField(field.property.region));
+                    break :field field.property;
+                };
+                const target = update.output(snapshots.aggregate_ports, &.{}, .value_custody) orelse return error.InvalidInterface;
+                const diagnostic = try recordDiagnostic(allocator, sites, root, DiagnosticSite.cleanup_retirement_step);
+                try operations.append(allocator, .{
+                    .operation = .{ .property = .{ .target = target, .source = custody, .action = .move_linear } },
+                    .diagnostic = diagnostic,
+                });
+                const required = try recordDiagnostic(allocator, sites, root, DiagnosticSite.move_occupancy_step);
+                if (update.layout) |layout| {
+                    try moveContents(allocator, contents, place, layout, root, &.{}, .{ .source = required, .destination = diagnostic }, operations);
+                } else {
+                    try moveContents(allocator, contents, place, snapshots.aggregate_ports, update.binding.?, &.{}, .{ .source = required, .destination = diagnostic }, operations);
+                }
+                return;
+            }
+
+            // Nested moves and calls have already captured their values in
+            // evaluation order. Consume each capture before assembling the
+            // result without visiting the original place a second time.
             var pending: std.ArrayList(Site) = .empty;
             defer pending.deinit(allocator);
             try pending.append(allocator, root);
@@ -3868,24 +3930,6 @@ pub const FunctionEffects = struct {
                         const occupied = temporary.leaf(&.{}, .value_occupied) orelse return error.UnsupportedBody;
                         try appendAccessCheck(allocator, sites, operations, value, DiagnosticSite.move_occupancy_step, booleanCheck(occupied.region, occupied.kind));
                         try vacate(allocator, operations, occupied);
-                        continue;
-                    }
-                    if (child.content == .move_value) {
-                        const place = try Place.moved(graph, snapshots, value);
-                        if (place.binding == update.binding) return error.UnsupportedBody;
-                        const region = try place.take(allocator, graph, boundary, snapshots.aggregate_ports, value, sites, operations);
-                        try vacate(allocator, operations, ownerPorts(region)[1]);
-                        // Receipts are sparse. A missing destination port must
-                        // never strand a live capability in the moved source.
-                        for ([_][]const Port{ boundary, snapshots.aggregate_ports }) |layout| {
-                            for (layout) |port| {
-                                if (port.binding != place.binding or !port.property.kind.isReceipt()) continue;
-                                try appendAccessCheck(allocator, sites, &postconditions, value, DiagnosticSite.receipt_vacancy_step, .{
-                                    .target = port.property,
-                                    .action = .{ .require_available = false },
-                                });
-                            }
-                        }
                         continue;
                     }
                     if (child.content == .choice_literal) {
@@ -3907,7 +3951,6 @@ pub const FunctionEffects = struct {
                 try self.lowerArgument(allocator, graph, value, inputs, boundary, snapshots, locals, ports, sites, operations);
             }
             try update.transfer(allocator, graph, boundary, snapshots, root, sites, operations);
-            try operations.appendSlice(allocator, postconditions.items);
         }
 
         fn lowerArgument(
@@ -5732,6 +5775,18 @@ pub const FunctionEffects = struct {
                 next: ?*const Use,
             };
 
+            fn account(borrowed: *std.AutoArrayHashMapUnmanaged(u32, BorrowedPlace), allocator: std.mem.Allocator, arena: std.mem.Allocator, view: EffectSummary.BoundView, use: EffectSummary.BoundView.Disposition) !void {
+                while (true) {
+                    if (try view.custodyOrigin(allocator, use)) |region| {
+                        if (borrowed.getPtr(region)) |source| {
+                            source.flow.outgoing = true;
+                            try source.claim(arena, view.decisions);
+                        }
+                    }
+                    if (!view.decisions.advance()) break;
+                }
+            }
+
             fn claim(place: *BorrowedPlace, arena: std.mem.Allocator, decisions: *const EffectSummary.BoundView.Decisions) !void {
                 var cursor = place.flow.uses;
                 while (cursor) |prior| : (cursor = prior.next) {
@@ -5777,19 +5832,16 @@ pub const FunctionEffects = struct {
                 defer {
                     for (borrowed.values()) |*place| place.flow = .{};
                 }
-                // Normal destruction is a terminal destination. Resolve
-                // the consumed token, which may have moved before the call.
+                if (borrowed.count() == 0) continue;
+                // The continuation can observe a token either in a returned
+                // value or at a destructor. Check both against the same
+                // partition as storage retained or transferred by reference.
                 for (effect.checks.items, 0..) |check, index| {
-                    if (!check.consumes) continue;
-                    while (true) {
-                        if (try view.consumedCustodyRegion(allocator, index)) |region| {
-                            if (borrowed.getPtr(region)) |source| {
-                                source.flow.outgoing = true;
-                                try source.claim(paths.allocator(), &decisions);
-                            }
-                        }
-                        if (!decisions.advance()) break;
-                    }
+                    if (check.consumes) try BorrowedPlace.account(borrowed, allocator, paths.allocator(), view, .{ .destruction = index });
+                }
+                for (effect.ports[binding.len..], binding.len..) |result, port| {
+                    if (result.kind == .value_custody)
+                        try BorrowedPlace.account(borrowed, allocator, paths.allocator(), view, .{ .result = port });
                 }
                 // Project each destination independently. Retaining a token
                 // and forwarding it are competing uses of that same token.

@@ -210,7 +210,7 @@ const Builder = struct {
     const Use = enum {
         // A whole call can write its result straight into this continuation.
         destination,
-        // A call under a load, a projection or another call needs its own value.
+        // A nested call or linear transfer produces its own value.
         operand,
         // A later operand can change storage before the enclosing operation.
         save,
@@ -225,8 +225,9 @@ const Builder = struct {
         const sem = self.semantic;
         const node = sem.node(root).content;
         const producer = sem.node(callProjection(sem, root).site).content;
-        const call = producer == .function_call and producer.function_call.callee_value == null and
-            sem.function(producer.function_call.callee).safety_primitive == .none;
+        const callee = if (producer == .function_call and producer.function_call.callee_value == null and
+            sem.function(producer.function_call.callee).safety_primitive == .none) producer.function_call.callee else null;
+        const call = callee != null or producer == .virtual_call;
         const place = use == .place and !call and switch (node) {
             .binding_use, .dereference, .struct_field_access, .choice_payload_access, .array_index, .address_of => true,
             else => false,
@@ -235,7 +236,11 @@ const Builder = struct {
             .int_literal, .float_literal, .char_literal, .bool_literal, .function_address => false,
             else => switch (use) {
                 .destination => false,
-                .operand => call,
+                // Taking a subtree changes its carrier immediately. Leave
+                // only the transferred value for the enclosing operation,
+                // including a later argument naming a sibling or an alias.
+                .operand => call or (node == .move_value and
+                    @import("value_shape.zig").transport(sem, sem.node(root).ty orelse return error.UnsupportedBody).movesOwner()),
                 .save => true,
                 .place => !place,
             },
@@ -245,11 +250,15 @@ const Builder = struct {
             .successors = .{ tail, null },
         }) else tail;
         const target = if (save) next else consumer;
-        if (producer == .function_call) {
-            const input = sem.node(producer.function_call.input).content;
+        if (producer == .function_call or producer == .virtual_call) {
+            const arguments = if (producer == .virtual_call)
+                sem.virtual_calls.items[@intFromEnum(producer.virtual_call)].input
+            else
+                producer.function_call.input;
+            const input = sem.node(arguments).content;
             if (input != .struct_value_literal) return next;
             const fields = input.struct_value_literal.fields;
-            return self.ordered(demands, sem.value_fields.items[fields.start..][0..fields.len], target, next, if (call) producer.function_call.callee else null);
+            return self.ordered(demands, sem.value_fields.items[fields.start..][0..fields.len], target, next, callee);
         }
         return switch (node) {
             .dereference => |load| self.sequenceOperands(demands, load.pointer, target, next, if (place) .save else .operand),
