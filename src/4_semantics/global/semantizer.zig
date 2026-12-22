@@ -1097,6 +1097,12 @@ pub const Session = struct {
             }
         }
 
+        // A denied copy is a type error in the selected code, including
+        // paths that later disappear from the reduced safety graph. Keep
+        // this check independent of unrelated unresolved operations.
+        if (try diagnoseDeniedCopy(allocator, &relocation.graph, reachable, options.diagnostics))
+            return if (options.diagnostics != null) error.Reported else error.InvalidImplicitCopy;
+
         const remaining = worklists.remaining(reachable);
         var resolved_count: usize = 0;
         for (resolved) |done| if (done) {
@@ -1121,12 +1127,6 @@ pub const Session = struct {
                 if (try diagnoseUnresolvedIndex(&relocation.graph, modules, resolved, reachable, relocation.offsets.items, diagnostics))
                     return error.Reported;
                 if (try diagnoseUnresolvedCopy(allocator, &relocation.graph, modules, resolved, reachable, relocation.offsets.items, diagnostics))
-                    return error.Reported;
-                // A denied copy may already be represented in the graph so Safety
-                // can prefer a preceding move error. If another operation remains
-                // unresolved, report that definite copy failure before unrelated
-                // call-resolution diagnostics prevent Safety from running.
-                if (try diagnoseDeniedCopy(allocator, &relocation.graph, reachable, diagnostics))
                     return error.Reported;
                 if (try diagnoseUnknownNames(&relocation.graph, modules, resolved, reachable, relocation.offsets.items, core, diagnostics))
                     return error.Reported;
@@ -1566,17 +1566,7 @@ fn diagnoseInvalidMatchPayloadCopies(
         const binding = graph.binding(binding_id);
         if (std.mem.eql(u8, graph.text(binding.name), "_")) continue;
         if (graph.isTypeUnresolved(binding.ty) or try ownership.canImplicitlyCopy(binding.ty)) continue;
-        if (diagnostics) |sink| {
-            var type_name = std.array_list.Managed(u8).init(allocator);
-            defer type_name.deinit();
-            try appendTypeName(&type_name, graph, binding.ty);
-            try sink.add(
-                diagnosticLocation(graph, sink, binding.source),
-                .semantic,
-                "type '{s}' cannot be copied implicitly; use '~value' to transfer ownership",
-                .{type_name.items},
-            );
-        }
+        try reportDeniedCopy(allocator, graph, diagnostics, binding.source, binding.ty);
         return true;
     }
     return false;
@@ -3243,25 +3233,36 @@ fn diagnoseUnresolvedIndex(
     return false;
 }
 
+fn reportDeniedCopy(
+    allocator: std.mem.Allocator,
+    graph: *const global_sg.GlobalSemanticGraph,
+    diagnostics: ?*diagnostics_mod.Diagnostics,
+    source: primitives.SourceRef,
+    ty: global_sg.GlobalTypeId,
+) !void {
+    const sink = diagnostics orelse return;
+    var type_name = std.array_list.Managed(u8).init(allocator);
+    defer type_name.deinit();
+    try appendTypeName(&type_name, graph, ty);
+    try sink.add(
+        diagnosticLocation(graph, sink, source),
+        .semantic,
+        "type '{s}' cannot be copied implicitly; use '~value' to transfer ownership",
+        .{type_name.items},
+    );
+}
+
 fn diagnoseDeniedCopy(
     allocator: std.mem.Allocator,
     graph: *const global_sg.GlobalSemanticGraph,
     reachable: ?*const reachability_mod.FunctionSet,
-    diagnostics: *diagnostics_mod.Diagnostics,
+    diagnostics: ?*diagnostics_mod.Diagnostics,
 ) !bool {
     for (graph.nodes.items, 0..) |node, raw| {
         if (node.content != .denied_implicit_copy) continue;
         if (reachable) |set| if (!set.containsNode(@enumFromInt(raw))) continue;
         const ty = node.ty orelse continue;
-        var type_name = std.array_list.Managed(u8).init(allocator);
-        defer type_name.deinit();
-        try appendTypeName(&type_name, graph, ty);
-        try diagnostics.add(
-            diagnosticLocation(graph, diagnostics, node.source),
-            .semantic,
-            "type '{s}' cannot be copied implicitly; use '~value' to transfer ownership",
-            .{type_name.items},
-        );
+        try reportDeniedCopy(allocator, graph, diagnostics, node.source, ty);
         return true;
     }
     return false;
@@ -3292,15 +3293,7 @@ fn diagnoseUnresolvedCopy(
             const value = graph.node(globalizer.globalNode(offsets[module_index], copy.value));
             const ty = value.ty orelse continue;
             if (graph.isTypeUnresolved(ty)) continue;
-            var type_name = std.array_list.Managed(u8).init(allocator);
-            defer type_name.deinit();
-            try appendTypeName(&type_name, graph, ty);
-            try diagnostics.add(
-                diagnosticLocation(graph, diagnostics, value.source),
-                .semantic,
-                "type '{s}' cannot be copied implicitly; use '~value' to transfer ownership",
-                .{type_name.items},
-            );
+            try reportDeniedCopy(allocator, graph, diagnostics, value.source, ty);
             return true;
         }
     }

@@ -321,10 +321,9 @@ pub const Resolver = struct {
         // An explicit copy contract does not grant permission to insert that
         // operation implicitly. This also keeps fallible copy results visible.
         if (try self.hasExplicitCopyCapability(ty) or !self.triviallyCopyable(ty)) {
-            // A binding use can still carry a temporal move error that Safety
-            // must diagnose before the copy permission. Other expressions may
-            // be part of call/initializer matching, where failure here
-            // must continue to reject the candidate.
+            // Defer the diagnostic for a named value until the selected unit
+            // is known. A rejected candidate must not poison another overload.
+            // Other expressions participate in call and initializer matching.
             if (self.graph.nodes.items[@intFromEnum(source)].content != .binding_use) return false;
             const binding = self.graph.nodes.items[@intFromEnum(source)].content.binding_use;
             if (std.mem.eql(u8, self.graph.text(self.graph.bindings.items[@intFromEnum(binding)].name), "#pipe_temporary")) {
