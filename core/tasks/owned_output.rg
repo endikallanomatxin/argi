@@ -60,7 +60,7 @@ _discard_task_output := #(.T: Type, .Receipt: Type) (.self: $&_OwnedTaskOutput#(
 
 -- A closed receipt transfers its output slot to exactly one typed owner.
 _withdraw_task_output := #(.T: Type) (.task: $&TaskReceipt) -> (.output: _OwnedTaskOutput#(T)) {
-    if task&._handle != 0 { abort }
+    if task&._access._handle != 0 { abort }
     output = (._slot = task&._output_slot, ._entry = task&._entry, ._ffi = task&._ffi)
     task&._output_slot = 0
 }

@@ -1,5 +1,4 @@
 -- Private receipts retain execution access until the task has joined.
-_ExecutionJoin := (._handle: UIntNative, ._ffi: $&ForeignFunctionInterface)
 _ExecutionReceipt := (._marker: UInt8 = 0, ._handle: UIntNative = 0)
 
 -- This audited operation performs the join, rather than accepting a caller's
@@ -22,23 +21,15 @@ _execution_lend := #(.t: Type, .output: Type) (.inputs: &t, .entry: _TaskEntry) 
     receipt = (._marker = 1)
 }
 
-_execution_accept := (
-    .receipt: $&_ExecutionReceipt, .handle: UIntNative
-) -> () {
-    if receipt&._marker != 1 or handle == 0 { abort }
-    receipt&._handle = handle
-    receipt&._marker = 2
-}
-
-_execution_complete := (.receipt: $&_ExecutionReceipt, .join: ?_ExecutionJoin = ..none) -> () {
+_execution_complete := (.receipt: $&_ExecutionReceipt, .join: ?$&ForeignFunctionInterface = ..none) -> () {
     if receipt&._marker > 2 or [receipt&._marker == 1 and receipt&._handle != 0] { abort }
     if receipt&._marker == 2 {
         match join {
             ..none { abort }
             ..some joined {
-                if joined.value._handle != receipt&._handle { abort }
-                assume ffi := joined.value._ffi
-                if _execution_reclaim_native(.handle = joined.value._handle) != 0 { abort }
+                if receipt&._handle == 0 { abort }
+                assume ffi := joined.value
+                if _execution_reclaim_native(.handle = receipt&._handle) != 0 { abort }
             }
         }
     }

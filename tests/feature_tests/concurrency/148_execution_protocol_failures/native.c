@@ -67,6 +67,10 @@ static void check_caller_output(void) {
     uintptr_t task = probe_start_buffers(slot, 0, calculate, &input, sizeof(int), sizeof(int), _Alignof(int), _Alignof(int));
     if (!task || !probe_output_accepted(slot, calculate) || probe_output_accepted(slot, other_entry) ||
         !probe_output_destroy(slot) || probe_output_take(slot, calculate)) abort();
+    /* Refuse even synchronous re-entry before it can touch the packet. */
+    input = 99;
+    if (probe_start_buffers(slot, 1, calculate, &input, sizeof(int), sizeof(int), _Alignof(int), _Alignof(int))) abort();
+    /* The deferred worker must still observe the original synchronous copy. */
     if (probe_task_result(task, sizeof(int))) abort();
     join_fails = 1;
     if (!probe_task_release_storage(task) || !pending_start ||

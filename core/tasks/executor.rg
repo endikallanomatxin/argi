@@ -2,12 +2,16 @@
 -- audited inputs and results; typed packaging remains in async/await.
 _TaskEntry(.invocation: _ExecutionInvocation) -> (): CFunctionPointer(.isolated = true)
 
+_TaskLayout := (
+    ._input_size: UIntNative, ._output_size: UIntNative,
+    ._input_alignment: UIntNative, ._output_alignment: UIntNative
+)
+
 -- Entry, layout and source are one authenticated request. Providers can forward
 -- it, but cannot change an entry's buffer bounds or retain the source borrow.
 TaskRequest := (
     ._entry: _TaskEntry, ._input: &Any,
-    ._input_size: UIntNative, ._output_size: UIntNative,
-    ._input_alignment: UIntNative, ._output_alignment: UIntNative,
+    ._layout: _TaskLayout,
     ._output_slot: UIntNative = 0, ._access: _ExecutionReceipt
 )
 
@@ -58,8 +62,8 @@ implement Init#(ThreadedExecutor, ThreadedExecutorInitArgs) (
 -- The receipt cannot be fabricated outside bundled core. Its private handle
 -- and FFI dependency are established only after the native adapter owns a task.
 TaskReceipt := (
-    ._handle: UIntNative, ._ffi: $&ForeignFunctionInterface,
-    ._entry: _TaskEntry, ._output_slot: UIntNative, ._access: _ExecutionReceipt = (._marker = 0),
+    ._ffi: $&ForeignFunctionInterface,
+    ._entry: _TaskEntry, ._output_slot: UIntNative, ._access: _ExecutionReceipt,
     ._result_taken: Bool = false
 )
 implement Deinit#(TaskReceipt) (
@@ -71,10 +75,10 @@ implement Deinit#(TaskReceipt) (
 _close_task := (.self: $&TaskReceipt) -> () {
     assume ffi := self&._ffi
     _execution_complete(.receipt = $&self&._access,
-        .join = ..some(.value = (._handle = self&._handle, ._ffi = self&._ffi)))
-    if self&._handle == 0 { return }
-    if _task_release_storage(.handle = self&._handle) != 0 { abort }
-    self&._handle = 0
+        .join = ..some(.value = self&._ffi))
+    if self&._access._handle == 0 { return }
+    if _task_release_storage(.handle = self&._access._handle) != 0 { abort }
+    self&._access._handle = 0
 }
 
 implement Executor#(ThreadedExecutor) (
@@ -109,20 +113,23 @@ _start_task := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface, .inline
     .result: Errable#(TaskReceipt, (..task_start_failed))
 ) {
     pending ::= ~request
+    -- Validate the provisional receipt before even an inline worker can run.
+    if pending._access._marker != 1 or pending._access._handle != 0 { abort }
     handle ::= _task_start(
         .slot = pending._output_slot, .inline_run = inline_run,
         .ffi = ffi, .entry = pending._entry, .input = pending._input,
-        .input_size = pending._input_size, .output_size = pending._output_size,
-        .input_alignment = pending._input_alignment,
-        .output_alignment = pending._output_alignment
+        .input_size = pending._layout._input_size, .output_size = pending._layout._output_size,
+        .input_alignment = pending._layout._input_alignment,
+        .output_alignment = pending._layout._output_alignment
     )
     if handle == 0 {
         result = ..error(.reason = ..task_start_failed)
         return
     }
-    _execution_accept(.receipt = $&pending._access, .handle = handle)
+    pending._access._handle = handle
+    pending._access._marker = 2
     result = ..ok(
-        ._handle = handle, ._ffi = ffi, ._entry = pending._entry, ._output_slot = pending._output_slot,
+        ._ffi = ffi, ._entry = pending._entry, ._output_slot = pending._output_slot,
         ._access = ~pending._access
     )
 }
@@ -138,7 +145,7 @@ implement Executor#(InlineExecutor) (
 
 _task_result_address := (.task: $&TaskReceipt, .size: UIntNative) -> (.address: UIntNative) {
     assume ffi := task&._ffi
-    address = _task_join(.handle = task&._handle, .size = size)
+    address = _task_join(.handle = task&._access._handle, .size = size)
 }
 
 _TaskResultBlock: CStruct = (._bytes: [32]UInt8, ._count: UIntNative)
@@ -148,5 +155,5 @@ _task_result_block(.handle: UIntNative, .offset: UIntNative) -> (.block: _TaskRe
 
 _read_task_result_block := (.task: &TaskReceipt, .offset: UIntNative) -> (.block: _TaskResultBlock) {
     assume ffi := task&._ffi
-    block = _task_result_block(.handle = task&._handle, .offset = offset)
+    block = _task_result_block(.handle = task&._access._handle, .offset = offset)
 }

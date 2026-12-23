@@ -30,7 +30,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .bind_task_output, .path = "core/tasks/owned_output.rg", .name = "_bind_task_output", .signatures = &.{"(.slot: UIntNative, .receipt: &_ExecutionReceipt) -> (.result: UIntNative)"} },
     .{ .primitive = .recover_task_output_evidence, .path = "core/tasks/owned_output.rg", .name = "_recover_task_output_evidence", .signatures = &.{"#(.T: Type, .Receipt: Type)(.value: T, .receipt: &Receipt) -> (.result: T)"} },
     .{ .primitive = .require_task_output_transfer, .path = "core/tasks/future.rg", .name = "_require_task_output_transfer", .signatures = &.{"#(.T: Type, .F: Function)(.value: &T) -> ()"} },
-    .{ .primitive = .execution_complete, .path = "core/memory/execution_access.rg", .name = "_execution_complete", .signatures = &.{"(.receipt: $&_ExecutionReceipt, .join: ?_ExecutionJoin = ..none) -> ()"} },
+    .{ .primitive = .execution_complete, .path = "core/memory/execution_access.rg", .name = "_execution_complete", .signatures = &.{"(.receipt: $&_ExecutionReceipt, .join: ?$&ForeignFunctionInterface = ..none) -> ()"} },
     .{ .primitive = .execution_output, .path = "core/memory/execution_access.rg", .name = "_initialize_task_output", .signatures = &.{"#(.t: Type)(.invocation: _ExecutionInvocation, .value: t) -> ()"} },
     .{ .primitive = .execution_input, .path = "core/memory/execution_access.rg", .name = "_execution_input", .signatures = &.{"#(.t: Type)(.invocation: _ExecutionInvocation, .anchor: &Any) -> (.reference: $&t)"} },
     .{ .primitive = .prepare_storage_metadata, .path = "core/memory/heap_allocation/allocation_metadata.rg", .name = "_prepare_storage_metadata", .signatures = &.{"#(.t: Type)(.window: _StorageWindow) -> (.state: UIntNative)"} },

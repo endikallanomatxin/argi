@@ -326,6 +326,19 @@ establish the following parts of the protocol independently.
    [the native adapter](../core/memory/execution_access.rg). An outstanding
    result still needs extraction or destruction.
 
+The [typed sender](../core/tasks/future.rg) constructs the borrowed request
+from one snapshot and one entry at the lend site. Only the buffer layout
+is computed independently. The [start adapter](../core/tasks/executor.rg)
+checks provisional state before invoking even an inline worker. On success
+it records the returned handle directly in the receipt. Join, result access
+and release use that single handle. Completion leaves joined storage alive
+until release. A zero return leaves a provisional receipt for cleanup.
+
+These are library invariants. The [native probe](../tests/feature_tests/concurrency/148_execution_protocol_failures/native.c)
+checks snapshot isolation and duplicate submission to a reserved output.
+Borrowed requests have no output reservation. Their single submission
+depends on linear consumption of the request.
+
 The missing link is the identity of the packet actually submitted after
 erasure. Test a swapped entry of identical type, a different snapshot,
 a repeated submission and a join for another task. Refusal must preserve

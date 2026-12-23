@@ -47,15 +47,16 @@ async := #(.F: Function) (
     #if is_borrowable_data(.type = inputs_of#(F)) and is_plain_data(.type = result_of#(F)) {
         entry := _TaskEntry(.function = _task_worker#(F))
         snapshot := &prepared
-        request ::= _prepare_task_request#(F)(.entry = entry, .output_slot = 0,
-            .input = snapshot,
-            .access = _execution_lend#(inputs_of#(F), result_of#(F))(.inputs = snapshot, .entry = entry))
-        output_slot ::= request._output_slot
+        request: TaskRequest = (
+            ._entry = entry, ._layout = _task_layout#(F)(),
+            ._input = erase_reference#(inputs_of#(F))(.base = snapshot),
+            ._access = _execution_lend#(inputs_of#(F), result_of#(F))(.inputs = snapshot, .entry = entry)
+        )
         provider ::= executor
         task ::= Executor#().submit(.self = $&provider, .request = ~request)!
         -- A provider cannot substitute a task with a different typed worker.
         -- The private entry comes from the authenticated native submission.
-        if task._entry != entry or task._output_slot != output_slot {
+        if task._entry != entry or task._output_slot != 0 {
             result = ..error(.reason = ..executor_mismatch)
             return
         }
@@ -66,16 +67,13 @@ async := #(.F: Function) (
     }
 }
 
-_prepare_task_request := #(.F: Function) (
-    .entry: _TaskEntry, .output_slot: UIntNative, .input: &inputs_of#(F), .access: _ExecutionReceipt
-) -> (.result: TaskRequest) {
+-- Only layout is independent of the actual packet and its loan.
+_task_layout := #(.F: Function) () -> (.result: _TaskLayout) {
     result = (
-        ._output_slot = output_slot, ._entry = entry, ._input = erase_reference#(inputs_of#(F))(.base = input),
         ._input_size = size_of(.type = inputs_of#(F)),
         ._output_size = size_of(.type = result_of#(F)),
         ._input_alignment = alignment_of(.type = inputs_of#(F)),
-        ._output_alignment = alignment_of(.type = result_of#(F)),
-        ._access = ~access
+        ._output_alignment = alignment_of(.type = result_of#(F))
     )
 }
 
@@ -99,8 +97,10 @@ async_owned := #(.F: Function) (
     reservation ::= _reserve_task_output(.entry = entry, .ffi = ffi)!
     access ::= _execution_transfer#(.t: inputs_of#(F), .F = F)(.inputs = prepared)
     bound_slot ::= _bind_task_output(.slot = reservation._slot, .receipt = &access)
-    request ::= _prepare_task_request#(F)(.entry = entry, .output_slot = reservation._slot,
-        .input = &prepared, .access = ~access)
+    request: TaskRequest = (
+        ._entry = entry, ._layout = _task_layout#(F)(), ._output_slot = reservation._slot,
+        ._input = erase_reference#(inputs_of#(F))(.base = &prepared), ._access = ~access
+    )
     provider ::= executor
     submitted ::= Executor#().submit(.self = $&provider, .request = ~request)
     accepted ::= _task_output_accepted(.slot = reservation._slot, .entry = entry, .ffi = ffi) != 0
@@ -123,7 +123,7 @@ async_owned := #(.F: Function) (
                 return
             }
             #if is_plain_data(.type = result_of#(F)) {
-                if _detach_task_output(.slot = reservation._slot, .task = task._handle, .entry = entry, .ffi = ffi) != 0 { abort }
+                if _detach_task_output(.slot = reservation._slot, .task = task._access._handle, .entry = entry, .ffi = ffi) != 0 { abort }
                 task._output_slot = 0
             } #else {
                 reservation._slot = 0
@@ -148,7 +148,7 @@ await := #(.T: Type) (.self: $&Future#(T)) -> (
             return
         }
         _execution_complete(.receipt = $&self&._task._access,
-            .join = ..some(.value = (._handle = self&._task._handle, ._ffi = self&._task._ffi)))
+            .join = ..some(.value = self&._task._ffi))
         value ::= _copy_plain_task_result#(
             .T: T,
             .N = #run () -> (.size: UIntNative) { size = size_of(.type = T) }
@@ -156,7 +156,7 @@ await := #(.T: Type) (.self: $&Future#(T)) -> (
         self&._task._result_taken = true
         result = ..ok ~value
     } #else {
-        if _execution_reclaim_native(.handle = self&._task._handle, .ffi = self&._task._ffi) != 0 {
+        if _execution_reclaim_native(.handle = self&._task._access._handle, .ffi = self&._task._ffi) != 0 {
             result = ..error(.reason = ..task_join_failed)
             return
         }
