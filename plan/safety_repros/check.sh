@@ -74,6 +74,11 @@ probe "$t/concurrency/334X_concurrent_alias_owner_access" 'x ::= cell.value' "$o
 probe "$t/concurrency/346X_concurrent_alias_replacement" 'cell = Cell(2)' "$overlap"
 probe "$t/concurrency/362X_concurrent_alias_branch_overlap" 'result = cell.value' "$overlap"
 probe "$t/concurrency/336_concurrent_alias_disjoint_sibling"
+probe "$t/concurrency/345X_concurrent_alias_container_read" 'if sum(pair)' "$overlap"
+probe "$t/concurrency/456_concurrent_alias_field_recovery"
+probe "$t/concurrency/457X_concurrent_alias_sibling_still_shared" 'pair.right.value = 6' "$overlap"
+probe "$t/concurrency/458X_concurrent_alias_ordinary_address" 'ordinary ::= &cell' 'reference does not have authority to read this storage'
+probe "$t/concurrency/459X_concurrent_alias_unused_argument" 'ignore(&pair.left)' 'reference does not have authority to read this storage'
 probe "$t/concurrency/337_concurrent_alias_recovery"
 probe "$t/concurrency/452_concurrent_alias_forwarded_view"
 probe "$t/concurrency/453_concurrent_alias_inline_view"

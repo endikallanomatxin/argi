@@ -75,6 +75,16 @@ consumption.
 
 ### Execution permissions
 
+A plain local record can keep a single initialization fact while exposing
+selected fields as addressable positions. The same layout walk partitions
+result storage and locals. Result fields need independent initialization
+facts. Locals with a complete initializer need extra ports only for exposed
+paths. Open these at declaration and retire them at scope exit. A parent
+access checks all overlapping positions. Independent siblings retain their
+own permissions and generations. A nested exposure cannot split an already
+exposed parent without also tracking the effects of whole-parent aliases.
+Reject that combination until the graph can express both.
+
 The origin of a shared observation names the region's shared grant port.
 Storage overlap uses the region. Reading through that observation checks
 the reaching grant, backing, occupancy and saved generation. The same

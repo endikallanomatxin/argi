@@ -41,9 +41,9 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` now executes 14 programs and rejects 15 at the
-intended use. Fifteen positives and five negatives stop at unsupported
-semantics. No unexpected outcomes remain in these 49 controls.
+and `--run-positives` now executes 16 programs and rejects 19 at the
+intended use. Fourteen positives and five negatives stop at unsupported
+semantics. No unexpected outcomes remain in these 54 controls.
 The shared mode is local to a place. Sharing suspends both ordinary
 grants and recovery requires that mode. Each transition renews the
 generation. A denied grant alone cannot justify recovery.
@@ -54,7 +54,8 @@ the release suite.
 
 | Question | Evidence | Missing proof |
 | --- | --- | --- |
-| Can ordinary access be suspended? | 333, 337 and 344 execute. 334X, 346X and 362X reject | 336 still needs subobject authority |
+| Can ordinary access be suspended? | 333, 337 and 344 execute. 334X, 346X and 362X reject | Ordinary aliases through a containing reference |
+| Can fields hold independent grants? | 336 and 456 execute. 345X and 457X reject overlapping accesses. 458X and 459X reject ordinary address formation | Partial initialization, overlapping parent borrows and ownership-bearing fields |
 | Can a shared observation cross calls? | 452 delegates a read and 453 repeats it inline. 338X, 339X, 348X and 454X reject stale observations. 455X rejects owner access | Erased dispatch and pending execution loans |
 | Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
