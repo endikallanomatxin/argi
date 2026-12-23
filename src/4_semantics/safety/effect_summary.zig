@@ -1803,6 +1803,10 @@ pub const EffectSummary = struct {
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
                         const result = switch (transfer.mode) {
                             .copy, .move => value,
+                            .share => if (!capture or source.projection != null) return error.InvalidProperty else if (kind == .reference_origin)
+                                try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .shared }) orelse return error.InvalidInterface })
+                            else
+                                value,
                             .lifetime => if (kind == .reference_origin)
                                 try builder.intern(allocator, .{ .lifetime_root = value })
                             else
@@ -2186,9 +2190,7 @@ pub const EffectSummary = struct {
             // An address expression borrows the entry generation directly.
             // Its temporary observation has no caller slot to write back.
             const captures = ordinal < input_count and formal.kind == .generation_snapshot and actual == .generation;
-            const binds_read = ordinal < input_count and formal.kind == .read_authority and actual == .shared and
-                !Property.isLexicalRegion(ports[index].region) and (!self.has_normal_exit or self.exitPreservesEntry(ordinal));
-            if (formal.kind != actual and !binds_read and !captures and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
+            if (formal.kind != actual and !captures and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
                 return error.InvalidInterface;
             // Value slots do not reflect writes through aliases. Coalescing
             // two reads is safe, but taking the last output of a changed
@@ -2564,7 +2566,8 @@ pub const EffectSummary = struct {
 
     /// Resolve a singleton from the reaching observation, independently of
     /// the expression that produced it. All leaves must name the same
-    /// region for substitution to preserve the effect's storage semantics.
+    /// region and carry ordinary authority. Shared observations stay symbolic
+    /// even for one known place because substitution would erase their grant.
     pub fn selectedStorage(self: *const EffectSummary, allocator: std.mem.Allocator, origin: Property) !?u32 {
         if (origin.kind != .reference_origin) return error.InvalidProperty;
         if (!self.has_normal_exit) return null;
@@ -2728,7 +2731,25 @@ pub const EffectSummary = struct {
                 .identity, .containing_storage => .generation,
                 .write => |write| builder.effect.ports[write.destination].kind,
             };
-            const region = if (kind == .value_generation or kind == .value_custody) projected: {
+            // A shared observation selects the same region and generation
+            // as its owner but carries a different read grant. Preserve that
+            // coordinate through calls without changing the owner's grants.
+            const shared = location == .storage_identity and builder.effect.ports[location.storage_identity].kind == .shared;
+            if (shared) {
+                if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
+                switch (selection) {
+                    .identity => return builder.intern(allocator, location),
+                    .read => |property| switch (property) {
+                        .reference_origin => return builder.intern(allocator, location),
+                        .read_authority => return versions.at(location.storage_identity),
+                        .authority => return .no,
+                        else => {},
+                    },
+                    .write => return error.UnsupportedSharing,
+                    .containing_storage => return error.UnsupportedInheritedAccess,
+                }
+            }
+            const region = if (shared) builder.effect.ports[location.storage_identity].region else if (kind == .value_generation or kind == .value_custody) projected: {
                 if (location != .storage_identity or builder.effect.ports[location.storage_identity].kind != .value_generation)
                     return error.UnsupportedProjection;
                 break :projected builder.effect.ports[location.storage_identity].region;
@@ -2744,13 +2765,7 @@ pub const EffectSummary = struct {
                     if (selection.read == .reference_origin) return builder.intern(allocator, location);
                 }
             }
-            const property: Property = .{ .region = region, .kind = kind };
-            if (selection == .read) {
-                if (property.sharedReadGrant()) |grant| {
-                    if (coordinates.get(grant)) |port| return versions.at(port);
-                }
-            }
-            const cell = coordinates.get(property) orelse return error.InvalidInterface;
+            const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
             switch (selection) {
                 .read => return versions.at(cell),
                 .identity, .containing_storage => return builder.intern(allocator, .{ .storage_identity = cell }),

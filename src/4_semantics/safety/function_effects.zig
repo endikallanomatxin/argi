@@ -480,9 +480,7 @@ pub const FunctionEffects = struct {
             }
 
             for (storage_formals.items, 0..) |binding, region| {
-                const pointer = value_shape.describe(graph, graph.binding(binding).ty).reference;
-                const grant: Property.Kind = if (pointer.mutability == .concurrent) .shared else .read_authority;
-                for ([_]Property.Kind{ .generation_snapshot, grant, .backing_valid }) |kind| {
+                for ([_]Property.Kind{ .generation_snapshot, .read_authority, .backing_valid }) |kind| {
                     const property: Property = .{ .region = @intCast(region), .kind = kind };
                     try ports.append(allocator, property);
                     try boundary.append(allocator, .{ .binding = binding, .property = property });
@@ -2592,8 +2590,11 @@ pub const FunctionEffects = struct {
                                         if (!place.shareable or place.region != source.region) return error.UnsupportedSharing;
                                         try transitionSharing(allocator, source.region, initializer, true, &sites, &operations);
                                         _ = pending_shares.remove(initializer);
-                                    }
-                                    try transportObservation(allocator, region, source, initializer, &sites, &operations);
+                                        try operations.append(allocator, .{
+                                            .operation = .{ .observe = .{ .source = source, .destination = region, .mode = .share } },
+                                            .diagnostic = try recordDiagnostic(allocator, &sites, initializer, DiagnosticSite.read_backing_step),
+                                        });
+                                    } else try transportObservation(allocator, region, source, initializer, &sites, &operations);
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
@@ -6122,11 +6123,6 @@ pub const FunctionEffects = struct {
                 .reference_origin, .backing_valid => .{ .kind = kind, .region = reference.bundle_region orelse reference.region },
                 else => .{ .kind = kind, .region = reference.region },
             };
-            if (property.sharedReadGrant()) |grant| {
-                for (ports, 0..) |candidate, index| {
-                    if (std.meta.eql(candidate, grant)) return @intCast(index);
-                }
-            }
             return propertyCoordinate(ports, property);
         }
 

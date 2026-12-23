@@ -22,14 +22,6 @@ pub const Property = struct {
         return @truncate(region);
     }
 
-    /// Only a symbolic concurrent parameter lends its shared grant to
-    /// readonly representation views. The owner itself retains separate
-    /// ordinary permissions, suspended for the entire shared generation.
-    pub fn sharedReadGrant(self: Property) ?Property {
-        if (self.kind != .read_authority or isLexicalRegion(self.region)) return null;
-        return .{ .region = self.region, .kind = .shared };
-    }
-
     pub const Kind = enum {
         occupancy,
         authority,
@@ -331,7 +323,7 @@ pub const Instruction = struct {
             vacant: DiagnosticId,
         },
         /// Transfer all observation components without moving custody.
-        observe: struct { source: ObservationSource, destination: u32, mode: enum { copy, move, restrict, borrow, lifetime } = .copy },
+        observe: struct { source: ObservationSource, destination: u32, mode: enum { copy, share, move, restrict, borrow, lifetime } = .copy },
         /// Constrain a derived observation by a second, independent lifetime.
         /// Both operands are snapshots, never permissions to access a parent.
         derive_storage: struct { target: u32, backing: u32 },

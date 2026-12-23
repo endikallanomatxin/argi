@@ -75,6 +75,14 @@ consumption.
 
 ### Execution permissions
 
+The origin of a shared observation names the region's shared grant port.
+Storage overlap uses the region. Reading through that observation checks
+the reaching grant, backing, occupancy and saved generation. The same
+selection denies writes. Only ordinary origins can collapse to bare
+region indices during call binding. Collapsing a shared origin would
+change which grant a callee checks. Renewing a grant never updates
+snapshots held by existing observations.
+
 A direct read or write of a supported mutable module scalar requires
 authority even though its occupancy is constant. The graph names the
 module binding in the global semantic unit. Its identity survives argument
