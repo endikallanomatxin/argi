@@ -46,10 +46,10 @@ async := #(.F: Function) (
     prepared ::= ~args
     #if is_borrowable_data(.type = inputs_of#(F)) and is_plain_data(.type = result_of#(F)) {
         entry := _TaskEntry(.function = _task_worker#(F))
-        snapshot := &prepared
+        snapshot := $&prepared
         request: TaskRequest = (
             ._entry = entry, ._layout = _task_layout#(F)(),
-            ._input = erase_reference#(inputs_of#(F))(.base = snapshot),
+            ._input = erase_mutable_reference#(inputs_of#(F))(.base = snapshot),
             ._access = _execution_lend#(inputs_of#(F), result_of#(F))(.inputs = snapshot, .entry = entry)
         )
         provider ::= executor

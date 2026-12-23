@@ -502,17 +502,15 @@ pub const FunctionEffects = struct {
                 defer sites.deinit(allocator);
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                 defer operations.deinit(allocator);
-                // The native copy reads the packet synchronously. Only its
-                // captured places remain lent after submission.
-                const packet: ReferenceOperand = .{ .region = 0, .observation = .{ .region = 0, .kind = .generation_snapshot } };
-                try requireLiveObservation(allocator, packet, null, &sites, &operations);
-                try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(0, .occupancy));
-                try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_authority_step, booleanCheck(0, .read_authority));
+                // Keep the source readable but stable until the synchronous
+                // copy or refusal. Only captures enter the worker branch.
                 const count = boundary.items.len;
                 for (0..count) |i| {
                     const leaf = boundary.items[i];
-                    if (leaf.property.kind != .generation or leaf.projections.len == 0) continue;
+                    if (leaf.property.kind != .generation) continue;
                     const region = leaf.property.region;
+                    if (leaf.projections.len == 0)
+                        try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     try requireLiveObservation(allocator, .{ .region = region, .observation = .{ .region = region, .kind = .generation_snapshot } }, null, &sites, &operations);
                     // The submitter can still copy the packet. Its bytes and
                     // each exclusive loan must be disjoint during that copy.
@@ -546,7 +544,7 @@ pub const FunctionEffects = struct {
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
                 }
                 for (boundary.items[count..]) |pending|
-                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.exclusiveLoan(pending.property.region, receipt.property, .lend, denied));
+                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(if (pending.projections.len == 0) .read else .exclusive, pending.property.region, receipt.property, .lend, denied));
                 const inputs = try boundary.toOwnedSlice(allocator);
                 errdefer allocator.free(inputs);
                 const published = try outputs.toOwnedSlice(allocator);
@@ -3123,8 +3121,8 @@ pub const FunctionEffects = struct {
             }
             const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
             for (lend.inputs) |port| {
-                if (port.property.kind != .pending_execution) continue;
-                try grants.appendSlice(scratch, &try effect_instruction.Instruction.exclusiveLoan(port.property.region, receipt, .restore, mismatch));
+                if (port.property.kind != .pending_execution or port.projections.len == 0) continue;
+                try grants.appendSlice(scratch, &try effect_instruction.Instruction.executionLoan(.exclusive, port.property.region, receipt, .restore, mismatch));
             }
             var entry = try prior.thenAccessInstructions(allocator, grants.items);
             defer entry.deinit(allocator);

@@ -232,7 +232,11 @@ pub const Instruction = struct {
     /// One receipt can cover several places. Issue it once before lending,
     /// consume it once after all restores at certified completion. The
     /// caller validates the selected observations before handing them off.
-    pub fn exclusiveLoan(region: u32, receipt: Property, phase: enum { lend, restore }, diagnostic: DiagnosticId) ![7]Instruction {
+    /// A read loan suspends only writes. Both modes require a full grant
+    /// on entry and check its exact suspended state before restoration.
+    pub const LoanMode = enum { read, exclusive };
+
+    pub fn executionLoan(mode: LoanMode, region: u32, receipt: Property, phase: enum { lend, restore }, diagnostic: DiagnosticId) ![7]Instruction {
         if (receipt.kind != .execution_receipt) return error.InvalidProperty;
         const pending: Property = .{ .region = region, .kind = .pending_execution };
         const read: Property = .{ .region = region, .kind = .read_authority };
@@ -244,13 +248,13 @@ pub const Instruction = struct {
                 .{ .target = pending, .other = receipt, .action = .{ .require_identity = true } }
             else
                 .{ .target = pending, .action = .{ .require_available = false } } }, .diagnostic = diagnostic },
-            .{ .operation = .{ .property = .{ .target = read, .action = .{ .require = !restore } } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = .{ .target = read, .action = .{ .require = mode == .read or !restore } } }, .diagnostic = diagnostic },
             .{ .operation = .{ .property = .{ .target = write, .action = .{ .require = !restore } } }, .diagnostic = diagnostic },
             .{ .operation = .{ .property = if (restore)
                 .{ .target = pending, .action = .clear_receipt }
             else
                 .{ .target = pending, .source = receipt, .action = .copy } } },
-            .{ .operation = .{ .property = .{ .target = read, .action = .{ .set = restore } } } },
+            .{ .operation = .{ .property = .{ .target = read, .action = .{ .set = mode == .read or restore } } } },
             .{ .operation = .{ .property = .{ .target = write, .action = .{ .set = restore } } } },
         };
     }

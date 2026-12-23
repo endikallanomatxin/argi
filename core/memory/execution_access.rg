@@ -17,7 +17,7 @@ _execution_transfer := #(.t: Type, .F: Function) (.inputs: t) -> (.receipt: _Exe
     receipt = (._marker = 1)
 }
 
-_execution_lend := #(.t: Type, .output: Type) (.inputs: &t, .entry: _TaskEntry) -> (.receipt: _ExecutionReceipt) {
+_execution_lend := #(.t: Type, .output: Type) (.inputs: $&t, .entry: _TaskEntry) -> (.receipt: _ExecutionReceipt) {
     receipt = (._marker = 1)
 }
 

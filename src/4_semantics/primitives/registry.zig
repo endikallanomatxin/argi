@@ -23,7 +23,7 @@ pub const Spec = struct {
 pub const specs = [_]Spec{
     .{ .primitive = .trusted_concurrent_view, .path = "core/concurrency/ConcurrentAlias.rg", .name = "trusted_concurrent_view", .signatures = &.{"#(.T: Type)(.shared: $$&T) -> (.view: &T)"} },
     .{ .primitive = .recover_ordinary, .path = "core/concurrency/ConcurrentAlias.rg", .name = "recover_ordinary", .signatures = &.{"#(.T: Type)(.owner: $&T) -> ()"} },
-    .{ .primitive = .execution_lend, .path = "core/memory/execution_access.rg", .name = "_execution_lend", .signatures = &.{"#(.t: Type, .output: Type)(.inputs: &t, .entry: _TaskEntry) -> (.receipt: _ExecutionReceipt)"} },
+    .{ .primitive = .execution_lend, .path = "core/memory/execution_access.rg", .name = "_execution_lend", .signatures = &.{"#(.t: Type, .output: Type)(.inputs: $&t, .entry: _TaskEntry) -> (.receipt: _ExecutionReceipt)"} },
     .{ .primitive = .execution_transfer, .path = "core/memory/execution_access.rg", .name = "_execution_transfer", .signatures = &.{"#(.t: Type, .F: Function)(.inputs: t) -> (.receipt: _ExecutionReceipt)"} },
     .{ .primitive = .task_input_handoff, .path = "core/tasks/future.rg", .name = "_retire_task_input", .signatures = &.{"#(.T: Type)(.value: T) -> ()"} },
     .{ .primitive = .require_task_input_transfer, .path = "core/tasks/future.rg", .name = "_require_task_input_transfer", .signatures = &.{"#(.T: Type)(.value: &T) -> ()"} },

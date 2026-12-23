@@ -11127,7 +11127,7 @@ test "compositional binding withholds a view's write grant without modifying the
     }
 }
 
-test "compositional exclusive loan restores only the matching execution and preserves temporal state" {
+test "compositional execution loan restores only the matching mode and receipt and preserves temporal state" {
     const a = std.testing.allocator;
     const I = elementary.Instruction;
     const task: Property = .{ .region = 1, .kind = .execution_receipt };
@@ -11138,39 +11138,43 @@ test "compositional exclusive loan restores only the matching execution and pres
         .{ .region = 0, .kind = .occupancy },
     };
     const denied: DiagnosticId = @enumFromInt(0);
-    const start = [_]I{
-        .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
-        .{ .operation = .{ .property = .{ .target = other, .action = .fresh } }, .diagnostic = denied },
-    } ++ try I.exclusiveLoan(0, task, .lend, denied);
-    var begin: I.Cursor = .{ .remaining = &start };
-    var lent = try EffectSummary.publishInstructions(a, &ports, &begin);
-    defer lent.deinit(a);
-    const V = EffectSummary.Value;
-    const mapping = [_]u32{ 1, 2, 0, 0, 0, 0, 0 };
-    var input = [_]V{ .absent_receipt, .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
-    var output: [ports.len]V = undefined;
-    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try lent.executeChecked(a, &mapping, &input, &output, 1));
-    try std.testing.expect(!output[3].boolean and !output[4].boolean);
-    try std.testing.expectEqualDeep(output[0], output[2]);
-    for ([_]Property{ task, other }, 0..) |token, index| {
-        const finish = try I.exclusiveLoan(0, token, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied }};
-        var end: I.Cursor = .{ .remaining = &finish };
-        var restore = try EffectSummary.publishInstructions(a, &ports, &end);
-        defer restore.deinit(a);
-        var joined = try lent.then(a, &restore);
-        defer joined.deinit(a);
-        for (0..4) |flags| {
-            input[3].boolean = flags & 1 != 0;
-            input[4].boolean = flags & 2 != 0;
-            const allowed = index == 0 and flags == 3;
-            const expected: EffectSummary.Outcome = if (allowed) .normal else .{ .failure = denied };
-            try std.testing.expectEqualDeep(expected, try joined.executeChecked(a, &mapping, &input, &output, 1));
-            if (allowed) {
-                try std.testing.expectEqualDeep(input[2..].*, output[2..].*);
-                try std.testing.expect(output[0] == .absent_receipt);
-                var repeated = try joined.then(a, &restore);
-                defer repeated.deinit(a);
-                try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, try repeated.executeChecked(a, &mapping, &input, &output, 1));
+    for (std.enums.values(I.LoanMode)) |mode| {
+        const start = [_]I{
+            .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
+            .{ .operation = .{ .property = .{ .target = other, .action = .fresh } }, .diagnostic = denied },
+        } ++ try I.executionLoan(mode, 0, task, .lend, denied);
+        var begin: I.Cursor = .{ .remaining = &start };
+        var lent = try EffectSummary.publishInstructions(a, &ports, &begin);
+        defer lent.deinit(a);
+        const V = EffectSummary.Value;
+        const mapping = [_]u32{ 1, 2, 0, 0, 0, 0, 0 };
+        var input = [_]V{ .absent_receipt, .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
+        var output: [ports.len]V = undefined;
+        try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try lent.executeChecked(a, &mapping, &input, &output, 1));
+        try std.testing.expect(!output[3].boolean and output[4].boolean == (mode == .read));
+        try std.testing.expectEqualDeep(output[0], output[2]);
+        for (std.enums.values(I.LoanMode)) |restore_mode| {
+            for ([_]Property{ task, other }, 0..) |token, index| {
+                const finish = try I.executionLoan(restore_mode, 0, token, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied }};
+                var end: I.Cursor = .{ .remaining = &finish };
+                var restore = try EffectSummary.publishInstructions(a, &ports, &end);
+                defer restore.deinit(a);
+                var joined = try lent.then(a, &restore);
+                defer joined.deinit(a);
+                for (0..4) |flags| {
+                    input[3].boolean = flags & 1 != 0;
+                    input[4].boolean = flags & 2 != 0;
+                    const allowed = mode == restore_mode and index == 0 and flags == 3;
+                    const expected: EffectSummary.Outcome = if (allowed) .normal else .{ .failure = denied };
+                    try std.testing.expectEqualDeep(expected, try joined.executeChecked(a, &mapping, &input, &output, 1));
+                    if (allowed) {
+                        try std.testing.expectEqualDeep(input[2..].*, output[2..].*);
+                        try std.testing.expect(output[0] == .absent_receipt);
+                        var repeated = try joined.then(a, &restore);
+                        defer repeated.deinit(a);
+                        try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, try repeated.executeChecked(a, &mapping, &input, &output, 1));
+                    }
+                }
             }
         }
     }
@@ -11186,19 +11190,19 @@ test "compositional exclusive loan cannot escape a retired frame through its rec
         .{ .region = place, .kind = .authority }, .{ .region = place, .kind = .read_authority },
     };
     const denied: DiagnosticId = @enumFromInt(0);
-    try std.testing.expectError(error.InvalidProperty, I.exclusiveLoan(place, .{ .region = 0, .kind = .acquisition_receipt }, .restore, denied));
+    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, place, .{ .region = 0, .kind = .acquisition_receipt }, .restore, denied));
     const start = [_]I{
         .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_receipt } } },
         .{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = true } } } },
         .{ .operation = .{ .property = .{ .target = ports[3], .action = .{ .set = true } } } },
-    } ++ try I.exclusiveLoan(place, task, .lend, denied);
+    } ++ try I.executionLoan(.exclusive, place, task, .lend, denied);
     var flow: EffectSummary.Closure = .{};
     defer flow.deinit(a);
     try flow.effects.ensureUnusedCapacity(a, 1);
     var begin: I.Cursor = .{ .remaining = &start };
     flow.effects.appendAssumeCapacity(try EffectSummary.publishInstructions(a, &ports, &begin));
     try std.testing.expectError(error.OutstandingExecution, flow.projectBoundary(a, ports[0..1], 1, &.{}));
-    const end = try I.exclusiveLoan(place, task, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied }};
+    const end = try I.executionLoan(.exclusive, place, task, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied }};
     var finish: I.Cursor = .{ .remaining = &end };
     var complete = try EffectSummary.publishInstructions(a, &ports, &finish);
     defer complete.deinit(a);

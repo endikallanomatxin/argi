@@ -300,7 +300,11 @@ establish the following parts of the protocol independently.
 1. **Lend.** Read the packet for its synchronous copy. Bind captures
    using exact entry paths and saved observations. Check both grants,
    separation between the packet and loans and separation among exclusive
-   loans. Suspend access to each place with the same fresh receipt.
+   loans. Suspend writes to the packet and both grants on each exclusive
+   capture with the same fresh receipt. A full initial grant is required
+   even for the packet so restoration cannot manufacture write authority.
+   The worker receives a private copy and never restores the source.
+   Releasing the source loan at the copy or refusal event is still open.
    A pending place cannot be projected out of a retiring frame.
 2. **Bind.** The checker verifies the typed worker input and output,
    including unused inputs and same-width signedness substitutions.

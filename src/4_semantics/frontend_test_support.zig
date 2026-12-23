@@ -7126,9 +7126,9 @@ test "compositional worker handoff checks types before erasure without granting 
             \\handoff_entry := () -> () {
             \\    entry := _TaskEntry(.function = handoff_worker)
             ,
-            "\n    payload: " ++ input ++ " = 0\n",
-            "    receipt ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = &payload, .entry = entry)\n",
-            "    second ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = &payload, .entry = entry)\n    carrier ::= relay_access(~receipt, ~second)\n}\n",
+            "\n    payload :: " ++ input ++ " = 0\n    other :: " ++ input ++ " = 0\n",
+            "    receipt ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = $&payload, .entry = entry)\n",
+            "    second ::= _execution_lend#(" ++ input ++ ", " ++ output ++ ")(.inputs = $&other, .entry = entry)\n    carrier ::= relay_access(~receipt, ~second)\n}\n",
         });
         defer a.free(source);
         file.code = source;
@@ -7201,15 +7201,15 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         \\    value: Int32 = snapshot.first&
         \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
         \\}
-        \\lend_packet := (.packet: &LoanPacket) -> (.result: _ExecutionReceipt) {
+        \\lend_packet := (.packet: $&LoanPacket) -> (.result: _ExecutionReceipt) {
         \\    entry := _TaskEntry(.function = loan_worker)
         \\    result = _execution_lend#(LoanPacket, Int32)(.inputs = packet, .entry = entry)
         \\}
         \\loan_entry := () -> () {
         \\    number :: Int32 = 1
         \\    other :: Int32 = 2
-        \\    packet: LoanPacket = (.first = $&number, .second = $&other)
-        \\    receipt ::= lend_packet(&packet)
+        \\    packet :: LoanPacket = (.first = $&number, .second = $&other)
+        \\    receipt ::= lend_packet($&packet)
         \\}
         \\
         ,
@@ -7247,19 +7247,19 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                         const receipt = for (flow.outputs, flow.inputs.len..) |port, i| {
                             if (port.property.kind == .execution_receipt) break i;
                         } else return error.MissingReceipt;
-                        const Scenario = enum { valid, empty, alias, pending, expired, denied };
+                        const Scenario = enum { valid, empty, alias, pending, expired, denied, packet_pending, packet_denied };
                         for (std.enums.values(Scenario)) |scenario| {
                             for (effect.ports, 0..) |property, i| {
                                 const field = i < flow.inputs.len and flow.inputs[i].projections.len != 0;
                                 mapping[i] = if (field and scenario == .alias) 1 else property.region;
                                 entry[i] = switch (property.kind) {
                                     .execution_receipt => .absent_receipt,
-                                    .pending_execution => if (scenario == .pending) .{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } } else .absent_receipt,
+                                    .pending_execution => if (scenario == (if (field) Scenario.pending else Scenario.packet_pending)) .{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } } else .absent_receipt,
                                     .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = if (scenario == .expired and field and property.kind == .generation_snapshot) 99 else mapping[i] } },
                                     .custody, .value_custody => .{ .custody = null },
                                     .value_occupied => .{ .boolean = false },
                                     .occupancy => .{ .boolean = !field or scenario == .alias or (scenario != .empty and flow.inputs[i].projections[1].field == 1) },
-                                    .authority, .read_authority, .backing_valid => .{ .boolean = !(scenario == .denied and field and property.kind == .authority) },
+                                    .authority, .read_authority, .backing_valid => .{ .boolean = !(scenario == (if (field) Scenario.denied else Scenario.packet_denied) and property.kind == .authority) },
                                     else => return error.UnexpectedLoanPort,
                                 };
                             }
@@ -7280,11 +7280,12 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                                         try std.testing.expectEqualDeep(exit[receipt], exit[i]);
                                         suspended += 1;
                                     },
-                                    .authority, .read_authority => try std.testing.expectEqual(port.projections.len == 0, exit[i].boolean),
+                                    .authority => try std.testing.expect(!exit[i].boolean),
+                                    .read_authority => try std.testing.expectEqual(port.projections.len == 0, exit[i].boolean),
                                     else => try std.testing.expectEqualDeep(entry[i], exit[i]),
                                 }
                             }
-                            try std.testing.expectEqual(2, suspended);
+                            try std.testing.expectEqual(3, suspended);
                         }
                         return;
                     }
