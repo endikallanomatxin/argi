@@ -58,13 +58,13 @@ the release suite.
 | Can fields hold independent grants? | 336 and 456 execute. 345X and 457X reject overlapping accesses. 458X and 459X reject ordinary address formation | Partial initialization, overlapping parent borrows and ownership-bearing fields |
 | Can a shared observation cross calls? | 452 delegates a read and 453 repeats it inline. 338X, 339X, 348X and 454X reject stale observations. 455X rejects owner access | Erased dispatch and pending execution loans |
 | Can a contract limit ordinary access? | 353 reads a captured shared receiver. 357X fails after recovery. 460X, 32X and 33X reject undeclared effects | Projected footprints and receiver domains |
-| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
+| Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` passes the Boolean read and stops at the call to `forward_ready_claim` |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
 | Can authority cross an execution? | C interop 141X and 143X reject ambient global and unknown native access | Concurrency 01 and 06X both stop at the missing worker handoff in future.rg |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
-| Can the full System entry reach those operations? | Thirteen programs stop at the same network import, including four negatives | Audit the native footprint once. Repeat the independent controls even after System builds |
+| Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. None of the 13 previously blocked programs stops at the network import | Eight stop at the deferred mapped result in GeneralPurposeAllocator. The other five stop in their own bodies. None has reached its acceptance criterion |
 
 An independent Debug spot check of `deea3b83a` passed 20 of 52 fixture
 directories (20 of 53 Zig tests, including a wrapper check). Eight of 26
@@ -459,7 +459,7 @@ unsupported lowering before reaching its overlap diagnostic.
 | Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Replacement with a retargetable destination, overlapping projections, partial destruction under a parent destructor |
 | Virtual | Missing and reversed moves, invalidation by an empty implementation, access through field and parameter handles with distinct receiver layouts | Conditional outcomes, receiver domains and transport of owned results through erased calls |
 | Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check multiple Virtual implementations, mutable views and payload dependencies |
-| System | Keep the isolated controls independent of System | Audit native access at network initialization before drawing conclusions about the collection programs |
+| System | Keep the isolated controls independent of System | Separate deferred allocator results from the opaque payload transfer in the isolated owner control |
 
 Use the [frontend tests](../src/4_semantics/frontend_test_support.zig)
 and [program pairs](safety_repros/README.md). Frontend acceptance, graph

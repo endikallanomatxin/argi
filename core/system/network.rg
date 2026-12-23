@@ -17,9 +17,11 @@ NetworkTransport: Type = (..tcp, ..udp)
 
 implement ImplicitlyCopyable#(NetworkTransport) ()
 
-_network_init() -> (.status: Int32): CFunction(.symbol = "_argi_network_init")
+-- Both hooks touch platform state only. Winsock writes its startup data
+-- to a native stack local. The FFI capability remains required.
+_network_init() -> (.status: Int32): CFunction(.symbol = "_argi_network_init") where { no_access() }
 
-_network_deinit() -> (): CFunction(.symbol = "_argi_network_deinit")
+_network_deinit() -> (): CFunction(.symbol = "_argi_network_deinit") where { no_access() }
 
 _network_resolve(
     .host     : &UInt8,
