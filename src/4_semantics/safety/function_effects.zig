@@ -1438,22 +1438,23 @@ pub const FunctionEffects = struct {
                         if (resolved == null and call_node == .virtual_call) {
                             const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
                             const handle = graph.node(dispatch.handle).content;
-                            const parameters = try self.requireErasedAccess(dispatch);
+                            const parameters, const contract = try self.requireErasedAccess(dispatch);
                             const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
+                            // The slot must be readable even for an empty access bound.
+                            if (handle == .address_of)
+                                try accessValue(allocator, graph, boundary.items, &snapshots, handle.address_of, .read, &sites, &reads)
+                            else
+                                try requireStorageAccess(allocator, graph, boundary.items, &snapshots, dispatch.handle, call_site, .read, &sites, &reads);
+                            const receiver = try resolveReference(graph, allocator, boundary.items, &snapshots, dispatch.handle, &.{.dereference});
+                            try requireLiveObservation(allocator, receiver, call_site, &sites, &reads);
+                            if (!contract.bounded_access)
+                                try requireObservationAccess(allocator, receiver, call_site, .{ .value = dispatch.self_permission == .read_write }, &sites, &reads);
                             for (arguments, 0..) |argument, ordinal| {
+                                if (ordinal == dispatch.self_input_index) continue;
                                 const ty = graph.fields.items[parameters.start + ordinal].ty;
-                                if (ordinal == dispatch.self_input_index) {
-                                    // Loading a handle reads its slot. Only the captured
-                                    // receiver needs the method's access permission.
-                                    if (handle == .address_of)
-                                        try accessValue(allocator, graph, boundary.items, &snapshots, handle.address_of, .read, &sites, &reads)
-                                    else
-                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, dispatch.handle, call_site, .read, &sites, &reads);
-                                    const receiver = try resolveReference(graph, allocator, boundary.items, &snapshots, dispatch.handle, &.{.dereference});
-                                    try requireObservationAccess(allocator, receiver, call_site, .{ .value = dispatch.self_permission == .read_write }, &sites, &reads);
-                                } else if (value_shape.describe(graph, ty) == .reference) {
+                                if (!contract.bounded_access and value_shape.describe(graph, ty) == .reference) {
                                     const permission = value_shape.describe(graph, ty).reference.mutability;
                                     try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument.value, call_site, if (permission == .read_write) .write else .read, &sites, &reads);
                                 } else if (value_shape.Value.fromType(graph, ty).carries_address) {
@@ -1463,6 +1464,7 @@ pub const FunctionEffects = struct {
                                     try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
                                 }
                             }
+                            try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, dispatch, contract, arguments, receiver, call_site, &sites, &reads);
                             if (write) |update| {
                                 const target = ports.items[update.target];
                                 if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
@@ -1582,15 +1584,8 @@ pub const FunctionEffects = struct {
                                 defer updates.deinit(allocator);
                                 // Validate every argument at entry, before an alias can
                                 // expire it. Publish the contract on normal exits only.
-                                for (contract.access_bounds) |bound| {
-                                    if (bound.input_index >= arguments.len or bound.domain_index != null or bound.projections.len != 0 or bound.fields.len != 0) return error.UnsupportedVirtual;
-                                    if (bound.input_index == dispatch.self_input_index) {
-                                        const capture = invocation.capture orelse return error.UnsupportedVirtual;
-                                        try requireObservationAccess(allocator, capture.reference, call_site, .{ .value = bound.write }, &sites, &reads);
-                                    } else {
-                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, arguments[bound.input_index].value, call_site, if (bound.write) .write else .read, &sites, &reads);
-                                    }
-                                }
+                                const capture = invocation.capture orelse return error.UnsupportedVirtual;
+                                try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, dispatch, contract, arguments, capture.reference, call_site, &sites, &reads);
                                 for (contract.invalidates) |ordinal| {
                                     if (ordinal >= bindings.len or ordinal >= arguments.len or ordinal == dispatch.self_input_index) return error.UnsupportedVirtual;
                                     const binding = graph.binding_refs.items[bindings.start + ordinal];
@@ -5478,13 +5473,26 @@ pub const FunctionEffects = struct {
             capture: ?struct { position: u32, reference: ReferenceOperand, place: ?Site, slot: ?Site } = null,
         };
 
-        fn requireErasedAccess(self: *Publisher, call: Graph.VirtualCall) !Graph.FieldRange {
+        // A closed bound applies before any implementation effects. The
+        // selected receiver is independent of the slot holding the handle.
+        fn requireDeclaredAccess(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, dispatch: Graph.VirtualCall, contract: MethodContract, arguments: []const Graph.ValueField, receiver: ReferenceOperand, call_site: Site, sites: *Sites, reads: *std.ArrayList(effect_instruction.Instruction)) !void {
+            for (contract.access_bounds) |bound| {
+                if (bound.input_index >= arguments.len or bound.domain_index != null or bound.projections.len != 0 or bound.fields.len != 0) return error.UnsupportedVirtual;
+                if (bound.input_index == dispatch.self_input_index) {
+                    try requireObservationAccess(allocator, receiver, call_site, .{ .value = bound.write }, sites, reads);
+                } else {
+                    try requireStorageAccess(allocator, graph, boundary, snapshots, arguments[bound.input_index].value, call_site, if (bound.write) .write else .read, sites, reads);
+                }
+            }
+        }
+
+        fn requireErasedAccess(self: *Publisher, call: Graph.VirtualCall) !struct { Graph.FieldRange, MethodContract } {
             const graph = self.graph;
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
             const contract = method.safety_contract orelse return error.UnsupportedVirtual;
             const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
             const inputs = @import("../global/types.zig").fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
-            if (call.self_permission == .concurrent or method.contract_input_count != inputs.len or
+            if ((call.self_permission == .concurrent and !contract.bounded_access) or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
                 contract.invalidates.len != 0 or contract.relocations.len != 0 or
@@ -5493,13 +5501,15 @@ pub const FunctionEffects = struct {
             if (outputs.len != 0) for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
                 if (value_shape.Value.fromType(graph, field.ty).carries_address) return error.UnsupportedVirtual;
             };
+            const receiver = value_shape.describe(graph, graph.fields.items[inputs.start + call.self_input_index].ty);
+            if (receiver != .reference or receiver.reference.mutability != call.self_permission) return error.UnsupportedVirtual;
             if (!accessSignature(graph, inputs, inputs)) return error.UnsupportedVirtual;
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
             const requirement = try self.erased_accesses.getOrPut(self.allocator, operation);
             if (requirement.found_existing) {
                 if (!accessSignature(graph, requirement.value_ptr.*, inputs)) return error.UnsupportedVirtual;
             } else requirement.value_ptr.* = inputs;
-            return inputs;
+            return .{ inputs, contract };
         }
 
         // A concrete receiver may change type at erasure. Its permissions
@@ -5511,8 +5521,7 @@ pub const FunctionEffects = struct {
                 const ty = graph.fields.items[concrete.start + ordinal].ty;
                 const actual = value_shape.describe(graph, ty);
                 if (expected == .reference) {
-                    if (actual != .reference or actual.reference.mutability == .concurrent or
-                        expected.reference.mutability != actual.reference.mutability) return false;
+                    if (actual != .reference or expected.reference.mutability != actual.reference.mutability) return false;
                 } else if (value_shape.Value.fromType(graph, graph.fields.items[contract.start + ordinal].ty).carries_address) {
                     if (!value_shape.Value.fromType(graph, ty).carries_address) return false;
                 } else if (valueFact(graph, ty) != .initialization) return false;
@@ -5540,7 +5549,8 @@ pub const FunctionEffects = struct {
             }
         }
 
-        const AccessBound = @import("../primitives/schema.zig").MethodSafetyContract.AccessBound;
+        const MethodContract = @import("../primitives/schema.zig").MethodSafetyContract;
+        const AccessBound = MethodContract.AccessBound;
 
         fn verifyAccessOnly(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, bounds: ?[]const AccessBound) !void {
             const graph = self.graph;
@@ -5690,7 +5700,7 @@ pub const FunctionEffects = struct {
             }
         }
 
-        fn proveVirtualResults(self: *Publisher, publication: *const FunctionEffects, inputs: []const Graph.GlobalBindingId, contract: @import("../primitives/schema.zig").MethodSafetyContract) !void {
+        fn proveVirtualResults(self: *Publisher, publication: *const FunctionEffects, inputs: []const Graph.GlobalBindingId, contract: MethodContract) !void {
             const allocator = self.allocator;
             const allowed = try allocator.alloc(bool, publication.inputs.len + publication.outputs.len);
             defer allocator.free(allowed);

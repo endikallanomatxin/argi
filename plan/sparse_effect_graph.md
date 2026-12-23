@@ -84,6 +84,14 @@ preserves the input state. Reading a representation through a trusted view
 still requires a declared receiver read under a closed bound. Sharing permits
 the access mode but cannot discharge an empty footprint.
 
+For an erased receiver, first read the handle slot, then validate the
+saved observation and apply the same bound as at a resolved call.
+The pointer to the handle is readonly even for a concurrent receiver.
+Match the receiver permission against the method signature. Multiple
+implementations can use different layouts while discharging the same
+entry requirements. This covers direct access-only methods. It does
+not prove output dependencies, execution transfer or named domains.
+
 A plain local record can keep a single initialization fact while exposing
 selected fields as addressable positions. The same layout walk partitions
 result storage and locals. Result fields need independent initialization
