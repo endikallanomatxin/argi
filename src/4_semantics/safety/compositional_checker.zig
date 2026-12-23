@@ -146,6 +146,11 @@ pub const Checker = struct {
                 try self.diagnostics.add(location, .semantic, "Virtual implementation does not preserve input storage as required by the contract", .{});
                 return error.Reported;
             }
+            if (err == error.VirtualExecutionNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove carries_execution moves the input receipts to the declared result", .{});
+                return error.Reported;
+            }
             if (err == error.VirtualTransferNotProven) {
                 const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                 try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove transfers(output, input) preserves the input owner and its dependencies", .{});

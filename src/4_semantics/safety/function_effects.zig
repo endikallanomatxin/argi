@@ -143,6 +143,28 @@ pub const FunctionEffects = struct {
         return incoming;
     }
 
+    // A receipt can move to a different path in the result. Match by
+    // entry identity, never by layout, worker or number of receipts.
+    fn provesExecutionTransfer(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
+        var witnessed = false;
+        for (self.effects.effects.items) |*effect| {
+            if (!effect.has_normal_exit) continue;
+            for (self.inputs, 0..) |input, ordinal| {
+                if (input.binding != source or input.property.kind != .execution_receipt) continue;
+                if (!effect.exitHasNoReceipt(ordinal)) return false;
+                var found = false;
+                for (self.outputs, self.inputs.len..) |output, coordinate| {
+                    if (output.property.kind != .execution_receipt or (effect.exitEntryCoordinate(coordinate) orelse continue) != ordinal) continue;
+                    if (found or output.binding != result) return false;
+                    found = true;
+                }
+                if (!found) return false;
+                witnessed = true;
+            }
+        }
+        return witnessed;
+    }
+
     fn provesForwardedResult(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
         // Require a represented root. An empty projection cannot prove
         // transfer just because there are no remaining fields to check.
@@ -5527,7 +5549,7 @@ pub const FunctionEffects = struct {
             if ((call.self_permission == .concurrent and !contract.bounded_access) or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
-                contract.invalidates.len != 0 or contract.relocations.len != 0 or
+                contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
             if (outputs.len != 0) for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
@@ -5638,7 +5660,7 @@ pub const FunctionEffects = struct {
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
                         !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
-                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers"))
+                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                     }
@@ -5646,7 +5668,7 @@ pub const FunctionEffects = struct {
                 const signature = graph.function(implementation);
                 const publication = try self.inferFlow(implementation);
                 if (contract.bounded_access) {
-                    if (contract.invalidates.len != 0 or contract.relocations.len != 0 or contract.outcomes.len != 0 or contract.owned_outputs.len != 0 or contract.transfers.len != 0 or contract.dependencies.len != 0 or
+                    if (contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or contract.outcomes.len != 0 or contract.owned_outputs.len != 0 or contract.transfers.len != 0 or contract.dependencies.len != 0 or
                         signature.output.len > 1 or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
                     for (graph.fields.items[signature.input.start..][0..signature.input.len]) |field| {
                         if (value_shape.describe(graph, field.ty) != .reference and !value_shape.isPlainValue(graph, field.ty))
@@ -5668,6 +5690,11 @@ pub const FunctionEffects = struct {
                     if (!publication.provesForwardedResult(result, inputs[transfer.input_index]))
                         return error.VirtualTransferNotProven;
                 }
+                for (contract.execution_transfers) |transfer| {
+                    if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
+                    if (!publication.provesExecutionTransfer(publication.results[transfer.output_index], inputs[transfer.input_index]))
+                        return error.VirtualExecutionNotProven;
+                }
                 for (contract.relocations) |move| {
                     if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
                     try transferPlaces(graph, allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
@@ -5686,11 +5713,12 @@ pub const FunctionEffects = struct {
                     }
                     for (publication.inputs, 0..) |port, coordinate| {
                         const kind = port.property.kind;
-                        if (kind == .value_custody or kind == .value_occupied) {
+                        if (kind == .value_custody or kind == .value_occupied or kind.isReceipt()) {
                             const transferred = for (contract.transfers) |transfer| {
                                 if (inputs[transfer.input_index] == port.binding) break true;
                             } else false;
                             if (transferred) {
+                                if (kind.isReceipt() and effect.exitHasNoReceipt(coordinate)) continue;
                                 if (kind == .value_occupied and effect.exitIsBooleanConstant(coordinate, false)) continue;
                                 if (kind == .value_custody and try effect.exitProvesVacantCustody(allocator, coordinate, null)) continue;
                                 return error.VirtualTransferNotProven;

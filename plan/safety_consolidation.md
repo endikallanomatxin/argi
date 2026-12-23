@@ -154,7 +154,14 @@ Measure live working memory and retained publications with the
   captured observation. Rebuilding the owner with the same capture
   violates the contract. Retiring the capture before cleanup fails at
   the destructor. This tests conformance and a statically resolved call.
-  Dispatch using only the public effect is a separate obligation.
+  For an unconditional by-value transfer, `carries_execution` also
+  checks each execution receipt against its entry coordinate on every
+  normal return. The source must be vacant and the declared output must
+  receive that identity exactly once. The Virtual execution test forwards
+  two identical envelope types through a helper and rejects a contract
+  naming the wrong envelope. This proves descriptor conformance only.
+  Guarded submission, completion and dispatch using only the public
+  effect remain separate obligations.
 * **Execution order.** An embedded block result executes once before
   trailing cleanup. A detached result runs after the statements. The
   `compositional sequence` tests cover both positions, empty packed

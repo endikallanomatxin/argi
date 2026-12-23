@@ -7545,3 +7545,46 @@ test "compositional recovery consumes sharing and cannot revive an earlier grant
         .diagnostic = .{ .message = "recovery requires concurrently shared storage", .marker = "recover_ordinary(.owner = $&cell)\n}" },
     });
 }
+
+test "compositional Virtual execution requires the declared receipt identity" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const file = for (environment.core.items) |*candidate| {
+        if (std.mem.endsWith(u8, candidate.path, "/memory/execution_access.rg")) break candidate;
+    } else return error.MissingExecutionAccess;
+    const original = file.code;
+    const source = try std.mem.concat(a, u8, &.{ original, "\nExecutionEnvelope := (.access: _ExecutionReceipt)\n" });
+    defer a.free(source);
+    file.code = source;
+    defer file.code = original;
+    const valid =
+        \\Cell := (.number: Int32)
+        \\Relay#(.T: Type): Contract = (
+        \\    .relay: (.self: &T, .item: ExecutionEnvelope, .other: ExecutionEnvelope) -> (.result: ExecutionEnvelope, .rest: ExecutionEnvelope) where {
+        \\        transfers(result, item)
+        \\        transfers(rest, other)
+        \\        carries_execution(result, item)
+        \\    }
+        \\)
+        \\forward := (.input: ExecutionEnvelope) -> (.output: ExecutionEnvelope) { output = ~input }
+        \\implement Relay#(Cell) (
+        \\    .relay = (.self: &Cell, .item: ExecutionEnvelope, .other: ExecutionEnvelope) -> (.result: ExecutionEnvelope, .rest: ExecutionEnvelope) {
+        \\        result = forward(~item)
+        \\        rest = forward(~other)
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    cell ::= Cell(1)
+        \\    handle ::= Virtual#(Relay)(&cell)
+        \\}
+    ;
+    _ = try environment.check(.{ .name = "virtual_execution", .files = &.{.{ .path = "main.rg", .code = valid }} });
+    const wrong = try std.mem.replaceOwned(u8, a, valid, "carries_execution(result, item)", "carries_execution(result, other)");
+    defer a.free(wrong);
+    _ = try environment.check(.{
+        .name = "virtual_execution_wrong",
+        .files = &.{.{ .path = "main.rg", .code = wrong }},
+        .diagnostic = .{ .message = "cannot prove carries_execution" },
+    });
+}
