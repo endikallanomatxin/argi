@@ -93,7 +93,7 @@ pub const Checker = struct {
             const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
             self.publisher.checkErasedRequirements(descriptor) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                error.UnsupportedVirtual => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
+                error.UnsupportedVirtual, error.VirtualAccessNotProven => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
             };
         }
     }
@@ -134,6 +134,11 @@ pub const Checker = struct {
             if (err == error.VirtualRelocationNotProven) {
                 const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                 try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove relocates(destination, source)", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualAccessNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove its declared access bounds", .{});
                 return error.Reported;
             }
             if (err == error.VirtualInputNotPreserved) {

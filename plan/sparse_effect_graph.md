@@ -75,6 +75,15 @@ consumption.
 
 ### Execution permissions
 
+A closed Virtual access bound has two obligations. Compare the implementation's
+reachable graph checks with the readable and writable inputs, including checks
+on divergent paths. At the call, demand the declared access against the
+evaluated observations even if the implementation ignores an argument (461X).
+For direct access-only methods the same proof checks that the implementation
+preserves the input state. Reading a representation through a trusted view
+still requires a declared receiver read under a closed bound. Sharing permits
+the access mode but cannot discharge an empty footprint.
+
 A plain local record can keep a single initialization fact while exposing
 selected fields as addressable positions. The same layout walk partitions
 result storage and locals. Result fields need independent initialization

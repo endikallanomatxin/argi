@@ -1,5 +1,5 @@
 Reader#(.T: Type): Contract = (
-    .read: (.receiver: $$&T) -> (.value: Int32) where { no_access() }
+    .read: (.receiver: $$&T) -> (.value: Int32) where { reads(receiver) }
 )
 Cell := (.value: Int32)
 implement ConcurrentAlias#(Cell) ()

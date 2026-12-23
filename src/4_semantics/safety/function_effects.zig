@@ -85,7 +85,7 @@ pub const FunctionEffects = struct {
             }
         }
         for (self.effects.effects.items) |*effect| {
-            if (!effect.requiresOnlyAccess(&writable)) return false;
+            if (!effect.requiresOnlyAccess(null, &writable)) return false;
             if (try effect.exportsAnyInput(allocator, &widened)) return false;
             if (!effect.has_normal_exit) continue;
             for (0..self.inputs.len) |index| if (!effect.exitPreservesEntry(index)) return false;
@@ -1582,6 +1582,15 @@ pub const FunctionEffects = struct {
                                 defer updates.deinit(allocator);
                                 // Validate every argument at entry, before an alias can
                                 // expire it. Publish the contract on normal exits only.
+                                for (contract.access_bounds) |bound| {
+                                    if (bound.input_index >= arguments.len or bound.domain_index != null or bound.projections.len != 0 or bound.fields.len != 0) return error.UnsupportedVirtual;
+                                    if (bound.input_index == dispatch.self_input_index) {
+                                        const capture = invocation.capture orelse return error.UnsupportedVirtual;
+                                        try requireObservationAccess(allocator, capture.reference, call_site, .{ .value = bound.write }, &sites, &reads);
+                                    } else {
+                                        try requireStorageAccess(allocator, graph, boundary.items, &snapshots, arguments[bound.input_index].value, call_site, if (bound.write) .write else .read, &sites, &reads);
+                                    }
+                                }
                                 for (contract.invalidates) |ordinal| {
                                     if (ordinal >= bindings.len or ordinal >= arguments.len or ordinal == dispatch.self_input_index) return error.UnsupportedVirtual;
                                     const binding = graph.binding_refs.items[bindings.start + ordinal];
@@ -5523,24 +5532,54 @@ pub const FunctionEffects = struct {
                 const publication = entry.published;
                 const signature = graph.function(implementation);
                 if (!accessSignature(graph, contract, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
-                // Only direct arguments have been validated by the caller.
-                // A reference stored inside one of them has its own generation.
-                var writable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
-                defer writable.deinit(self.allocator);
-                for (publication.inputs, 0..) |port, ordinal| {
-                    const shape = value_shape.describe(graph, graph.binding(port.binding).ty);
-                    if (port.projections.len != 0 or shape != .reference) return error.UnsupportedVirtual;
+                if (index >= descriptor.safety_methods.len) return error.UnsupportedVirtual;
+                const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + index];
+                const method = graph.virtual_registries.items[@intFromEnum(registry)];
+                const declared = method.safety_contract orelse return error.UnsupportedVirtual;
+                try self.verifyAccessOnly(publication, signature, if (declared.bounded_access) declared.access_bounds else null);
+            }
+        }
+
+        const AccessBound = @import("../primitives/schema.zig").MethodSafetyContract.AccessBound;
+
+        fn verifyAccessOnly(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, bounds: ?[]const AccessBound) !void {
+            const graph = self.graph;
+            const bindings = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+            if (bounds) |declared| for (declared) |bound| {
+                if (bound.input_index >= bindings.len or bound.domain_index != null or bound.projections.len != 0 or bound.fields.len != 0)
+                    return error.UnsupportedVirtual;
+                const shape = value_shape.describe(graph, graph.binding(bindings[bound.input_index]).ty);
+                if (shape != .reference or (bound.write and shape.reference.mutability != .read_write)) return error.UnsupportedVirtual;
+            };
+            // Only direct arguments have been validated by the caller.
+            // A reference stored inside one of them has its own generation.
+            var readable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
+            defer readable.deinit(self.allocator);
+            var writable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
+            defer writable.deinit(self.allocator);
+            for (publication.inputs, 0..) |port, ordinal| {
+                const shape = value_shape.describe(graph, graph.binding(port.binding).ty);
+                if (port.projections.len != 0 or shape != .reference) return error.UnsupportedVirtual;
+                if (bounds) |declared| {
+                    for (declared) |bound| {
+                        if (bindings[bound.input_index] != port.binding) continue;
+                        readable.set(ordinal);
+                        if (bound.write and shape.reference.mutability == .read_write) writable.set(ordinal);
+                    }
+                } else {
+                    readable.set(ordinal);
                     if (shape.reference.mutability == .read_write) writable.set(ordinal);
                 }
-                for (publication.effects.effects.items) |*effect| {
-                    if (!effect.requiresOnlyAccess(&writable)) return error.UnsupportedVirtual;
-                    if (!effect.has_normal_exit) continue;
-                    for (publication.inputs, 0..) |_, port| {
-                        if (!effect.exitPreservesEntry(port)) return error.UnsupportedVirtual;
-                    }
-                    if (publication.outputs.len != 0 and
-                        !effect.exitIsBooleanConstant(publication.inputs.len, true)) return error.UnsupportedVirtual;
+            }
+            for (publication.effects.effects.items) |*effect| {
+                if (!effect.requiresOnlyAccess(&readable, &writable))
+                    return if (bounds != null) error.VirtualAccessNotProven else error.UnsupportedVirtual;
+                if (!effect.has_normal_exit) continue;
+                for (publication.inputs, 0..) |_, port| {
+                    if (!effect.exitPreservesEntry(port)) return error.UnsupportedVirtual;
                 }
+                if (publication.outputs.len != 0 and
+                    !effect.exitIsBooleanConstant(publication.inputs.len, true)) return error.UnsupportedVirtual;
             }
         }
 
@@ -5553,10 +5592,10 @@ pub const FunctionEffects = struct {
             for (methods, implementations) |registry, implementation| {
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
-                if (contract.bounded_access or contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
+                if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
-                        !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
+                        !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
                         !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
@@ -5564,6 +5603,16 @@ pub const FunctionEffects = struct {
                 }
                 const signature = graph.function(implementation);
                 const publication = try self.inferFlow(implementation);
+                if (contract.bounded_access) {
+                    if (contract.invalidates.len != 0 or contract.relocations.len != 0 or contract.outcomes.len != 0 or contract.owned_outputs.len != 0 or contract.transfers.len != 0 or contract.dependencies.len != 0 or
+                        signature.output.len > 1 or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
+                    for (graph.fields.items[signature.input.start..][0..signature.input.len]) |field| {
+                        if (value_shape.describe(graph, field.ty) != .reference and !value_shape.isPlainValue(graph, field.ty))
+                            return error.UnsupportedVirtual;
+                    }
+                    if (signature.output.len == 1 and !value_shape.isPlainValue(graph, graph.fields.items[signature.output.start].ty)) return error.UnsupportedVirtual;
+                    try self.verifyAccessOnly(publication, signature, contract.access_bounds);
+                } else if (contract.access_bounds.len != 0) return error.UnsupportedVirtual;
                 const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
                 const allocator = self.allocator;
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;

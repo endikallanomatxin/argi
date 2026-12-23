@@ -5024,7 +5024,7 @@ pub const EffectSummary = struct {
 
     /// The caller supplies readable, initialized input regions.
     /// Check every obligation, including those on paths without an exit.
-    pub fn requiresOnlyAccess(self: *const EffectSummary, writable: *const std.DynamicBitSetUnmanaged) bool {
+    pub fn requiresOnlyAccess(self: *const EffectSummary, readable: ?*const std.DynamicBitSetUnmanaged, writable: *const std.DynamicBitSetUnmanaged) bool {
         for (self.checks.items) |check| {
             if (check.origin == null) continue;
             if (!check.expected) return false;
@@ -5039,7 +5039,10 @@ pub const EffectSummary = struct {
                 if (other.input >= writable.capacity() or peer.region != property.region or !((property.kind == .generation and peer.kind == .generation_snapshot) or
                     (peer.kind == .generation and property.kind == .generation_snapshot))) return false;
             } else switch (property.kind) {
-                .occupancy, .read_authority, .backing_valid => {},
+                .backing_valid => {},
+                .occupancy, .read_authority => if (readable) |allowed| {
+                    if (term.input >= allowed.capacity() or !allowed.isSet(term.input)) return false;
+                },
                 .authority => if (!writable.isSet(term.input)) return false,
                 else => return false,
             }
@@ -10974,9 +10977,9 @@ test "compositional access bounds cover a guarded permission only when the grant
         try std.testing.expectEqual(1, closed.effects.items.len);
         const effect = &closed.effects.items[0];
         writable.unset(1);
-        try std.testing.expect(!effect.requiresOnlyAccess(&writable));
+        try std.testing.expect(!effect.requiresOnlyAccess(null, &writable));
         writable.set(1);
-        try std.testing.expectEqual(!other_grant, effect.requiresOnlyAccess(&writable));
+        try std.testing.expectEqual(!other_grant, effect.requiresOnlyAccess(null, &writable));
     }
 }
 

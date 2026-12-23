@@ -80,6 +80,12 @@ probe "$t/concurrency/457X_concurrent_alias_sibling_still_shared" 'pair.right.va
 probe "$t/concurrency/458X_concurrent_alias_ordinary_address" 'ordinary ::= &cell' 'reference does not have authority to read this storage'
 probe "$t/concurrency/459X_concurrent_alias_unused_argument" 'ignore(&pair.left)' 'reference does not have authority to read this storage'
 probe "$t/concurrency/337_concurrent_alias_recovery"
+access_bound="Virtual implementation cannot prove its declared access bounds"
+probe "$t/concurrency/353_concurrent_alias_virtual_reader"
+probe "$t/concurrency/357X_concurrent_alias_virtual_stale" 'if Reader#().read' "$expired"
+probe "$t/concurrency/460X_concurrent_alias_undeclared_view" 'reader ::= Virtual' "$access_bound"
+probe "$t/concurrency/32X_virtual_read_bound_cannot_write" 'reader ::= Virtual' "$access_bound"
+probe "$t/concurrency/33X_virtual_access_bound_global" 'pure ::= Virtual' "$access_bound"
 probe "$t/concurrency/452_concurrent_alias_forwarded_view"
 probe "$t/concurrency/453_concurrent_alias_inline_view"
 probe "$t/concurrency/454X_concurrent_alias_expired_view" 'if view&.value' "$expired"
