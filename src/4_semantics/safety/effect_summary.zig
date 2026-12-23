@@ -2596,16 +2596,23 @@ pub const EffectSummary = struct {
 
     // Distribute projection over the existing decision DAG. Each part
     // stays correlated without enumerating paths or allocating ports.
-    const Projection = struct {
-        index: u1,
+    const Projection = union(enum) {
+        field: u1,
+        selection: u1,
+        name,
 
         fn descend(_: Projection, node: Node) bool {
             return node == .select;
         }
 
-        fn map(self: Projection, _: *Builder, _: std.mem.Allocator, node: Node) !Id {
-            if (node != .projected) return error.UnsupportedInheritedAccess;
-            return node.projected[self.index];
+        fn map(self: Projection, builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+            return switch (self) {
+                .field => |index| if (node == .projected) node.projected[index] else error.UnsupportedInheritedAccess,
+                .selection => |index| if (node == .dependent) node.dependent.parts[index] else error.UnsupportedInheritedAccess,
+                // Scratch comparison key only. Event names share the fresh
+                // namespace and are never published as storage generations.
+                .name => if (node == .dependent) builder.intern(allocator, .{ .fresh = node.dependent.name }) else error.UnsupportedInheritedAccess,
+            };
         }
 
         fn component(builder: *Builder, allocator: std.mem.Allocator, value: Id, index: u1) !Id {
@@ -2613,7 +2620,7 @@ pub const EffectSummary = struct {
             if (node == .projected) return node.projected[index];
             var cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer cache.deinit(allocator);
-            return mapTerms(builder, allocator, value, Projection{ .index = index }, &cache);
+            return mapTerms(builder, allocator, value, Projection{ .field = index }, &cache);
         }
     };
 
@@ -2811,7 +2818,6 @@ pub const EffectSummary = struct {
                     const choice = try builder.intern(allocator, cell);
                     break :mapped try builder.reduceDecisionRoot(allocator, choice);
                 }
-                if (std.meta.eql(cell.operands(), node.operands())) break :mapped id;
                 break :mapped try transform.map(builder, allocator, cell);
             } else try transform.map(builder, allocator, node);
             try resolved.put(allocator, id, value);
@@ -2897,20 +2903,40 @@ pub const EffectSummary = struct {
     // decisions. Earlier checks retain their original terms. A separate
     // selection from the same backing has its own trusted slot premise.
     const ConsumeSelection = struct {
-        name: u32,
+        names: Id,
 
-        fn descend(self: @This(), node: Node) bool {
-            return node.operands()[0] != null and !(node == .dependent and node.dependent.name == self.name);
+        const Replace = struct {
+            name: u32,
+            original: Id,
+
+            fn descend(_: @This(), node: Node) bool {
+                return node == .select;
+            }
+
+            fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+                if (node != .fresh) return error.InvalidProperty;
+                return if (node.fresh == self.name) builder.intern(allocator, .absent_observation) else self.original;
+            }
+        };
+
+        fn descend(_: @This(), node: Node) bool {
+            return node.operands()[0] != null;
         }
 
         fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
-            if (node == .dependent and node.dependent.name == self.name)
-                return builder.intern(allocator, .absent_observation);
             // Both the referent and every lifetime bound are necessary.
             // Choices have already been reduced branch by branch.
             for (node.operands()) |operand| {
                 const child = operand orelse continue;
                 if (builder.effect.nodes.items[@intFromEnum(child)] == .absent_observation) return child;
+            }
+            if (node == .dependent) {
+                const replace = Replace{ .name = node.dependent.name, .original = try builder.intern(allocator, node) };
+                const names = builder.effect.nodes.items[@intFromEnum(self.names)];
+                if (names != .select) return replace.map(builder, allocator, names);
+                var memo: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+                defer memo.deinit(allocator);
+                return mapTerms(builder, allocator, self.names, replace, &memo);
             }
             return builder.intern(allocator, node);
         }
@@ -3009,8 +3035,16 @@ pub const EffectSummary = struct {
                     if (!try bound[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
                     observation = bound[0];
                 }
-                const parts = try observation.parts(&builder, .dependent);
-                consumed = .{ .name = builder.effect.nodes.items[@intFromEnum(observation.origin)].dependent.name };
+                var parts: [2]Observation = undefined;
+                for ([_]Projection{ .name, .{ .selection = 0 }, .{ .selection = 1 } }) |part| {
+                    const origin_part = try mapTerms(&builder, allocator, observation.origin, part, &resolved);
+                    const snapshot_part = try mapTerms(&builder, allocator, observation.snapshot, part, &resolved);
+                    resolved.clearRetainingCapacity();
+                    if (part == .name) {
+                        if (origin_part != snapshot_part) return error.UnsupportedInheritedAccess;
+                        consumed = .{ .names = origin_part };
+                    } else parts[part.selection] = .{ .origin = origin_part, .snapshot = snapshot_part };
+                }
                 if (!try parts[1].validate(&builder, allocator, versions, coordinates, validation)) return builder.sealTerminal(allocator);
                 observation = parts[0];
                 location = observation.origin;
@@ -10403,6 +10437,35 @@ test "compositional opaque slot access retains independent snapshots and backing
     try std.testing.expect(emptied.has_normal_exit);
     for (emptied.nodes.items) |node| try std.testing.expect(node != .dependent);
 
+    // Only one arm reselects. Consuming the reaching handle must
+    // spare the saved selection exactly on that arm.
+    var merged_result = blk: {
+        var branches: [2]EffectSummary = undefined;
+        var initialized: usize = 0;
+        defer for (branches[0..initialized]) |*arm| arm.deinit(a);
+        for (&branches, [_]*const EffectSummary{ &aliased, &independent }, 0..) |*arm, base, index| {
+            var block: InstructionList = .{};
+            defer block.deinit(a);
+            try block.emit(a, ports[20], .{ .require = index == 1 });
+            var guard = try EffectSummary.publishBlock(a, &block, &ports, 0);
+            defer guard.deinit(a);
+            arm.* = try base.then(a, &guard);
+            initialized += 1;
+        }
+        var merged = (try EffectSummary.Closure.factorPair(a, &branches[0], &branches[1], aliased.checks.items.len)).?;
+        defer merged.deinit(a);
+        var used = try merged.thenAccessInstructions(a, &.{consume});
+        defer used.deinit(a);
+        for ([_]usize{ 10, 11 }) |port| try std.testing.expect(used.exitIsAbsentObservation(port));
+        var result = try used.thenAccessInstructions(a, &.{use_saved});
+        errdefer result.deinit(a);
+        try std.testing.expect(result.has_normal_exit);
+        for (result.nodes.items) |node| try std.testing.expect(node != .dependent);
+        try std.testing.expect(result.checks.items.len > used.checks.items.len);
+        break :blk result;
+    };
+    defer merged_result.deinit(a);
+
     // Consume on one branch, then use a saved copy after the join.
     var arms: [2]EffectSummary = undefined;
     var count: usize = 0;
@@ -10448,6 +10511,8 @@ test "compositional opaque slot access retains independent snapshots and backing
         } };
         for ([_]*const EffectSummary{ &late, &twice }, [_]bool{ false, true }) |path, early| {
             input[20].boolean = early;
+            const selected_outcome: EffectSummary.Outcome = if (!early and expected == .normal) .{ .failure = @enumFromInt(3) } else expected;
+            try std.testing.expectEqualDeep(selected_outcome, try merged_result.executeChecked(a, &mapping, &input, &output, 1));
             const wanted: EffectSummary.Outcome = if (early and expected == .normal) .{ .failure = @enumFromInt(3) } else expected;
             try std.testing.expectEqualDeep(wanted, try path.executeChecked(a, &mapping, &input, &output, 1));
             try std.testing.expectEqualDeep(wanted, try final.executeChecked(a, &mapping, &input, &output, 1));

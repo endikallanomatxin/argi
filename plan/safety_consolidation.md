@@ -636,10 +636,17 @@ independent uses under the library's slot premise. At a factored join,
 a copy consumed on just one arm carries conditional absence. Check its
 presence at the next transfer, then resolve both origin and snapshot
 under the surviving decision. Compare with consuming separately on each
-path, including earlier lifetime and authority failures. This leaves
-choices between distinct live selections unresolved. Test equality up
-to renaming and removal of consumed selection terms. This covers one selection event. Reselecting
-an empty physical slot would violate the library's occupancy promise.
+path, including earlier lifetime and authority failures.
+
+For a decision between live selections, project the event identity,
+backing and anchor under the same predicates. Origin and snapshot must
+agree on the event. Invalidate a reaching copy only where its event was
+consumed. The graph test compares both arms of a conditional reselection
+with a saved copy across 256 combinations of lifetime and authority
+inputs. It checks that no selection terms survive the second consumption.
+This covers distinct events on the same backing. It does not establish
+physical separation or prove occupancy after reselection. Reselecting an
+empty physical slot would violate the library's occupancy promise.
 
 An empty `DynamicArray#(String)` also needs its element cleanup body
 checked. With CAllocator and explicit outcome matching, the next boundary
