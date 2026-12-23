@@ -145,24 +145,46 @@ pub const FunctionEffects = struct {
 
     // A receipt can move to a different path in the result. Match by
     // entry identity, never by layout, worker or number of receipts.
-    fn provesExecutionTransfer(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
-        var witnessed = false;
-        for (self.effects.effects.items) |*effect| {
-            if (!effect.has_normal_exit) continue;
-            for (self.inputs, 0..) |input, ordinal| {
-                if (input.binding != source or input.property.kind != .execution_receipt) continue;
-                if (!effect.exitHasNoReceipt(ordinal)) return false;
+    fn proveExecutionTransfer(self: *const FunctionEffects, allocator: std.mem.Allocator, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId, active: ?usize) !void {
+        const variant = if (active) |tag| self.outputs[tag - self.inputs.len].projections[0].variant else null;
+        var represented = false;
+        for (self.inputs, 0..) |input, ordinal| {
+            if (input.binding != source or input.property.kind != .execution_receipt) continue;
+            represented = true;
+            effects: for (self.effects.effects.items) |*effect| {
+                if (!effect.has_normal_exit) continue;
+                if (active) |tag| if (effect.exitIsBooleanConstant(tag, false)) continue;
+                // A forwarded inactive leaf is still an absent receipt.
+                // Its enclosing tags must follow from the declared outcome.
+                for (input.projections, 0..) |step, depth| {
+                    if (step != .variant) continue;
+                    const tag = active orelse return error.VirtualExecutionNotProven;
+                    for (self.inputs, 0..) |candidate, index| {
+                        if (candidate.binding == source and candidate.property.kind == .variant_tag and
+                            sameProjectionPath(candidate.projections, input.projections[0 .. depth + 1]) and
+                            effect.exitPreservesEntryControl(tag, index)) break;
+                    } else return error.VirtualExecutionNotProven;
+                }
+                if (!effect.exitHasNoReceipt(ordinal)) return error.VirtualExecutionNotProven;
                 var found = false;
                 for (self.outputs, self.inputs.len..) |output, coordinate| {
-                    if (output.property.kind != .execution_receipt or (effect.exitEntryCoordinate(coordinate) orelse continue) != ordinal) continue;
-                    if (found or output.binding != result) return false;
+                    if (output.property.kind != .execution_receipt) continue;
+                    switch (try effect.exitEntryRelation(allocator, coordinate, active, ordinal)) {
+                        .unreachable_exit => continue :effects,
+                        .never => continue,
+                        .mixed => return error.VirtualExecutionNotProven,
+                        .always => {},
+                    }
+                    if (found or output.binding != result) return error.VirtualExecutionNotProven;
+                    for (output.projections, 0..) |step, depth| {
+                        if (step == .variant and (depth != 0 or variant != step.variant)) return error.VirtualExecutionNotProven;
+                    }
                     found = true;
                 }
-                if (!found) return false;
-                witnessed = true;
+                if (!found) return error.VirtualExecutionNotProven;
             }
         }
-        return witnessed;
+        if (!represented) return error.VirtualExecutionNotProven;
     }
 
     fn provesForwardedResult(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
@@ -5692,8 +5714,7 @@ pub const FunctionEffects = struct {
                 }
                 for (contract.execution_transfers) |transfer| {
                     if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
-                    if (!publication.provesExecutionTransfer(publication.results[transfer.output_index], inputs[transfer.input_index]))
-                        return error.VirtualExecutionNotProven;
+                    try publication.proveExecutionTransfer(allocator, publication.results[transfer.output_index], inputs[transfer.input_index], null);
                 }
                 for (contract.relocations) |move| {
                     if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
@@ -5742,7 +5763,7 @@ pub const FunctionEffects = struct {
                 for (contract.outcomes) |outcome| {
                     if (outcome.input_index != null or outcome.input_dereference) return error.UnsupportedVirtual;
                     inline for (@typeInfo(@TypeOf(outcome)).@"struct".fields) |field| {
-                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies")) {
+                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "execution_transfers")) {
                             if (@field(outcome, field.name).len != 0) return error.UnsupportedVirtual;
                         }
                     }
@@ -5754,6 +5775,10 @@ pub const FunctionEffects = struct {
                             port.projections.len == 1 and port.projections[0] == .variant and port.projections[0].variant == variant)
                             break coordinate;
                     } else return error.UnsupportedVirtual;
+                    for (outcome.execution_transfers) |transfer| {
+                        if (transfer.input_index >= inputs.len or transfer.output_index != outcome.output_index) return error.InvalidInterface;
+                        try publication.proveExecutionTransfer(allocator, selected, inputs[transfer.input_index], active);
+                    }
                     try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
                 }
                 try self.proveVirtualResults(publication, inputs, contract);

@@ -4482,7 +4482,17 @@ pub const EffectSummary = struct {
         return self.exitImplies(allocator, custody, observation, .{ .backing = self.ports[custody].region });
     }
 
+    /// Classify entry provenance under the same guard as the other
+    /// postconditions. A conditional second copy cannot count as absence.
+    pub fn exitEntryRelation(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize, input: usize) !enum { unreachable_exit, always, never, mixed } {
+        const exact = try self.exitImplies(allocator, active, port, .{ .entry = .{ .index = input, .matches = true } }) orelse return .unreachable_exit;
+        if (exact) return .always;
+        if (try self.exitImplies(allocator, active, port, .{ .entry = .{ .index = input, .matches = false } }) == true) return .never;
+        return .mixed;
+    }
+
     const ExitPredicate = union(enum) {
+        entry: struct { index: usize, matches: bool },
         fresh_custody,
         vacant_custody,
         backing: u32,
@@ -4515,6 +4525,7 @@ pub const EffectSummary = struct {
             if (if (guarded_by_custody) guard == .vacant_custody else pair.guard == .no) continue;
             if (guard != .select) reachable = true;
             const proven = switch (predicate) {
+                .entry => |input| (value == .input and value.input == input.index) == input.matches,
                 .backing => |region| value == .storage_identity and self.ports[value.storage_identity].region == region,
                 .fresh_custody => value == .fresh_custody,
                 .vacant_custody => value == .vacant_custody,

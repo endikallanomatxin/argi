@@ -7587,4 +7587,22 @@ test "compositional Virtual execution requires the declared receipt identity" {
         .files = &.{.{ .path = "main.rg", .code = wrong }},
         .diagnostic = .{ .message = "cannot prove carries_execution" },
     });
+    const choice = try std.mem.concat(a, u8, &.{ original, "\nExecutionEnvelope: Type = (..queued _ExecutionReceipt, ..idle)\n" });
+    defer a.free(choice);
+    file.code = choice;
+    _ = try environment.check(.{
+        .name = "virtual_execution_optional_without_guard",
+        .files = &.{.{ .path = "main.rg", .code = valid }},
+        .diagnostic = .{ .message = "cannot prove carries_execution" },
+    });
+    const guarded = try std.mem.replaceOwned(u8, a, valid, "carries_execution(result, item)", "on result ..queued { carries_execution(result, item) }");
+    defer a.free(guarded);
+    _ = try environment.check(.{ .name = "virtual_execution_guarded", .files = &.{.{ .path = "main.rg", .code = guarded }} });
+    const idle = try std.mem.replaceOwned(u8, a, guarded, "on result ..queued", "on result ..idle");
+    defer a.free(idle);
+    _ = try environment.check(.{
+        .name = "virtual_execution_idle",
+        .files = &.{.{ .path = "main.rg", .code = idle }},
+        .diagnostic = .{ .message = "cannot prove carries_execution" },
+    });
 }

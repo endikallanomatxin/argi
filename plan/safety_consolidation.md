@@ -159,9 +159,12 @@ Measure live working memory and retained publications with the
   normal return. The source must be vacant and the declared output must
   receive that identity exactly once. The Virtual execution test forwards
   two identical envelope types through a helper and rejects a contract
-  naming the wrong envelope. This proves descriptor conformance only.
-  Guarded submission, completion and dispatch using only the public
-  effect remain separate obligations.
+  naming the wrong envelope. For a forwarded choice, the output guard
+  must establish the active input payload too. The queued variant can
+  carry its receipt. Neither the idle variant nor the unguarded choice
+  proves that a receipt exists. This proves descriptor conformance only.
+  Submission with different success and refusal effects, completion and
+  dispatch using only the public effect remain separate obligations.
 * **Execution order.** An embedded block result executes once before
   trailing cleanup. A detached result runs after the statements. The
   `compositional sequence` tests cover both positions, empty packed
