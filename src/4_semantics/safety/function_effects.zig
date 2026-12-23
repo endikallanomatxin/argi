@@ -2343,7 +2343,6 @@ pub const FunctionEffects = struct {
                                             try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = snapshots.checked_inputs.items }, &sites, &reads);
                                         } else return error.UnsupportedBody;
                                     }
-                                    if (payload_result) |target| try reads.append(allocator, booleanWrite(target, true));
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
                                         const source: ValueSource = .{ .site = demand, .path = &.{} };
@@ -2417,6 +2416,18 @@ pub const FunctionEffects = struct {
                                             });
                                         }
                                     };
+                                    // The slot contract establishes initialization, never the
+                                    // discriminant. Bind one decision at extraction so every
+                                    // later use of the result observes the same decision.
+                                    if (payload_result) |result| {
+                                        const target = ports.items[result.target];
+                                        if (result.kind != .initialization) {
+                                            try reads.append(allocator, booleanWrite(target, false));
+                                            try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                            _ = reads.pop();
+                                        }
+                                        try reads.append(allocator, booleanWrite(target, true));
+                                    }
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                     continue;
                                 }
@@ -5531,7 +5542,7 @@ pub const FunctionEffects = struct {
         // A transfer has one payload type, regardless of how its endpoints
         // were evaluated. Resolve the contract before evaluating a moved
         // argument. Publish the result only after both endpoints succeed.
-        fn opaqueResult(graph: *const Graph.GlobalSemanticGraph, function: Graph.Function, movement: @import("../primitives/registry.zig").OpaqueTransfer, write: ?ValueWrite, ports: []const Property) !?Property {
+        fn opaqueResult(graph: *const Graph.GlobalSemanticGraph, function: Graph.Function, movement: @import("../primitives/registry.zig").OpaqueTransfer, write: ?ValueWrite, ports: []const Property) !?ValueWrite {
             const inputs = graph.fields.items[function.input.start..][0..function.input.len];
             const payload = switch (movement.source) {
                 .slot => |slot| try slotPayload(graph, inputs, slot),
@@ -5543,12 +5554,12 @@ pub const FunctionEffects = struct {
             };
             if (!@import("../global/types.zig").equal(graph, payload, target)) return error.InvalidInterface;
             if (!value_shape.isPlainValue(graph, payload)) return error.UnsupportedOpaquePayload;
-            if (movement.source == .value and valueFact(graph, payload) != .initialization) return error.UnsupportedBody;
+            const fact = valueFact(graph, payload) orelse return error.UnsupportedOpaquePayload;
             if (movement.destination != .result) return null;
             const update = write orelse return error.UnsupportedBody;
-            if (update.kind != .initialization or update.field != null or ports[update.target].kind != .local_control)
+            if (update.kind != fact or update.field != null or ports[update.target].kind != .local_control)
                 return error.UnsupportedBody;
-            return ports[update.target];
+            return update;
         }
 
         fn primitiveArgument(graph: *const Graph.GlobalSemanticGraph, formals: []const Graph.Field, arguments: []const Graph.ValueField, ordinal: u32) !Site {

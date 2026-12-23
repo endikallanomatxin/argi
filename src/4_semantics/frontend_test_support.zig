@@ -5282,6 +5282,54 @@ test "compositional typed selection in a heap loop does not initialize its eleme
     });
 }
 
+test "compositional opaque extraction binds an unknown decision once" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const setup =
+        \\take := (.owner: $&Allocation, .bit: Bool) -> (.value: UIntNative) {
+        \\    raw ::= raw_pointer#(.t: Bool)(.address = owner&.data.address).raw
+        \\    index: ?UIntNative = ..some(.value = 0)
+        \\    destination ::= trusted_establish_allocation_slot#(.t: Bool)(
+        \\        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index
+        \\    ).reference
+        \\    trusted_opaque_move_in#(.t: Bool, .storage_type: Allocation)(.storage = owner, .destination = destination, .source = bit)
+        \\    selected ::= trusted_establish_allocation_slot#(.t: Bool)(
+        \\        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index
+        \\    ).reference
+    ;
+    const transfer = setup ++ "\n" ++
+        \\    flag ::= trusted_opaque_move_out#(.t: Bool, .storage_type: Allocation)(.storage = owner, .slot = selected).result
+    ;
+    const caller =
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    attempt ::= allocate#(.t: Bool)(.self = $&heap, .count = 4)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+        \\            other ::= take(.owner = $&owner, .bit = false)
+        \\            value ::= take(.owner = $&owner, .bit = true)
+        \\        }
+        \\    }
+        \\}
+    ;
+    const use_again = "again ::= trusted_opaque_move_out#(.t: Bool, .storage_type: Allocation)(.storage = owner, .slot = selected).result";
+    const finish = "\n    value = 42\n" ++ caller;
+    _ = try environment.check(.{
+        .name = "opaque_correlated_decision",
+        .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n    if flag { if flag {} else { " ++ use_again ++ " } }" ++ finish }},
+    });
+    inline for (.{ "if flag { ", "if flag {} else { " }, 0..) |branch, i| {
+        _ = try environment.check(.{
+            .name = if (i == 0) "opaque_true" else "opaque_false",
+            .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n    " ++ branch ++ use_again ++ " }" ++ finish }},
+            .diagnostic = .{ .message = "opaque transfer requires an available slot selection" },
+        });
+    }
+}
+
 test "compositional opaque transfer checks both lifetimes and consumes its selected handle" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
