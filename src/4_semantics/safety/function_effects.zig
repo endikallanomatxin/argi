@@ -266,11 +266,12 @@ pub const FunctionEffects = struct {
             copy_from: ?u32 = null,
 
             fn observed(self: Slot) !ReferenceOperand {
-                const source = self.selection.?.source orelse return error.UnsupportedBody;
+                const selection = self.selection orelse return error.UnsupportedProjection;
+                const source = selection.source orelse return error.UnsupportedBody;
                 return .{
                     .region = source.region,
                     .observation = .{ .region = self.region, .kind = .generation_snapshot },
-                    .bundle_region = if (source.bundle_region != null) self.region else null,
+                    .bundle_region = if (selection.owner != null or source.bundle_region != null) self.region else null,
                 };
             }
         };
@@ -1114,22 +1115,9 @@ pub const FunctionEffects = struct {
                     if (graph.node(value).content == .address_of) {
                         var reverse: std.ArrayList(Projection) = .empty;
                         defer reverse.deinit(allocator);
-                        const base = try borrowRoot(graph, value, null, .{ .allocator = allocator, .reverse = &reverse });
                         const selection = try paths.allocator().create(Snapshots.Selection);
-                        selection.* = .{
-                            .base = base,
-                            .reverse = try paths.allocator().dupe(Projection, reverse.items),
-                            .source = null,
-                        };
-                        if (base == value) {
-                            const root = try peelFields(graph, graph.node(value).content.address_of, null);
-                            const place = graph.node(root).content;
-                            if (place != .binding_use) break;
-                            const region = ownerRegion(&.{}, value_ports.items, place.binding_use) orelse break;
-                            if (!Property.isLexicalRegion(region)) break;
-                            selection.source = .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
-                            selection.resolveOwner(value_ports.items);
-                        }
+                        selection.* = try addressSelection(graph, &snapshots, value, .{ .allocator = allocator, .reverse = &reverse }) orelse break;
+                        selection.reverse = try paths.allocator().dupe(Projection, selection.reverse);
                         origin.selection = selection;
                         break;
                     }
@@ -1166,7 +1154,6 @@ pub const FunctionEffects = struct {
                     };
                     selection.resolveOwner(boundary.items);
                 }
-                if (selection.owner != null) try ports.append(allocator, fieldVersion(slot.region));
             }
 
             for ([_][]const Port{ boundary.items, value_ports.items }) |layout| {
@@ -1323,8 +1310,12 @@ pub const FunctionEffects = struct {
                             try requireCustody(allocator, slot, custody, false, write_site, DiagnosticSite.cleanup_retirement_step, &sites, &operations);
                         } else {
                             const parent = try slot.observed();
-                            if (parent.originProperty() != null) return error.UnsupportedReplacement;
-                            try requireObservationAccess(allocator, parent, write_site, .{ .value = true }, &sites, &operations);
+                            // Replacement requires live storage and a write
+                            // grant even after the child has been vacated.
+                            try requireObservationAccess(allocator, parent, write_site, .backing_write, &sites, &operations);
+                            const container = selection.source orelse return error.UnsupportedReplacement;
+                            if (container.originProperty() != null) return error.UnsupportedReplacement;
+                            try appendAccessCheck(allocator, &sites, &operations, write_site, DiagnosticSite.write_occupancy_step, booleanCheck(container.region, .occupancy));
                             try checkSelection(allocator, slot, write_site, &sites, &operations);
                         }
                         if (block.operand == .replacement) {
@@ -1336,7 +1327,7 @@ pub const FunctionEffects = struct {
                             } else return error.UnsupportedReplacement;
                             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                                 .origin = .{ .region = slot.region, .kind = .reference_origin },
-                                .use = .{ .initialize = .{
+                                .use = .{ .commit = .{
                                     .source = source[0],
                                     .occupied = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
@@ -1790,7 +1781,8 @@ pub const FunctionEffects = struct {
                                         for (formal.projections) |step|
                                             ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedBody;
                                         const pointer = graph.semanticType(ty);
-                                        if (pointer != .pointer or !value_shape.isPlainValue(graph, pointer.pointer.child)) return error.UnsupportedBody;
+                                        if (pointer != .pointer) return error.UnsupportedBody;
+                                        if (!value_shape.isPlainValue(graph, pointer.pointer.child) and !alternative.vacatesOwner(formal.property.region)) return error.UnsupportedBody;
                                     }
                                 }
                                 try row.transitions.ensureUnusedCapacity(allocator, 1);
@@ -1890,10 +1882,9 @@ pub const FunctionEffects = struct {
                             if (projected) if (place.selected) |writer| {
                                 const field = writer.selection.?.owner orelse return error.UnsupportedProjection;
                                 if (field.region != custody.region) return error.UnsupportedProjection;
-                                try retirement.append(arena, .{ .operation = .{ .property = .{
-                                    .target = fieldVersion(writer.region),
-                                    .source = fieldVersion(field.region),
-                                    .action = .copy,
+                                try retirement.append(arena, .{ .operation = .{ .access_observation = .{
+                                    .origin = .{ .region = writer.region, .kind = .reference_origin },
+                                    .use = .{ .commit = null },
                                 } } });
                             };
                             if (whole and custody.kind == .custody and block.cleanup != .finish) {
@@ -3337,15 +3328,8 @@ pub const FunctionEffects = struct {
 
         fn checkSelection(allocator: std.mem.Allocator, slot: Snapshots.Slot, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             const field = slot.selection.?.owner orelse return;
-            // The structural custody path still needs its position proof.
-            try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                .origin = .{ .region = slot.region, .kind = .reference_origin },
-                .use = .{ .observe = .{
-                    .generation = fieldVersion(slot.region),
-                    .backing = null,
-                    .temporal = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_generation_step),
-                } },
-            } } });
+            // The ordinary access validates the saved versions. When a
+            // typed path also names the target, require that position.
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_generation_step, .{
                 .target = .{ .region = slot.region, .kind = .reference_origin },
                 .other = fieldVersion(field.region),
@@ -3572,35 +3556,41 @@ pub const FunctionEffects = struct {
                 return self.path[@intFromBool(self.through())..];
             }
 
-            // Resolve the typed carrier once. A saved pointer contributes
-            // the version to validate, never the contents of its old target.
-            fn resolve(graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, storage: StorageOperand, projection: ProjectionBuffer) !Place {
-                var place: Place = undefined;
+            // A saved pointer contributes the observation to validate.
+            // Its contents still live in the selected carrier.
+            fn fromView(boundary: []const Port, snapshots: *const Snapshots, view: ReferenceOperand, slot: ?Snapshots.Slot, projection: ProjectionBuffer) !Place {
                 const path = projection.reverse;
-                switch (storage) {
-                    .direct => |root| place = .{ .binding = try forwardedBinding(graph, root) },
-                    .indirect => |pointer| {
+                if (slot) |captured| {
+                    const selection = captured.selection orelse return error.UnsupportedProjection;
+                    if (view.originProperty() != null and selection.owner == null) return error.UnsupportedProjection;
+                    try path.appendSlice(projection.allocator, selection.reverse);
+                } else if (view.originProperty() != null) return error.UnsupportedProjection;
+                const layout = if (Property.isLexicalRegion(view.region)) snapshots.aggregate_ports else boundary;
+                const parent = Port.placeRoot(layout, view.region) orelse return error.UnsupportedProjection;
+                if (parent.property.kind == .generation) try path.append(projection.allocator, .dereference);
+                std.mem.reverse(Projection, path.items);
+                return .{ .binding = parent.binding, .path = path.items, .via = view, .selected = slot };
+            }
+
+            fn resolve(graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, storage: StorageOperand, projection: ProjectionBuffer) !Place {
+                const root = switch (storage) {
+                    .direct => |root| root,
+                    .indirect => |pointer| direct: {
                         const shape = value_shape.describe(graph, graph.node(pointer).ty orelse return error.UnsupportedBody);
                         if (shape != .reference or shape.reference.mutability != .read_write) return error.UnsupportedProjection;
-                        const slot = snapshots.atOperand(graph, pointer);
-                        const operand = try StorageOperand.selected(graph, snapshots, pointer, projection);
-                        const reference = if (slot) |captured| try captured.observed() else null;
-                        switch (operand) {
-                            .direct => |root| place = .{ .binding = try forwardedBinding(graph, root) },
+                        if (snapshots.atOperand(graph, pointer)) |slot|
+                            return fromView(boundary, snapshots, try slot.observed(), slot, projection);
+                        switch (try StorageOperand.selected(graph, snapshots, pointer, projection)) {
+                            .direct => |root| break :direct root,
                             .indirect => |root| {
-                                const view = reference orelse try resolveReference(graph, projection.allocator, boundary, snapshots, root, &.{});
-                                if (view.originProperty() != null) return error.UnsupportedProjection;
-                                const layout = if (Property.isLexicalRegion(view.region)) snapshots.aggregate_ports else boundary;
-                                const parent = Port.placeRoot(layout, view.region) orelse return error.UnsupportedProjection;
-                                if (parent.property.kind == .generation) try path.append(projection.allocator, .dereference);
-                                place = .{ .binding = parent.binding, .via = view, .selected = slot };
+                                const view = try resolveReference(graph, projection.allocator, boundary, snapshots, root, &.{});
+                                return fromView(boundary, snapshots, view, null, projection);
                             },
                         }
                     },
-                }
-                std.mem.reverse(Projection, path.items);
-                place.path = path.items;
-                return place;
+                };
+                std.mem.reverse(Projection, projection.reverse.items);
+                return .{ .binding = try forwardedBinding(graph, root), .path = projection.reverse.items };
             }
 
             fn requireIndependent(self: Place, graph: *const Graph.GlobalSemanticGraph) !void {
@@ -4140,6 +4130,24 @@ pub const FunctionEffects = struct {
             try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, booleanCheck(position.region, position.kind));
         }
 
+        // Both a local reference and a temporary argument select the
+        // same carrier. A formal contributes its saved observation after
+        // the input layout has been linked.
+        fn addressSelection(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, address: Site, buffer: ProjectionBuffer) !?Snapshots.Selection {
+            const base = try borrowRoot(graph, address, null, buffer);
+            var selection: Snapshots.Selection = .{ .base = base, .reverse = buffer.reverse.items, .source = null };
+            if (base == address) {
+                const root = try peelFields(graph, graph.node(address).content.address_of, null);
+                const place = graph.node(root).content;
+                if (place != .binding_use) return null;
+                const region = ownerRegion(&.{}, snapshots.aggregate_ports, place.binding_use) orelse return null;
+                if (!Property.isLexicalRegion(region)) return null;
+                selection.source = .current(region);
+                selection.resolveOwner(snapshots.aggregate_ports);
+            }
+            return selection;
+        }
+
         fn projectedPlace(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, snapshots: *const Snapshots, target: Site) !?ReferenceOperand {
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
@@ -4160,10 +4168,10 @@ pub const FunctionEffects = struct {
                 return resolveReference(graph, allocator, boundary, snapshots, try borrowFootprint(graph, argument, pointer.reference.mutability), &.{});
             }
             const operand = graph.node(argument).content;
-            const moved = operand == .move_value;
-            // lowerArgument already checked the enclosing owner's occupancy
-            // before loading a field. Binding its ports must not load it again.
-            return resolveReferenceValue(graph, allocator, boundary, snapshots, argument, formal.projections, moved or borrow != null or operand == .struct_field_access);
+            // Bind the reaching fields of an already evaluated address.
+            // Their use is checked by the callee against the same snapshot.
+            const captured = snapshots.evaluated(argument) != null;
+            return resolveReferenceValue(graph, allocator, boundary, snapshots, argument, formal.projections, captured or borrow != null or operand == .move_value or operand == .struct_field_access);
         }
 
         fn resolveReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const Port, snapshots: *const Snapshots, expression: Site, fields: []const Projection) !ReferenceOperand {
@@ -4237,31 +4245,31 @@ pub const FunctionEffects = struct {
                         continue;
                     }
                     if (try projectedPlace(graph, allocator, snapshots, target)) |place| return place;
-                    const base = try borrowRoot(graph, current, null, .{ .allocator = allocator, .reverse = &reverse });
-                    if (base != current) {
-                        const operand = graph.node(base).content;
-                        if (operand != .binding_use) return error.UnsupportedBody;
-                        // A projection must be rooted at an actual storage port.
-                        // A snapshot alone cannot identify its container.
-                        const parent = findValuePort(boundary, operand.binding_use, &.{}, .generation) orelse return error.UnsupportedBody;
-                        var root: ReferenceOperand = .{
-                            .region = parent.property.region,
-                            .observation = snapshot(snapshots, operand.binding_use, parent.property.region),
-                        };
+                    if (try addressSelection(graph, snapshots, current, .{ .allocator = allocator, .reverse = &reverse })) |address| {
+                        var selection = address;
+                        const local = selection.base == current;
+                        const layout = if (local) snapshots.aggregate_ports else boundary;
+                        if (!local) {
+                            const operand = graph.node(selection.base).content;
+                            if (operand != .binding_use) return error.UnsupportedBody;
+                            const parent = findValuePort(boundary, operand.binding_use, &.{}, .generation) orelse return error.UnsupportedBody;
+                            selection.source = .{ .region = parent.property.region, .observation = snapshot(snapshots, operand.binding_use, parent.property.region) };
+                            selection.resolveOwner(layout);
+                        }
+                        var root = selection.source orelse return error.UnsupportedBody;
                         if (reverse.items.len == 0) return root;
-                        var selection: Snapshots.Selection = .{ .base = base, .reverse = reverse.items, .source = root };
-                        selection.resolveOwner(boundary);
                         const field = selection.owner orelse return error.UnsupportedBody;
-                        // A containing field is a lifetime bound, not the identity
-                        // of an arbitrary subobject beneath it.
+                        // A containing field can bound a subobject's lifetime
+                        // without identifying the subobject itself.
                         if (field.depth != reverse.items.len) return error.UnsupportedBody;
-                        // This pair captures one independently versioned field.
-                        // A nested owner also needs every overlapping custody path.
+                        const parent = Port.placeRoot(layout, root.region) orelse return error.UnsupportedProjection;
+                        const ty = graph.binding(parent.binding).ty;
+                        const container = if (local) ty else value_shape.projectedType(graph, ty, .dereference) orelse return error.UnsupportedProjection;
                         std.mem.reverse(Projection, reverse.items);
-                        const ty = value_shape.projectedType(graph, graph.binding(operand.binding_use).ty, .dereference) orelse return error.UnsupportedProjection;
-                        for (boundary) |other| {
-                            if (other.binding != operand.binding_use or other.property.kind != .value_generation or other.property.region == field.region) continue;
-                            if (try pathsMayOverlap(graph, ty, reverse.items, other.projections[1..])) return error.UnsupportedProjection;
+                        for (layout) |other| {
+                            const member = other.ownedPath(parent.binding, !local) orelse continue;
+                            if (other.property.region != field.region and try pathsMayOverlap(graph, container, reverse.items, member))
+                                return error.UnsupportedProjection;
                         }
                         root.projection = fieldVersion(field.region);
                         return root;
@@ -4311,6 +4319,15 @@ pub const FunctionEffects = struct {
                     std.mem.reverse(Projection, reverse.items);
                     if (storedReference(boundary, snapshots, binding, reverse.items)) |reference| return reference;
                     std.mem.reverse(Projection, reverse.items);
+                    if (reverse.items.len != 0 and reverse.getLast() == .dereference and value_shape.describe(graph, graph.binding(binding).ty) == .reference) {
+                        // Reuse the carrier selected by the observation. Its
+                        // snapshot validates traversal, while the remaining
+                        // path reads the current contents of that place.
+                        const slot = snapshots.coordinates.get(binding) orelse return error.UnsupportedProjection;
+                        _ = reverse.pop();
+                        const place = try Place.fromView(boundary, snapshots, try slot.observed(), slot, .{ .allocator = allocator, .reverse = &reverse });
+                        return storedReference(boundary, snapshots, place.binding, place.path) orelse error.UnsupportedProjection;
+                    }
                     if (reverse.items.len != 0) {
                         if (value_shape.describe(graph, graph.binding(binding).ty) != .virtual or
                             reverse.items[reverse.items.len - 1] != .dereference or !snapshots.coordinates.contains(binding))
@@ -4331,7 +4348,10 @@ pub const FunctionEffects = struct {
                     const slot = snapshots.coordinates.get(binding) orelse return error.UnsupportedBody;
                     if (Property.isLexicalRegion(slot.region)) return error.UnsupportedBody;
                     if (slot.selection) |selection| {
-                        if (selection.reverse.len != 0) return error.UnsupportedProjection;
+                        if (selection.reverse.len != 0) {
+                            const field = selection.owner orelse return error.UnsupportedProjection;
+                            if (field.depth != selection.reverse.len) return error.UnsupportedProjection;
+                        }
                         return try slot.observed();
                     }
                     return ReferenceOperand.stored(slot.region);
@@ -5020,7 +5040,7 @@ pub const FunctionEffects = struct {
             try accessValue(allocator, graph, boundary, snapshots, base, .read, sites, operations);
             const reference = try resolveReferenceBase(graph, allocator, boundary, snapshots, base, sites, operations, capture);
             if (mode == .observe) {
-                try requireLiveObservation(allocator, reference, site, sites, operations);
+                try requireLiveObservation(allocator, reference, base, sites, operations);
                 // Metadata needs the selected place, never the contents of
                 // unrelated fields or permission to read the payload.
                 if (path.items.len == 0) return;

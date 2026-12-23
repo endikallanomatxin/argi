@@ -279,9 +279,10 @@ pub const Instruction = struct {
             observe: Validation,
             /// Query a linear obligation without acquiring or consuming it.
             available: struct { kind: Property.Kind, expected: bool, diagnostic: DiagnosticId },
-            /// Commit a prepared owner into a vacant position. The caller
-            /// establishes parent access and the selected observation first.
-            initialize: struct { source: Property, occupied: DiagnosticId, empty_source: DiagnosticId },
+            /// Follow the version committed by this writer. After cleanup
+            /// the position remains vacant. An optional prepared value
+            /// occupies it and gives the position another generation.
+            commit: ?struct { source: Property, occupied: DiagnosticId, empty_source: DiagnosticId },
             read: struct {
                 validation: Validation,
                 authority: DiagnosticId,
@@ -304,9 +305,7 @@ pub const Instruction = struct {
 
         pub const Validation = struct {
             generation: Property,
-            /// Required for storage roots. Projected versions have a
-            /// separate parent observation that carries this obligation.
-            backing: ?DiagnosticId,
+            backing: DiagnosticId,
             temporal: DiagnosticId,
         };
     };

@@ -3497,6 +3497,8 @@ test "compositional extraction consumes exactly the selected subtree at operand 
         \\Pair := (.left: Item, .right: Item)
         \\take := (.p: $&Pair) -> (.out: Item) { out = ~p&.left }
         \\pull := (.p: $&Item) -> (.out: Item) { out = ~p& }
+        \\through := (.p: $&Pair) -> (.out: Item) { out = pull($&p&.left) }
+        \\relay := (.p: $&Item) -> (.out: Item) { out = pull(p) }
         \\pass := (.item: Item) -> (.out: Item) { out = ~item }
         \\both := (.x: Item, .y: Item) -> () {
         \\    a ::= ~x
@@ -3516,8 +3518,14 @@ test "compositional extraction consumes exactly the selected subtree at operand 
         \\    sibling ::= &pair.right.weight
         \\
     ;
-    inline for (.{ "pass(~pair.left)", "pass(take($&pair))" }, 0..) |take, index| {
-        const code = pair ++ "    item ::= " ++ take ++ "\n";
+    inline for (.{
+        "pass(~pair.left)",
+        "pass(take($&pair))",
+        "pass(pull($&pair.left))",
+        "pass(through($&pair))",
+        "pass(relay(copy))",
+    }, 0..) |take, index| {
+        const code = pair ++ "    view ::= $&pair.left\n    copy ::= view\n    item ::= " ++ take ++ "\n";
         const label = std.fmt.comptimePrint("extract_{d}", .{index});
         _ = try environment.check(.{
             .name = label ++ "_live",
@@ -3534,6 +3542,26 @@ test "compositional extraction consumes exactly the selected subtree at operand 
             .diagnostic = .{ .message = "cannot move a value from an empty slot", .marker = "~pair\n}" },
         });
     }
+    _ = try environment.check(.{
+        .name = "extract_expired_container",
+        .files = &.{.{ .path = "main.rg", .code = pair ++
+            \\    view ::= $&pair.left
+            \\    all ::= ~pair
+            \\    item ::= pull(view)
+            \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "~p& }" },
+    });
+    _ = try environment.check(.{
+        .name = "extract_expired_field",
+        .files = &.{.{ .path = "main.rg", .code = pair ++
+            \\    view ::= $&pair.left
+            \\    first ::= pull(view)
+            \\    again ::= pull(view)
+            \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "~p& }" },
+    });
     _ = try environment.check(.{
         .name = "extract_distinct_arguments",
         .files = &.{.{ .path = "main.rg", .code = pair ++ "    both(~pair.left, ~pair.right)\n}" }},
