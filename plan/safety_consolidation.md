@@ -304,7 +304,11 @@ establish the following parts of the protocol independently.
    capture with the same fresh receipt. A full initial grant is required
    even for the packet so restoration cannot manufacture write authority.
    The worker receives a private copy and never restores the source.
-   Releasing the source loan at the copy or refusal event is still open.
+   Composing the copy event with an inferred wrapper releases the source
+   alone. Refusal restores all grants and consumes the provisional token.
+   A repeated copy, a capture substituted for the packet and a refusal
+   after acceptance fail. These tests supply the event explicitly. Native
+   event authentication through erased submission remains open.
    A pending place cannot be projected out of a retiring frame.
 2. **Bind.** The checker verifies the typed worker input and output,
    including unused inputs and same-width signedness substitutions.

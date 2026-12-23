@@ -7286,6 +7286,48 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                                 }
                             }
                             try std.testing.expectEqual(3, suspended);
+                            if (scenario != .valid) continue;
+                            const Instruction = @import("safety/effect_instruction.zig").Instruction;
+                            var actions: std.ArrayList(Instruction) = .empty;
+                            defer actions.deinit(alloc);
+                            const packet = flow.inputs[0].property.region;
+                            const token = effect.ports[receipt];
+                            const denied = @as(@import("safety/effect_instruction.zig").DiagnosticId, @enumFromInt(0));
+                            try FunctionEffects.packetLoans(alloc, &actions, flow.inputs, packet, token, .copied, denied);
+                            var copied = try effect.thenAccessInstructions(alloc, actions.items);
+                            defer copied.deinit(alloc);
+                            try std.testing.expect(try copied.executeChecked(alloc, mapping, entry, exit, 1) == .normal);
+                            try std.testing.expect(exit[receipt] == .acquisition_receipt);
+                            for (flow.inputs, 0..) |port, i| {
+                                if (port.projections.len == 0) {
+                                    try std.testing.expectEqualDeep(entry[i], exit[i]);
+                                } else switch (port.property.kind) {
+                                    .pending_execution => try std.testing.expectEqualDeep(exit[receipt], exit[i]),
+                                    .authority, .read_authority => try std.testing.expect(!exit[i].boolean),
+                                    else => try std.testing.expectEqualDeep(entry[i], exit[i]),
+                                }
+                            }
+                            var repeated = try copied.thenAccessInstructions(alloc, actions.items);
+                            defer repeated.deinit(alloc);
+                            try std.testing.expect(try repeated.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
+                            actions.clearRetainingCapacity();
+                            const capture = for (flow.inputs) |port| {
+                                if (port.property.kind == .pending_execution and port.projections.len != 0) break port.property.region;
+                            } else return error.MissingCapture;
+                            try FunctionEffects.packetLoans(alloc, &actions, flow.inputs, capture, token, .copied, denied);
+                            var swapped = try effect.thenAccessInstructions(alloc, actions.items);
+                            defer swapped.deinit(alloc);
+                            try std.testing.expect(try swapped.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
+                            actions.clearRetainingCapacity();
+                            try FunctionEffects.packetLoans(alloc, &actions, flow.inputs, packet, token, .refused, denied);
+                            var refused = try effect.thenAccessInstructions(alloc, actions.items);
+                            defer refused.deinit(alloc);
+                            try std.testing.expect(try refused.executeChecked(alloc, mapping, entry, exit, 1) == .normal);
+                            try std.testing.expectEqualDeep(entry[0..flow.inputs.len], exit[0..flow.inputs.len]);
+                            try std.testing.expect(exit[receipt] == .absent_receipt);
+                            var late_refusal = try copied.thenAccessInstructions(alloc, actions.items);
+                            defer late_refusal.deinit(alloc);
+                            try std.testing.expect(try late_refusal.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
                         }
                         return;
                     }

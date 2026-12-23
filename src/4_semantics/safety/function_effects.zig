@@ -325,6 +325,44 @@ pub const FunctionEffects = struct {
         };
     }
 
+    /// One loan boundary, viewed from either side of a synchronous copy.
+    /// The sender recovers the source on copy. Only a worker or a certified
+    /// completion can open the captures. Refusal restores both sets before
+    /// consuming the provisional receipt. These transitions require evidence
+    /// from the adapter, never just the existence of a loan.
+    pub fn packetLoans(
+        allocator: std.mem.Allocator,
+        operations: *std.ArrayList(effect_instruction.Instruction),
+        inputs: []const Port,
+        source_region: u32,
+        receipt: Property,
+        event: enum { lend, copied, captures, refused },
+        diagnostic: DiagnosticId,
+    ) !void {
+        var source_found = false;
+        for (inputs) |port| {
+            if (port.property.kind != .pending_execution) continue;
+            const source = port.property.region == source_region;
+            if (source) {
+                if (source_found) return error.InvalidInterface;
+                source_found = true;
+            }
+            if ((event == .copied and !source) or (event == .captures and source)) continue;
+            try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(
+                if (source) .read else .exclusive,
+                port.property.region,
+                receipt,
+                if (event == .lend) .lend else .restore,
+                diagnostic,
+            ));
+        }
+        if (!source_found) return error.InvalidInterface;
+        if (event == .refused) try operations.append(allocator, .{
+            .operation = .{ .property = .{ .target = receipt, .action = .consume_receipt } },
+            .diagnostic = diagnostic,
+        });
+    }
+
     /// One publication session per immutable Semantic Graph.
     pub const Publisher = struct {
         const evidence = @import("../global/contract_evidence.zig");
@@ -543,8 +581,7 @@ pub const FunctionEffects = struct {
                     };
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
                 }
-                for (boundary.items[count..]) |pending|
-                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(if (pending.projections.len == 0) .read else .exclusive, pending.property.region, receipt.property, .lend, denied));
+                try packetLoans(allocator, &operations, boundary.items[count..], 0, receipt.property, .lend, denied);
                 const inputs = try boundary.toOwnedSlice(allocator);
                 errdefer allocator.free(inputs);
                 const published = try outputs.toOwnedSlice(allocator);
@@ -3120,10 +3157,7 @@ pub const FunctionEffects = struct {
                 } } });
             }
             const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
-            for (lend.inputs) |port| {
-                if (port.property.kind != .pending_execution or port.projections.len == 0) continue;
-                try grants.appendSlice(scratch, &try effect_instruction.Instruction.executionLoan(.exclusive, port.property.region, receipt, .restore, mismatch));
-            }
+            try packetLoans(scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .captures, mismatch);
             var entry = try prior.thenAccessInstructions(allocator, grants.items);
             defer entry.deinit(allocator);
             for (worker.effects.effects.items) |*alternative| {
