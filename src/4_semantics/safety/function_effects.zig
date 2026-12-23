@@ -2751,9 +2751,9 @@ pub const FunctionEffects = struct {
                                 }
                             }
                             const value = graph.node(condition.expression).content;
-                            if (value == .comparison and condition.choice_test == null) {
-                                // The operands run once in expression order. Numeric
-                                // values do not become properties of the summary.
+                            if (condition.choice_test == null and value != .binding_use and value != .bool_literal) {
+                                // Check every load, including the receiver of a field test.
+                                // Without a control coordinate both successors remain possible.
                                 var checks: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer checks.deinit(allocator);
                                 try self.requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &checks);

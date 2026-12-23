@@ -7643,3 +7643,39 @@ test "compositional Virtual execution requires the declared receipt identity" {
         .diagnostic = .{ .message = "cannot prove carries_execution" },
     });
 }
+
+test "compositional field conditions check the load and both possible successors" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Flag := (.ready: Bool)
+        \\main := () -> (.status_code: Int32) {
+    ;
+    const body =
+        \\    view ::= &flag
+        \\    value :: Int32 = 1
+        \\    saved ::= &value
+        \\    other :: Int32
+        \\    relocate($&value, $&other)
+    ;
+    inline for (.{ "saved&", "0" }, .{ "0", "saved&" }, .{ "true", "false" }) |yes, no, ready| {
+        _ = try environment.check(.{
+            .name = "field_" ++ ready,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    flag :: Flag = (.ready = " ++ ready ++ ")\n" ++ body ++
+                "\n    if view&.ready { status_code = " ++ yes ++ " } else { status_code = " ++ no ++ " }\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "& }" },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "field_condition_expired",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+            \\    flag :: Flag = (.ready = true)
+            \\    view ::= &flag
+            \\    other :: Flag
+            \\    relocate($&flag, $&other)
+            \\    if view&.ready { status_code = 1 } else { status_code = 0 }
+            \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "ready { status_code" },
+    });
+}
