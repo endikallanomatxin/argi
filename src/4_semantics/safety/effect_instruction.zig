@@ -26,6 +26,7 @@ pub const Property = struct {
         occupancy,
         authority,
         read_authority,
+        shared,
         backing_valid,
         observation,
         control,

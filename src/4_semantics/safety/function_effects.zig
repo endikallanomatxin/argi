@@ -203,6 +203,8 @@ pub const FunctionEffects = struct {
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const result_vacancy_step = std.math.maxInt(u32) - 32;
         pub const result_required_step = std.math.maxInt(u32) - 33;
+        pub const shared_access_step = std.math.maxInt(u32) - 35;
+        pub const recovery_step = std.math.maxInt(u32) - 36;
         pub const initialization_step = std.math.maxInt(u32) - 34;
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
@@ -264,6 +266,8 @@ pub const FunctionEffects = struct {
             region: u32,
             selection: ?*Selection = null,
             copy_from: ?u32 = null,
+            // Demand for a sharing transition. Its state lives in the graph.
+            shareable: bool = false,
 
             fn observed(self: Slot) !ReferenceOperand {
                 const selection = self.selection orelse return error.UnsupportedProjection;
@@ -294,12 +298,13 @@ pub const FunctionEffects = struct {
         return .{ .region = if (snapshots.coordinates.get(binding)) |slot| slot.region else region, .kind = .generation_snapshot };
     }
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedExecution, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedSharing, UnsupportedExecution, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
         return switch (err) {
             error.UnsupportedBody => error.UnsupportedBody,
+            error.UnsupportedSharing => error.UnsupportedSharing,
             error.UnsupportedExecution => error.UnsupportedExecution,
             error.UnsupportedCleanup => error.UnsupportedCleanup,
             error.UnsupportedReplacement => error.UnsupportedReplacement,
@@ -700,6 +705,7 @@ pub const FunctionEffects = struct {
             const Uses = struct {
                 address: enum { none, read, write } = .none,
                 field_address: bool = false,
+                shared: bool = false,
                 exposed: std.ArrayList([]const Projection) = .empty,
                 moved: bool = false,
                 assigned: bool = false,
@@ -804,6 +810,8 @@ pub const FunctionEffects = struct {
             }
             var snapshots: Snapshots = .{};
             defer snapshots.deinit(allocator);
+            var pending_shares: std.AutoHashMapUnmanaged(Site, void) = .empty;
+            defer pending_shares.deinit(allocator);
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -818,6 +826,17 @@ pub const FunctionEffects = struct {
                     },
                     else => continue,
                 };
+                // Sharing is an effect at address formation, even if the
+                // resulting handle is unused. Never lower an unrepresented
+                // transition as a plain borrow.
+                if (isShare(graph, site.*)) {
+                    const direct = graph.node(target).content;
+                    if (direct != .binding_use or !value_shape.isPlainValue(graph, graph.binding(direct.binding_use).ty))
+                        return error.UnsupportedSharing;
+                    try pending_shares.put(allocator, site.*, {});
+                    const demand = try uses.getOrPutValue(allocator, direct.binding_use, .{});
+                    demand.value_ptr.shared = true;
+                }
                 const base = try peelFields(graph, target, null);
                 const place = graph.node(base).content;
                 if (place != .binding_use) continue;
@@ -1012,8 +1031,9 @@ pub const FunctionEffects = struct {
                     if (!locals.contains(local)) {
                         const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(local)) orelse return error.GraphTooLarge);
                         try locals.put(allocator, local, @intCast(ports.items.len));
-                        try snapshots.coordinates.put(allocator, local, .{ .region = region });
+                        try snapshots.coordinates.put(allocator, local, .{ .region = region, .shareable = use.shared });
                         try appendStoragePorts(allocator, &ports, region);
+                        if (use.shared) try ports.append(allocator, .{ .region = region, .kind = .shared });
                         try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
                         if (borrowed_record or addressed_handle) {
                             if (binding.deferred_initialization or binding.initialization == null) return error.UnsupportedBody;
@@ -2065,6 +2085,21 @@ pub const FunctionEffects = struct {
                                 const registry = @import("../primitives/registry.zig");
                                 const primitive = function_info.safety_primitive;
                                 const transfer = registry.forPrimitive(primitive);
+                                if (primitive == .recover_ordinary) {
+                                    const arguments = try selectedCallArguments(graph, call.input, function_info.input);
+                                    if (arguments.len != 1) return error.InvalidInterface;
+                                    const address = graph.node(arguments[0].value).content;
+                                    if (address != .address_of) return error.UnsupportedSharing;
+                                    const target = graph.node(address.address_of).content;
+                                    if (target != .binding_use) return error.UnsupportedSharing;
+                                    const slot = snapshots.coordinates.get(target.binding_use) orelse return error.UnsupportedSharing;
+                                    if (!slot.shareable) return error.UnsupportedSharing;
+                                    var ops: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer ops.deinit(allocator);
+                                    try transitionSharing(allocator, slot.region, statement, false, &sites, &ops);
+                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, ops.items, edge.destination, &row.transitions);
+                                    continue;
+                                }
                                 if (transfer.value == .execution_input or primitive == .execution_output) {
                                     const binding = ingress orelse return error.UnsupportedExecution;
                                     if (primitive == .execution_input and (node != .binding_declaration or node.binding_declaration != binding)) return error.UnsupportedExecution;
@@ -2357,7 +2392,7 @@ pub const FunctionEffects = struct {
                                         try operations.appendSlice(allocator, &startLexicalStorage(target.region, binding.mutability != .constant));
                                         try operations.append(allocator, clearStorageCustody(target.region));
                                     } else if (target.kind == .occupancy) {
-                                        try operations.append(allocator, try placeGrant(allocator, &sites, statement, target.region, .write));
+                                        try requireLocalGrant(allocator, &sites, &operations, statement, &snapshots, target.region, .write);
                                     }
                                     const bit = if (update.kind == .choice_tag)
                                         try choiceTag(graph, value.choice_literal.choice_type, value.choice_literal.variant)
@@ -2429,20 +2464,27 @@ pub const FunctionEffects = struct {
                                         }
                                     }
                                 }
-                                const pointer_site = switch (storage) {
-                                    .indirect => |pointer| pointer,
+                                const projected = path.items.len != 0;
+                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                defer operations.deinit(allocator);
+                                var selected_type: Graph.GlobalTypeId = undefined;
+                                const reference: ReferenceOperand = switch (storage) {
+                                    .indirect => |pointer_site| indirect: {
+                                        const pointer = graph.semanticType(graph.node(pointer_site).ty orelse return error.UnsupportedBody);
+                                        if (pointer != .pointer or pointer.pointer.mutability != .read_write) return error.UnsupportedBody;
+                                        selected_type = pointer.pointer.child;
+                                        try accessValue(allocator, graph, boundary.items, &snapshots, pointer_site, .read, &sites, &operations);
+                                        break :indirect try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
+                                    },
                                     .direct => |target| direct: {
-                                        const address = store.address orelse return error.UnsupportedBody;
-                                        if (graph.node(address).content.address_of != target) return error.UnsupportedBody;
-                                        break :direct address;
+                                        const root = graph.node(target).content;
+                                        if (!projected or root != .binding_use) return error.UnsupportedBody;
+                                        const binding = graph.binding(root.binding_use);
+                                        if (binding.mutability == .constant or !value_shape.isPlainValue(graph, binding.ty)) return error.UnsupportedBody;
+                                        selected_type = binding.ty;
+                                        break :direct .current(lexicalBindingRegion(&snapshots, root.binding_use) orelse return error.UnsupportedBody);
                                     },
                                 };
-                                const pointer_type = graph.node(pointer_site).ty orelse return error.UnsupportedBody;
-                                const pointer = graph.semanticType(pointer_type);
-                                if (pointer != .pointer or pointer.pointer.mutability != .read_write)
-                                    return error.UnsupportedBody;
-                                const projected = path.items.len != 0;
-                                var selected_type = pointer.pointer.child;
                                 std.mem.reverse(Projection, path.items);
                                 for (path.items) |projection| {
                                     // An indirect write cannot silently preserve a stored
@@ -2455,10 +2497,6 @@ pub const FunctionEffects = struct {
                                 const structural = !projected and valueFact(graph, selected_type) == null;
                                 if (projected and !value_shape.isPlainValue(graph, selected_type)) return error.UnsupportedBody;
                                 if (structural and !value_shape.supportsRecordStore(graph, selected_type)) return error.UnsupportedProjection;
-                                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                defer operations.deinit(allocator);
-                                try accessValue(allocator, graph, boundary.items, &snapshots, pointer_site, .read, &sites, &operations);
-                                const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, pointer_site, &.{});
                                 const region = reference.region;
                                 const layout = if (Property.isLexicalRegion(region)) value_ports.items else boundary.items;
                                 if (Port.placeRoot(layout, region)) |root|
@@ -2474,6 +2512,7 @@ pub const FunctionEffects = struct {
                                 } else try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
                                 try operations.append(allocator, try storageWrite(allocator, &sites, statement, reference, projected, operands.items));
                                 if (structural) {
+                                    const pointer_site = storage.indirect;
                                     const root = Port.placeRoot(boundary.items, region) orelse return error.UnsupportedProjection;
                                     if (reference.originProperty() != null or root.projections.len != 0 or graph.node(pointer_site).content != .binding_use or
                                         graph.node(pointer_site).content.binding_use != root.binding) return error.UnsupportedProjection;
@@ -2542,6 +2581,15 @@ pub const FunctionEffects = struct {
                                             try requireObservationAccess(allocator, source, initializer, .address, &sites, &operations);
                                             if (selection.owner) |field| source.projection = fieldVersion(field.region);
                                         }
+                                    }
+                                    if (isShare(graph, initializer)) {
+                                        if (source.observation.kind != .generation or source.projection != null) return error.UnsupportedSharing;
+                                        const target = graph.node(graph.node(initializer).content.address_of).content;
+                                        if (target != .binding_use) return error.UnsupportedSharing;
+                                        const place = snapshots.coordinates.get(target.binding_use) orelse return error.UnsupportedSharing;
+                                        if (!place.shareable or place.region != source.region) return error.UnsupportedSharing;
+                                        try transitionSharing(allocator, source.region, initializer, true, &sites, &operations);
+                                        _ = pending_shares.remove(initializer);
                                     }
                                     try transportObservation(allocator, region, source, initializer, &sites, &operations);
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
@@ -2702,6 +2750,8 @@ pub const FunctionEffects = struct {
                         try pending.append(allocator, transition.target);
                 }
             }
+            // A nested address or a discarded result must never lose a transition.
+            if (pending_shares.count() != 0) return error.UnsupportedSharing;
             var entry_operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer entry_operations.deinit(allocator);
             for (ports.items[input_count..], input_count..) |property, coordinate| {
@@ -4717,7 +4767,7 @@ pub const FunctionEffects = struct {
                         // initialization requires a separate fact.
                         if (valueFact(graph, ty) != .initialization) return error.UnsupportedBody;
                         if (ports[coordinate].kind == .occupancy)
-                            try operations.append(allocator, try placeGrant(allocator, sites, site, ports[coordinate].region, .read));
+                            try requireLocalGrant(allocator, sites, operations, site, snapshots, ports[coordinate].region, .read);
                         try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, .{
                             .target = ports[coordinate],
                             .action = .{ .require = true },
@@ -4992,6 +5042,49 @@ pub const FunctionEffects = struct {
                 const reference = ReferenceOperand.current(place.property.region);
                 try operations.append(allocator, try storageWrite(allocator, sites, site, reference, false, &.{}));
             }
+        }
+
+        fn isShare(graph: *const Graph.GlobalSemanticGraph, site: Site) bool {
+            const node = graph.node(site);
+            if (node.content != .address_of) return false;
+            const ty = graph.semanticType(node.ty orelse return false);
+            return ty == .pointer and ty.pointer.mutability == .concurrent;
+        }
+
+        // Sharing suspends the ordinary grants. A missing grant by
+        // itself cannot authorize recovery (it may be an execution loan).
+        // Both transitions retire aliases without moving the payload.
+        fn transitionSharing(allocator: std.mem.Allocator, region: u32, site: Site, share: bool, sites: *Sites, ops: *std.ArrayList(effect_instruction.Instruction)) !void {
+            const mode: Property = .{ .region = region, .kind = .shared };
+            try appendAccessCheck(allocator, sites, ops, site, if (share) DiagnosticSite.shared_access_step else DiagnosticSite.recovery_step, .{
+                .target = mode,
+                .action = .{ .require = !share },
+            });
+            try appendAccessCheck(allocator, sites, ops, site, DiagnosticSite.read_backing_step, booleanCheck(region, .backing_valid));
+            try appendAccessCheck(allocator, sites, ops, site, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
+            for ([_]Property.Kind{ .read_authority, .authority }) |kind| {
+                const grant: Property = .{ .region = region, .kind = kind };
+                try appendAccessCheck(allocator, sites, ops, site, if (share) DiagnosticSite.write_authority_step else DiagnosticSite.recovery_step, .{
+                    .target = grant,
+                    .action = .{ .require = share },
+                });
+                try ops.append(allocator, booleanWrite(grant, !share));
+            }
+            try ops.append(allocator, booleanWrite(mode, share));
+            try ops.append(allocator, .{ .operation = .{ .property = .{
+                .target = .{ .region = region, .kind = .generation },
+                .action = .fresh,
+            } } });
+        }
+
+        fn requireLocalGrant(allocator: std.mem.Allocator, sites: *Sites, ops: *std.ArrayList(effect_instruction.Instruction), site: Site, snapshots: *const Snapshots, region: u32, access: enum { read, write }) !void {
+            if (Property.isLexicalRegion(region)) {
+                if (snapshots.coordinates.get(@enumFromInt(Property.lexicalOrdinal(region)))) |slot| {
+                    if (slot.shareable and slot.region == region)
+                        try appendAccessCheck(allocator, sites, ops, site, DiagnosticSite.shared_access_step, .{ .target = .{ .region = region, .kind = .shared }, .action = .{ .require = false } });
+                }
+            }
+            try ops.append(allocator, try placeGrant(allocator, sites, site, region, if (access == .read) .read else .write));
         }
 
         fn placeGrant(allocator: std.mem.Allocator, sites: *Sites, site: Site, region: u32, access: enum { read, write }) !effect_instruction.Instruction {
@@ -6141,8 +6234,6 @@ pub const FunctionEffects = struct {
             target: StorageOperand,
             value: Site,
             selection: ?Selection = null,
-            // The evaluated address of a syntactically direct store.
-            address: ?Site = null,
 
             fn resolveTarget(self: Store, graph: *const Graph.GlobalSemanticGraph, path: ProjectionBuffer) !StorageOperand {
                 if (self.selection) |selection| try path.reverse.append(path.allocator, selection.projection());
@@ -6181,7 +6272,6 @@ pub const FunctionEffects = struct {
                 .pointer_assignment => |write| pointerStore(graph, write.pointer, write.value),
                 .struct_field_store => |write| .{
                     .target = StorageOperand.fromAddress(graph, write.struct_ptr),
-                    .address = if (graph.node(write.struct_ptr).content == .address_of) write.struct_ptr else null,
                     .value = write.value,
                     .selection = .{ .field = write.field_index },
                 },

@@ -154,6 +154,7 @@ pub const Checker = struct {
             const reason = FunctionEffects.unsupportedFlow(err) orelse return err;
             return self.reject(failure_source, switch (reason) {
                 error.UnsupportedBody => "the effects in this function body",
+                error.UnsupportedSharing => "this concurrent storage transition",
                 error.UnsupportedExecution => "worker input without a verified execution handoff",
                 error.UnsupportedCleanup => "the reachable cleanup effects",
                 error.UnsupportedReplacement => "this replacement destination or cleanup plan",
@@ -303,6 +304,8 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.move_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot move a value from an empty slot", .{}),
                             FunctionEffects.DiagnosticSite.read_generation_step, FunctionEffects.DiagnosticSite.write_generation_step => try self.diagnostics.add(location, .semantic, "reference observes an expired storage generation", .{}),
                             FunctionEffects.DiagnosticSite.read_backing_step, FunctionEffects.DiagnosticSite.write_backing_step => try self.diagnostics.add(location, .semantic, "reference requires live backing storage", .{}),
+                            FunctionEffects.DiagnosticSite.shared_access_step => try self.diagnostics.add(location, .semantic, "ordinary access overlaps concurrently shared storage", .{}),
+                            FunctionEffects.DiagnosticSite.recovery_step => try self.diagnostics.add(location, .semantic, "recovery requires concurrently shared storage", .{}),
                             FunctionEffects.DiagnosticSite.read_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage", .{}),
                             FunctionEffects.DiagnosticSite.write_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage", .{}),
                             FunctionEffects.DiagnosticSite.read_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot read an uninitialized value", .{}),

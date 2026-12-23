@@ -1372,6 +1372,8 @@ pub const EffectSummary = struct {
         fn openStorage(self: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, region: u32, writable: bool) !void {
             const generation = coordinates.get(.{ .region = region, .kind = .generation }) orelse return error.InvalidInterface;
             try self.write(allocator, generation, .generation, try self.fresh(allocator));
+            if (coordinates.get(.{ .region = region, .kind = .shared })) |mode|
+                try self.write(allocator, mode, .shared, .no);
             const kinds = [_]Property.Kind{ .authority, .read_authority, .backing_valid };
             for (kinds, [_]bool{ writable, true, true }) |kind, value| {
                 const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;

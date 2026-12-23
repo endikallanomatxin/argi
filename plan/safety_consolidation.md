@@ -5,7 +5,7 @@
 
 ## Ordinary authority before handoff
 
-At `deea3b83a` the production compiler emits objects for concurrency
+At `deea3b83a` the production compiler emitted objects for concurrency
 334X, 346X and 362X. They read, replace or conditionally read a shared
 place without recovery. The [language rule](../description/32_references.md#concurrent-references)
 applies immediately on sharing, even when the handle is unused. The
@@ -41,17 +41,20 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` on compiler `deea3b83a` now has 42 programs.
-Eleven returned zero and seven failed at the intended use.
-Sixteen positives and five negatives stopped at unsupported semantics.
-The three unsafe acceptances above make the command exit 1. The previous
-35 controls had no unexpected outcomes and missed this entire transition.
+and `--run-positives` now executes 12 programs and rejects ten at the
+intended use. Fifteen positives and five negatives stop at unsupported
+semantics. No unexpected outcomes remain in these 42 controls.
+The shared mode is local to a place. Sharing suspends both ordinary
+grants and recovery requires that mode. Each transition renews the
+generation. A denied grant alone cannot justify recovery.
+A live handle read through `trusted_concurrent_view` still encounters
+the ordinary grant check. Pair it with 338X before claiming view support.
 The default object-only run checks less. Neither mode substitutes for
 the release suite.
 
 | Question | Evidence | Missing proof |
 | --- | --- | --- |
-| Can ordinary access be suspended? | 333 and 344 execute | 334X, 346X and 362X compile. 336 and 337 are blocked |
+| Can ordinary access be suspended? | 333, 337 and 344 execute. 334X, 346X and 362X reject | 336 still needs subobject authority |
 | Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |

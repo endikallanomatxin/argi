@@ -7483,3 +7483,22 @@ test "compositional nested results check each load before later construction" {
         .diagnostic = .{ .message = "cannot return a partially initialized result" },
     });
 }
+
+test "compositional recovery consumes sharing and cannot revive an earlier grant" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.value: Int32)
+        \\implement ConcurrentAlias#(Cell) ()
+        \\main := () -> () {
+        \\    cell ::= Cell(1)
+        \\    shared ::= $$&cell
+        \\    recover_ordinary(.owner = $&cell)
+        \\
+    ;
+    _ = try environment.check(.{
+        .name = "repeated_recovery",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "    recover_ordinary(.owner = $&cell)\n}" }},
+        .diagnostic = .{ .message = "recovery requires concurrently shared storage", .marker = "recover_ordinary(.owner = $&cell)\n}" },
+    });
+}
