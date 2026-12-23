@@ -431,6 +431,39 @@ a crash or a timeout leaves the intended property untested.
 
 ## Opaque storage audit
 
+### External owner test
+
+The [trusted boundary](../description/34_safety_model.md#trusted-boundary)
+applies equally to third-party libraries. Review the declaration, the
+caller's permission to invoke it and the evidence consumed separately.
+
+| Boundary | Current evidence | Required behavior |
+| --- | --- | --- |
+| Declaration | The [registry](../src/4_semantics/primitives/registry.zig) identifies canonical operations | An identical external declaration cannot issue a grant or assert an effect by name |
+| Fresh storage | Types 432 transports an acquisition through a loop and consumes it via the core allocation API | An external owner can consume a genuine grant once, choose its own representation and retain its own release operation |
+| Opaque contents | Public operations accept a user-defined storage type. The active transfer still requires plain payloads | An extracted owner and the remainder retain their obligations and dependencies. A local occupancy premise cannot discharge a known token |
+| Encapsulation | Collections 54X protects a private helper. Concurrency 386X protects another module's representation | Keep both rejections. Apply the same defining-module rule to a third-party type |
+
+Use a library outside core and a separate client. Give the library a
+different layout and private fields. First acquire through an existing
+provider. Establish a smaller authorized range, select a slot, insert and
+extract an owner, then retire the range and release the backing exactly
+once. Repeat with an inherited range whose retirement must leave its
+parent alive. Compare with a static slot and with the ordinary core path.
+Check failed acquisition, duplicate consumption, stale aliases and cleanup
+through both backends. A wrapper that still constructs `Allocation` inside
+the library exercises forwarding only.
+
+Reuse public operations where possible. If a necessary operation is
+private, expose the smallest evidence-consuming interface. Keep grant
+issuance, private layouts and provider-specific helpers encapsulated.
+Reject a design that needs a new registry entry for a client type,
+recognizes its fields in a backend or bypasses a check based on the
+caller's module. No runtime descriptor is required solely to identify
+an implementation to the checker.
+
+### Storage operations
+
 Apply the [inference boundary](sparse_effect_graph.md#inference-boundary)
 to the existing [opaque operations](../core/memory/opaque_ownership.rg),
 [slot selection](../core/memory/heap_allocation/allocation_slots.rg) and

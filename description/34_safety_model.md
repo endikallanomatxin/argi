@@ -375,10 +375,28 @@ path, name, and full signature as a Trusted Primitive:
 safe code -> Trusted Primitive -> raw / opaque / runtime mechanism
 ```
 
-Core helpers that call these primitives and maintain collection invariants
-are private to bundled core modules. Their `_trusted_*` names do not grant
-compiler privileges; user modules cannot call them to claim an arbitrary
-view extent or initialized slot.
+Recognition authenticates the declaration. Any library can invoke public
+safety primitives under the same conditions as bundled code. A function
+with the same spelling in another module remains an ordinary function.
+Private implementation helpers and representation fields remain private.
+
+Libraries can define their own storage owners, allocation policies and
+collections by composing operations on storage and values. The rules
+depend on the evidence supplied at each operation, independently of
+the owner's nominal type, field order or module. A trusted call makes
+its author responsible for the stated premise at that use. Only the
+resulting ordinary effects and outstanding obligations cross a call.
+
+Access to a primitive does not confer authority over its operands.
+For example, any library can define a nominal type with a concurrent
+interface. Only its defining module can expose the protected
+representation through `trusted_concurrent_view`.
+
+> [!IMPLEMENTATION]
+> Independent storage owners still face gaps in the public interface.
+> Fresh establishment consumes a grant through a private core operation.
+> The compositional checker also rejects opaque movement of nonplain
+> payloads. An external library cannot yet reproduce the full lifecycle.
 
 Temporal validity does not prove that an index or offset is inside an object.
 Native array indexing checks bounds and traps on failure. Core collections
