@@ -516,25 +516,18 @@ pub const EffectSummary = struct {
             const operand = self.followKnownDecision(original.operand);
             if (!self.unresolved(operand)) return self.recordAtomicCheck(allocator, original);
             const left = self.effect.nodes.items[@intFromEnum(operand)];
-            if (left == .borrowed) {
+            if (left == .dependent or left == .borrowed or left == .restricted) {
                 if (!original.expected) return error.UnsupportedInheritedAccess;
-                const rhs = original.other orelse return error.UnsupportedInheritedAccess;
-                const loan = try (Observation{ .origin = operand, .snapshot = self.followKnownDecision(rhs) }).parts(self, .borrowed);
-                const dependencies = try loan[0].parts(self, .dependent);
-                for (dependencies ++ [_]Observation{loan[1]}) |part| {
-                    if (!try self.recordCheck(allocator, .{ .operand = part.origin, .other = part.snapshot, .expected = true, .origin = original.origin })) return false;
-                }
-                return true;
-            }
-            if (left == .restricted) {
-                if (!original.expected) return error.UnsupportedInheritedAccess;
-                const peers: [2]?Id = if (original.other) |rhs| pair: {
-                    const right = self.effect.nodes.items[@intFromEnum(self.followKnownDecision(rhs))];
-                    if (right != .restricted) return error.UnsupportedInheritedAccess;
-                    break :pair .{ right.restricted[0], right.restricted[1] };
-                } else .{ null, null };
-                for (left.restricted, peers) |part, peer| {
-                    if (!try self.recordCheck(allocator, .{ .operand = part, .other = peer, .expected = true, .origin = original.origin })) return false;
+                if (original.other) |rhs| {
+                    const observation: Observation = .{ .origin = operand, .snapshot = self.followKnownDecision(rhs) };
+                    for (try observation.parts(self, std.meta.activeTag(left))) |part| {
+                        if (!try self.recordCheck(allocator, .{ .operand = part.origin, .other = part.snapshot, .expected = true, .origin = original.origin })) return false;
+                    }
+                } else {
+                    if (left != .restricted) return error.UnsupportedInheritedAccess;
+                    for (left.restricted) |part| {
+                        if (!try self.recordCheck(allocator, .{ .operand = part, .expected = true, .origin = original.origin })) return false;
+                    }
                 }
                 return true;
             }
@@ -2638,6 +2631,35 @@ pub const EffectSummary = struct {
             return node == .select;
         }
 
+        // A borrow supplies occupancy only for its selected slot. Follow
+        // the target through any intervening bounds. Each anchor is read
+        // independently, without inheriting the occupancy promise.
+        fn readBound(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node, occupied: bool) anyerror!Id {
+            const kind = self.selection.read;
+            const slot = node == .dependent;
+            const loan = occupied or node == .borrowed;
+            const pair = node.operands();
+            const base = builder.effect.nodes.items[@intFromEnum(pair[0].?)];
+            switch (kind) {
+                .backing_valid => {},
+                .generation, .read_authority, .occupancy => if (slot and !loan) return error.UnsupportedInheritedAccess,
+                .authority, .custody => if (loan or slot) return error.UnsupportedInheritedAccess,
+                else => return error.UnsupportedInheritedAccess,
+            }
+            if (slot and kind == .occupancy) return .yes;
+            const target = if (loan and !slot) switch (base) {
+                .dependent, .restricted, .borrowed => try self.readBound(builder, allocator, base, true),
+                else => return error.UnsupportedInheritedAccess,
+            } else try self.map(builder, allocator, base);
+            if (kind != .generation and kind != .backing_valid) return target;
+            const anchor = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(pair[1].?)]);
+            if (kind == .backing_valid) return builder.intern(allocator, .{ .restricted = .{ target, anchor } });
+            var version = node;
+            version.operandPtr(0).* = target;
+            version.operandPtr(1).* = anchor;
+            return builder.intern(allocator, version);
+        }
+
         fn map(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, node: Node) anyerror!Id {
             const selection = self.selection;
             const versions = self.versions;
@@ -2650,42 +2672,9 @@ pub const EffectSummary = struct {
                 .dependent, .restricted, .projected, .borrowed, .lifetime_root => return builder.intern(allocator, node),
                 else => {},
             };
-            if (node == .borrowed) {
+            if (node == .dependent or node == .restricted or node == .borrowed) {
                 if (self.checked_inputs != null or self.require_storage or selection != .read) return error.UnsupportedInheritedAccess;
-                const origin = builder.effect.nodes.items[@intFromEnum(node.borrowed[0])];
-                if (origin != .dependent) return error.UnsupportedInheritedAccess;
-                const parts = origin.dependent.parts;
-                switch (selection.read) {
-                    .occupancy => return .yes,
-                    .read_authority => return self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(parts[0])]),
-                    .generation, .backing_valid => {},
-                    else => return error.UnsupportedInheritedAccess,
-                }
-                const backing = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(parts[0])]);
-                const anchor = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(parts[1])]);
-                const bound = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(node.borrowed[1])]);
-                if (selection.read == .generation) {
-                    const version = try builder.intern(allocator, .{ .dependent = .{ .name = origin.dependent.name, .parts = .{ backing, anchor } } });
-                    return builder.intern(allocator, .{ .borrowed = .{ version, bound } });
-                }
-                const pair = try builder.intern(allocator, .{ .restricted = .{ backing, anchor } });
-                return builder.intern(allocator, .{ .restricted = .{ pair, bound } });
-            }
-            if (node == .dependent or node == .restricted) {
-                if (self.checked_inputs != null or self.require_storage) return error.UnsupportedInheritedAccess;
-                if (selection != .read) return error.UnsupportedInheritedAccess;
-                // Both kinds constrain backing validity. Only a restriction
-                // has a target whose storage properties can be read directly.
-                const pair = if (node == .dependent) node.dependent.parts else node.restricted;
-                switch (selection.read) {
-                    .backing_valid => {},
-                    .generation, .occupancy, .read_authority, .authority, .custody => if (node == .dependent) return error.UnsupportedInheritedAccess,
-                    else => return error.UnsupportedInheritedAccess,
-                }
-                const target = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(pair[0])]);
-                if (selection.read != .generation and selection.read != .backing_valid) return target;
-                const anchor = try self.map(builder, allocator, builder.effect.nodes.items[@intFromEnum(pair[1])]);
-                return builder.intern(allocator, .{ .restricted = .{ target, anchor } });
+                return self.readBound(builder, allocator, node, false);
             }
             if (node == .projected) {
                 if (self.checked_inputs != null) return error.UnsupportedProjection;
@@ -2858,7 +2847,7 @@ pub const EffectSummary = struct {
             return true;
         }
 
-        fn parts(self: Observation, builder: *const Builder, comptime kind: std.meta.Tag(Node)) ![2]Observation {
+        fn parts(self: Observation, builder: *const Builder, kind: std.meta.Tag(Node)) ![2]Observation {
             const origins = builder.effect.nodes.items[@intFromEnum(self.origin)];
             const snapshots = builder.effect.nodes.items[@intFromEnum(self.snapshot)];
             if (origins != kind or snapshots != kind) return error.UnsupportedInheritedAccess;
@@ -10364,6 +10353,20 @@ test "compositional opaque slot access retains independent snapshots and backing
     try std.testing.expectError(error.UnsupportedInheritedAccess, bounded.thenAccessInstructions(a, &.{read}));
     var readable = try loan.thenAccessInstructions(a, &.{read});
     defer readable.deinit(a);
+    // Adding a temporal bound before the occupancy promise has the same
+    // obligations as adding it afterwards. Neither order grants writes.
+    var before = try aliased.thenAccessInstructions(a, &.{ extra, borrow });
+    defer before.deinit(a);
+    var after = try loan.thenAccessInstructions(a, &.{extra});
+    defer after.deinit(a);
+    var read_before = try before.thenAccessInstructions(a, &.{read});
+    defer read_before.deinit(a);
+    var read_after = try after.thenAccessInstructions(a, &.{read});
+    defer read_after.deinit(a);
+    var write = read;
+    write.operation.access_observation.use.read.write_authority = denied;
+    try std.testing.expectError(error.UnsupportedInheritedAccess, before.thenAccessInstructions(a, &.{write}));
+    try std.testing.expectError(error.UnsupportedInheritedAccess, after.thenAccessInstructions(a, &.{write}));
     var retired = try loan.thenAccessInstructions(a, &.{consume});
     defer retired.deinit(a);
     for ([_]usize{ 14, 15 }) |port| try std.testing.expect(retired.exitIsAbsentObservation(port));
@@ -10430,7 +10433,7 @@ test "compositional opaque slot access retains independent snapshots and backing
     const yes: EffectSummary.Value = .{ .boolean = true };
     const mapping = [_]u32{ 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 2, 3, 4, 4, 4, 5, 5, 5, 6 };
     var output: [ports.len]EffectSummary.Value = undefined;
-    for (0..128) |bits| {
+    for (0..256) |bits| {
         var input = [_]EffectSummary.Value{ backing, backing, yes, yes, yes, anchor, anchor, yes, .absent_observation, .absent_observation, .absent_observation, .absent_observation, yes, yes, .absent_observation, .absent_observation, yes, anchor, anchor, yes, yes };
         if (bits & 1 != 0) input[7].boolean = false;
         if (bits & 2 != 0) input[6] = backing;
@@ -10456,6 +10459,12 @@ test "compositional opaque slot access retains independent snapshots and backing
         try std.testing.expectEqual(bits & 31 == 0, outcome == .normal);
         if (bits & 31 == 16) try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, outcome);
         try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
+        if (bits & 64 != 0) input[18] = backing;
+        if (bits & 128 != 0) input[19].boolean = false;
+        for ([_]*const EffectSummary{ &read_before, &read_after }) |path| {
+            const observed = try path.executeChecked(a, &mapping, &input, &output, 1);
+            try std.testing.expectEqual(bits & (31 | 64 | 128) == 0, observed == .normal);
+        }
     }
 }
 

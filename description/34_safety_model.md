@@ -162,7 +162,14 @@ selected position holds a live value and that its owner will end the
 bound generation before removing, moving or replacing that value. This
 obligation includes mutations through independent selections of the same
 bytes. Range checks alone cannot establish it. The promise applies only
-to the returned loan. Reading still requires live backing, the original
+to the returned loan. A library may attach a lifetime restriction before
+or after borrowing the slot. Both orders retain every bound. For example,
+a pool can bind a selection to its lease and a collection can then lend
+the occupied element until its next structural change. The collection
+must justify occupancy only for that element. It gains no evidence about
+other slots or the initialization of the lease itself.
+
+Reading still requires live backing, the original
 anchor, the bound generation and read authority on the backing. The loan
 cannot establish disjointness, confer write authority or transfer custody.
 The current checker supports plain payloads here. An implementation that

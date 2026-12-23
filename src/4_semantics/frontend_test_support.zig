@@ -5301,6 +5301,21 @@ test "compositional opaque transfer checks both lifetimes and consumes its selec
         .name = "typed_heap_round_trip",
         .files = &.{.{ .path = "main.rg", .code = transfer ++ "\n" ++ caller }},
     });
+    const bounded = setup ++ "\n" ++
+        \\    lifetime :: Int32 = 1
+        \\    view ::= read_reference#(UIntNative)(.base = selected).reference
+        \\    bounded ::= restrict_reference#(&UIntNative)(.input = view, .on = erase_reference#(Int32)(.base = &lifetime).reference).reference
+        \\    loan ::= trusted_opaque_borrow#(UIntNative)(.slot = bounded, .on = owner&.anchor).reference
+    ;
+    _ = try environment.check(.{
+        .name = "typed_heap_bounded_loan",
+        .files = &.{.{ .path = "main.rg", .code = bounded ++ "\n    value = loan&\n" ++ caller }},
+    });
+    _ = try environment.check(.{
+        .name = "typed_heap_expired_loan",
+        .files = &.{.{ .path = "main.rg", .code = bounded ++ "\n    other :: Int32\n    relocate($&lifetime, $&other)\n    value = loan&\n" ++ caller }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "loan&" },
+    });
     const relocate = setup ++ "\n" ++
         \\    second ::= raw_pointer#(.t: UIntNative)(.address = owner&.data.address + size_of(.type = UIntNative)).raw
         \\    one: ?UIntNative = ..some(.value = 1)
