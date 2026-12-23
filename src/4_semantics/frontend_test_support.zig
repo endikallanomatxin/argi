@@ -7612,6 +7612,46 @@ test "compositional nested results check each load before later construction" {
     });
 }
 
+test "compositional decisions preserve shared storage checks across argument evaluation" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.number: Int32)
+        \\implement ConcurrentAlias#(Cell) ()
+        \\check := (.flag: Bool, .p: $&Cell) -> () {
+    ;
+    const caller =
+        \\}
+        \\main := () -> () {
+        \\    n :: Int32 = 0
+        \\    cell ::= Cell(1)
+        \\    saved ::= $&cell
+        \\    shared ::= $$&cell
+    ;
+    inline for (.{
+        .{ "inline", "", "n == 1" },
+        .{ "named", "decision ::= n == 1\n", "decision" },
+    }) |route| {
+        const suffix = "\n" ++ caller ++ "\n" ++ route[1] ++ "check(.flag = " ++ route[2] ++ ", .p = saved)\n}";
+        _ = try environment.check(.{
+            .name = route[0] ++ "_decision_correlated",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nif flag { if flag {} else { p&.number = 5 } }" ++ suffix }},
+        });
+        inline for (.{ "if flag { ", "if flag {} else { " }, 0..) |branch, i| {
+            _ = try environment.check(.{
+                .name = route[0] ++ (if (i == 0) "_decision_true" else "_decision_false"),
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ branch ++ "p&.number = 5 }" ++ suffix }},
+                .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "p&.number" },
+            });
+        }
+    }
+    _ = try environment.check(.{
+        .name = "decision_reads_expired_operand",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ caller ++ "\ncheck(.flag = saved&.number == 1, .p = saved)\n}" }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "compositional recovery consumes sharing and cannot revive an earlier grant" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

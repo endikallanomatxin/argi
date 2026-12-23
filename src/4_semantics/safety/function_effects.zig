@@ -507,7 +507,13 @@ pub const FunctionEffects = struct {
         // result can retain the selection, evaluate the field observation
         // itself before binding any ports. Cleanup consumes the place.
         pub fn captureArgument(self: *Publisher, callee: Graph.GlobalFunctionId, field: Graph.ValueField) anyerror!bool {
-            const operand = self.graph.node(field.value).content;
+            const node = self.graph.node(field.value);
+            const operand = node.content;
+            // A computed decision must have a coordinate before substitution.
+            // Literals and bindings can already be wired directly.
+            if (operand != .binding_use and operand != .bool_literal and
+                node.ty != null and @import("../global/types.zig").isBuiltin(self.graph, node.ty.?, .Bool))
+                return true;
             if (operand != .address_of or self.graph.node(operand.address_of).content != .struct_field_access or
                 self.graph.function(callee).flags.is_deinit) return false;
             const publication = try self.discoverFlow(callee) orelse return false;
@@ -1176,8 +1182,7 @@ pub const FunctionEffects = struct {
                 if (binding.initialization == null and kind != .initialization) continue;
                 if (kind == .boolean and binding.mutability == .constant) {
                     const value = graph.node(initializer.?).content;
-                    const candidate = if (value == .struct_field_access) graph.node(value.struct_field_access.value).content else value;
-                    if (candidate != .function_call) continue;
+                    if (value == .bool_literal) continue;
                 }
                 const property: Property = .{ .region = @intFromEnum(node.binding_declaration), .kind = .local_control };
                 if (locals.contains(node.binding_declaration)) continue;
@@ -2416,15 +2421,11 @@ pub const FunctionEffects = struct {
                                             });
                                         }
                                     };
-                                    // The slot contract establishes initialization, never the
-                                    // discriminant. Bind one decision at extraction so every
-                                    // later use of the result observes the same decision.
                                     if (payload_result) |result| {
                                         const target = ports.items[result.target];
                                         if (result.kind != .initialization) {
-                                            try reads.append(allocator, booleanWrite(target, false));
-                                            try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
-                                            _ = reads.pop();
+                                            try appendDecision(allocator, edge_arena.allocator(), &identity, &reads, target, edge.destination, &row.transitions);
+                                            continue;
                                         }
                                         try reads.append(allocator, booleanWrite(target, true));
                                     }
@@ -2509,6 +2510,13 @@ pub const FunctionEffects = struct {
                                     continue;
                                 }
                                 const value = graph.node(update.operand).content;
+                                if (update.kind == .boolean and value != .binding_use and value != .bool_literal and target.kind == .local_control) {
+                                    var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                    defer reads.deinit(allocator);
+                                    try self.requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    try appendDecision(allocator, edge_arena.allocator(), &identity, &reads, target, edge.destination, &row.transitions);
+                                    continue;
+                                }
                                 if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
@@ -5394,6 +5402,16 @@ pub const FunctionEffects = struct {
 
         // The instruction stream determines whether a transition needs
         // reaching storage. Producers never decide this from the syntax.
+        // A successful evaluation proves initialization. Bind its unknown
+        // discriminant once so all consumers follow the same decision.
+        fn appendDecision(allocator: std.mem.Allocator, arena: std.mem.Allocator, identity: *const EffectSummary, prefix: *std.ArrayList(effect_instruction.Instruction), target: Property, destination: usize, transitions: *std.ArrayList(Transition)) !void {
+            for ([_]bool{ false, true }) |bit| {
+                try prefix.append(allocator, booleanWrite(target, bit));
+                defer _ = prefix.pop();
+                try appendInstructions(allocator, arena, identity, prefix.items, destination, transitions);
+            }
+        }
+
         fn appendInstructions(
             allocator: std.mem.Allocator,
             arena: std.mem.Allocator,
