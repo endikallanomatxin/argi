@@ -2954,7 +2954,7 @@ pub const EffectSummary = struct {
         var writer: ?struct { port: u32, snapshot: Id } = null;
         if (access.use == .available or update_writer) {
             const kind: Property.Kind = if (update_writer) .value_custody else access.use.available.kind;
-            if (phase != .complete or access.origin.kind != .reference_origin or !kind.isCustody()) return error.InvalidProperty;
+            if (phase != .complete or (update_writer and access.origin.kind != .reference_origin) or !kind.isCustody()) return error.InvalidProperty;
             // An unknown selection proves neither vacancy nor responsibility.
             const value = try mapTerms(&builder, allocator, location, StorageSelection{
                 .selection = .{ .read = kind },

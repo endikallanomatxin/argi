@@ -2690,6 +2690,24 @@ test "production compositional safety requires a live opaque anchor without reti
         ) }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
+    const owner =
+        \\Item := (.number: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\clear := (.domain: $&Item) -> () { trusted_opaque_mark_empty(.storage = domain) }
+        \\main := () -> () {
+        \\    item :: Item = (.number = 1)
+        \\    deinit(.self = $&item)
+    ;
+    _ = try environment.check(.{
+        .name = "retired_root_domain",
+        .files = &.{.{ .path = "main.rg", .code = owner ++ "\n    trusted_opaque_mark_empty(.storage = $&item)\n}" }},
+        .diagnostic = .{ .message = "opaque storage requires a live domain owner" },
+    });
+    _ = try environment.check(.{
+        .name = "retired_root_domain_call",
+        .files = &.{.{ .path = "main.rg", .code = owner ++ "\n    clear(.domain = $&item)\n}" }},
+        .diagnostic = .{ .message = "opaque storage requires a live domain owner" },
+    });
 }
 
 test "production compositional safety transports nested optional references through two calls" {
@@ -2905,6 +2923,10 @@ test "production compositional safety consumes only the projected owner" {
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
         .name = "field_cleanup_order",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    read ::= alias&.right.digit\n" ++ suffix }},
+    }, .{}));
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "empty_domain_keeps_remaining_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    trusted_opaque_mark_empty(.storage = self)\n" ++ suffix }},
     }, .{}));
     const domain = declaration ++ "\n    alias ::= $&self&.left\n    destroy_left(.p = self)\n";
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{

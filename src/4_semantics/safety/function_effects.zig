@@ -5302,8 +5302,21 @@ pub const FunctionEffects = struct {
             const reference = try resolveReferenceBase(graph, allocator, boundary, snapshots, base, sites, operations, capture);
             if (mode == .observe) {
                 try requireLiveObservation(allocator, reference, base, sites, operations);
-                // Metadata needs the selected place, never the contents of
-                // unrelated fields or permission to read the payload.
+                // Metadata requires a live owner, even when a fresh address
+                // observes the current generation of a vacated position.
+                // Its children may already have moved out.
+                const ty = graph.node(base).ty orelse return error.UnsupportedBody;
+                const child = value_shape.projectedType(graph, ty, .dereference) orelse return error.UnsupportedBody;
+                if (value_shape.containsCustody(graph, child)) try operations.append(allocator, .{
+                    .operation = .{ .access_observation = .{
+                        .origin = reference.selection(),
+                        .use = .{ .available = .{
+                            .kind = .custody,
+                            .expected = true,
+                            .diagnostic = try recordDiagnostic(allocator, sites, site, DiagnosticSite.domain_required_step),
+                        } },
+                    } },
+                });
                 if (path.items.len == 0) return;
             } else try requireObservationAccess(allocator, reference, site, .{ .value = mode == .write }, sites, operations);
             const lexical = Property.isLexicalRegion(reference.region);

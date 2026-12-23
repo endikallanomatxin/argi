@@ -178,7 +178,10 @@ breaks this protocol can expose uninitialized or retired storage.
 `trusted_opaque_mark_empty` is an assertion about occupancy. It does not free
 memory, destroy slots, or terminate the storage; it only permits the checker
 to forget hidden dependencies after the trusted implementation has emptied
-the domain.
+the domain. If the anchor is an owner, its custody must still be live.
+Taking a new address after destruction cannot satisfy that obligation.
+A partially emptied owner may serve as an anchor. Marking its opaque
+contents empty leaves every remaining structural cleanup obligation intact.
 
 The storage-aware move records dependencies hidden in an opaque domain. While
 a dependency remains hidden, ending its root is rejected. This set is
