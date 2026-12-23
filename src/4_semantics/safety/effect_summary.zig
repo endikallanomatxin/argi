@@ -2186,7 +2186,9 @@ pub const EffectSummary = struct {
             // An address expression borrows the entry generation directly.
             // Its temporary observation has no caller slot to write back.
             const captures = ordinal < input_count and formal.kind == .generation_snapshot and actual == .generation;
-            if (formal.kind != actual and !captures and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
+            const binds_read = ordinal < input_count and formal.kind == .read_authority and actual == .shared and
+                !Property.isLexicalRegion(ports[index].region) and (!self.has_normal_exit or self.exitPreservesEntry(ordinal));
+            if (formal.kind != actual and !binds_read and !captures and !binds_value and !(formal.kind == .control and actual == .local_control) and !binds_initialization)
                 return error.InvalidInterface;
             // Value slots do not reflect writes through aliases. Coalescing
             // two reads is safe, but taking the last output of a changed
@@ -2742,7 +2744,13 @@ pub const EffectSummary = struct {
                     if (selection.read == .reference_origin) return builder.intern(allocator, location);
                 }
             }
-            const cell = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
+            const property: Property = .{ .region = region, .kind = kind };
+            if (selection == .read) {
+                if (property.sharedReadGrant()) |grant| {
+                    if (coordinates.get(grant)) |port| return versions.at(port);
+                }
+            }
+            const cell = coordinates.get(property) orelse return error.InvalidInterface;
             switch (selection) {
                 .read => return versions.at(cell),
                 .identity, .containing_storage => return builder.intern(allocator, .{ .storage_identity = cell }),

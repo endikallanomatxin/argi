@@ -22,6 +22,14 @@ pub const Property = struct {
         return @truncate(region);
     }
 
+    /// Only a symbolic concurrent parameter lends its shared grant to
+    /// readonly representation views. The owner itself retains separate
+    /// ordinary permissions, suspended for the entire shared generation.
+    pub fn sharedReadGrant(self: Property) ?Property {
+        if (self.kind != .read_authority or isLexicalRegion(self.region)) return null;
+        return .{ .region = self.region, .kind = .shared };
+    }
+
     pub const Kind = enum {
         occupancy,
         authority,

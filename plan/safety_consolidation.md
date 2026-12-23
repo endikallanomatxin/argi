@@ -41,20 +41,24 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` now executes 12 programs and rejects ten at the
+and `--run-positives` now executes 13 programs and rejects 13 at the
 intended use. Fifteen positives and five negatives stop at unsupported
-semantics. No unexpected outcomes remain in these 42 controls.
+semantics. No unexpected outcomes remain in these 46 controls.
 The shared mode is local to a place. Sharing suspends both ordinary
 grants and recovery requires that mode. Each transition renews the
 generation. A denied grant alone cannot justify recovery.
-A live handle read through `trusted_concurrent_view` still encounters
-the ordinary grant check. Pair it with 338X before claiming view support.
+A concurrent parameter exposes the shared read grant to a representation
+view. A readonly helper must preserve that grant. A view created directly
+in the owner's frame still hits the ordinary grant check. Carry the grant
+with the observation before extending this to inline views. Giving the
+lexical region shared read authority would also authorize ordinary aliases.
 The default object-only run checks less. Neither mode substitutes for
 the release suite.
 
 | Question | Evidence | Missing proof |
 | --- | --- | --- |
 | Can ordinary access be suspended? | 333, 337 and 344 execute. 334X, 346X and 362X reject | 336 still needs subobject authority |
+| Can a shared observation cross calls? | 452 delegates a read. 338X, 339X and 348X reject stale observations after recovery | Inline representation views in the owner's frame |
 | Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` now passes a call's tag test but stops at a Boolean read through a pointer |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |

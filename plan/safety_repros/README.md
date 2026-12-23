@@ -26,6 +26,7 @@ a syntax update before the checker can see its original semantics.
 
 | Family | Positive controls | Required rejection |
 | --- | --- | --- |
+| Shared read authority | 452 forwards a copied concurrent handle and delegates the representation read to a readonly helper | 338X and 348X use expired shared handles directly and through a record. 339X uses an ordinary alias predating sharing. |
 | Ordinary authority | Concurrency 333 copies a shared handle, 344 keeps sequential aliases legal, 336 uses a sibling and 337 recovers access | 334X reads shared storage, 346X replaces it and 362X reads it after conditional sharing |
 | Projected construction | `projected_init` initializes two sibling result fields through calls and reads both references | A partial result must not publish the uninitialized sibling |
 | Dynamic array | `dynamic_array_straight`, `dynamic_array_reserved`, `dynamic_array_growth` | `dynamic_array_stale` reads an element through an alias saved before reserve |
