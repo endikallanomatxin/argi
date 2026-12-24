@@ -59,34 +59,54 @@ pub const Checker = struct {
     fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {
         self.publisher.annotations = &self.annotations;
         defer self.publisher.annotations = null;
-        var unit = try reachability.dependencyUnit(self.allocator, self.graph, roots);
+        var repeated = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.graph.nodes.items.len);
+        defer repeated.deinit(self.allocator);
+        var unit = try reachability.dependencyUnitWithUses(self.allocator, self.graph, roots, &repeated);
         defer unit.deinit();
-        // A function address introduces a second execution root even if
-        // the constructing caller never invokes it. Verify the same cached
-        // graph under each entry's grants before erasing the target.
-        var isolated: std.AutoArrayHashMapUnmanaged(Graph.GlobalFunctionId, void) = .empty;
-        defer isolated.deinit(self.allocator);
+
+        // A verified handoff discharges one address use. An independent
+        // address of the same function still needs arbitrary-entry checks.
+        const Uses = struct { addresses: usize = 0, handoffs: usize = 0 };
+        var callbacks: std.AutoArrayHashMapUnmanaged(Graph.GlobalFunctionId, Uses) = .empty;
+        defer callbacks.deinit(self.allocator);
         var nodes = unit.nodes.keyIterator();
         while (nodes.next()) |site| {
             const node = self.graph.node(site.*);
             if (node.content == .function_call and node.content.function_call.callee_value == null and
                 self.graph.function(node.content.function_call.callee).safety_primitive == .execution_lend)
-                try self.checkLend(site.*);
+            {
+                const address = try self.checkLend(site.*);
+                const input = node.content.function_call.input;
+                // Both edges must be exclusive. A shared argument record
+                // could expose the address even if the leaf has one use.
+                if (repeated.isSet(@intFromEnum(input)) or repeated.isSet(@intFromEnum(address))) continue;
+                const operand = self.graph.node(address).content;
+                if (operand != .function_address) continue;
+                const entry = try callbacks.getOrPutValue(self.allocator, operand.function_address, .{});
+                entry.value_ptr.handoffs += 1;
+                continue;
+            }
             if (node.content != .function_address) continue;
             const prototype = once.isolatedPrototype(self.graph, node.ty) orelse return self.reject(node.source, "this callback type");
             if (self.graph.function(prototype).declared_access != null)
                 return self.reject(node.source, "this callback contract");
-            const entry = try isolated.getOrPut(self.allocator, node.content.function_address);
-            if (!entry.found_existing) try once.verifyCallback(self.allocator, self.graph, self.diagnostics, site.*);
+            const entry = try callbacks.getOrPutValue(self.allocator, node.content.function_address, .{});
+            if (entry.value_ptr.addresses == 0) try once.verifyCallback(self.allocator, self.graph, self.diagnostics, site.*);
+            entry.value_ptr.addresses += 1;
         }
         var functions = unit.values.keyIterator();
         while (functions.next()) |id| {
             const function = self.graph.function(id.*);
-            if ((function.flags.is_c_abi and function.flags.has_declared_body and !isolated.contains(id.*)) or
+            if ((function.flags.is_c_abi and function.flags.has_declared_body and !callbacks.contains(id.*)) or
                 function.flags.is_c_function_pointer or function.flags.is_isolated_callback or function.flags.is_comptime_host_entry)
                 return self.reject(self.graph.declaration(function.declaration).source, "external or isolated execution boundaries");
         }
-        try self.checkEntries(isolated.keys(), .isolated);
+        for (callbacks.keys(), callbacks.values()) |id, uses| {
+            const function = self.graph.function(id);
+            if (uses.addresses == 0 or uses.handoffs > uses.addresses) return error.InvalidInterface;
+            if (uses.handoffs != uses.addresses or function.flags.is_c_export or function.foreign_symbol != null)
+                try self.checkEntries(&.{id}, .isolated);
+        }
         try self.checkEntries(roots, execution);
         var descriptors = unit.virtualizes.keyIterator();
         while (descriptors.next()) |id| {
@@ -184,7 +204,7 @@ pub const Checker = struct {
 
     // Validate the typed interface before erasure. Matching a callback does
     // not discharge its receipt, captured grants or lifetime obligations.
-    fn checkLend(self: *Checker, site: Graph.GlobalNodeId) !void {
+    fn checkLend(self: *Checker, site: Graph.GlobalNodeId) !Graph.GlobalNodeId {
         const graph = self.graph;
         const node = graph.node(site);
         const call = node.content.function_call;
@@ -230,6 +250,7 @@ pub const Checker = struct {
             try self.diagnostics.add(location, .semantic, "{s}", .{message});
             return error.Reported;
         }
+        return args[1].value;
     }
 
     fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {

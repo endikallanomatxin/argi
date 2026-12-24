@@ -176,11 +176,19 @@ pub fn expressionUnit(allocator: std.mem.Allocator, graph: *const graph_mod.Glob
 }
 
 pub fn dependencyUnit(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, roots: []const graph_mod.GlobalFunctionId) !FunctionSet {
+    return dependencyUnitWithUses(allocator, graph, roots, null);
+}
+
+/// Mark nodes reached along multiple incoming edges, including edges
+/// whose target has already been expanded. The caller supplies empty
+/// marks indexed by GlobalNodeId when it needs unique-use evidence.
+pub fn dependencyUnitWithUses(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, roots: []const graph_mod.GlobalFunctionId, repeated: ?*std.DynamicBitSetUnmanaged) !FunctionSet {
     for (roots) |root| if (@intFromEnum(root) >= graph.functions.items.len) return error.InvalidEntry;
     var result = FunctionSet.init(allocator);
     errdefer result.deinit();
     var state = try State.init(allocator, graph, &result);
     defer state.deinit();
+    state.repeated = repeated;
     for (roots) |root| try state.includeFunction(root);
     return result;
 }
@@ -226,6 +234,7 @@ const State = struct {
     functions: *FunctionSet,
     visited_functions: std.DynamicBitSetUnmanaged,
     visited_nodes: std.DynamicBitSetUnmanaged,
+    repeated: ?*std.DynamicBitSetUnmanaged = null,
     changed: bool = false,
     local_body: bool = false,
     dependency_order: ?*std.ArrayList(graph_mod.GlobalFunctionId) = null,
@@ -295,7 +304,10 @@ const State = struct {
             const entry = try self.functions.nodes.getOrPut(node_id);
             if (entry.found_existing) return;
         } else {
-            if (self.visited_nodes.isSet(raw)) return;
+            if (self.visited_nodes.isSet(raw)) {
+                if (self.repeated) |marks| marks.set(raw);
+                return;
+            }
             self.visited_nodes.set(raw);
             try self.functions.nodes.put(node_id, {});
         }
@@ -633,8 +645,15 @@ test "reachability revisits completed bodies after pool growth and releases fail
     try std.testing.checkAllAllocationFailures(allocator, struct {
         fn traverse(a: std.mem.Allocator, g: *const graph_mod.GlobalSemanticGraph) !void {
             const roots = [_]graph_mod.GlobalFunctionId{@enumFromInt(0)};
-            var dependencies = try dependencyUnit(a, g, &roots);
+            var repeated = try std.DynamicBitSetUnmanaged.initEmpty(a, g.nodes.items.len);
+            defer repeated.deinit(a);
+            var dependencies = try dependencyUnitWithUses(a, g, &roots, &repeated);
             defer dependencies.deinit();
+            // The two calls share an argument record. Functions 0 and 2
+            // share the first call, while the second has one incoming edge.
+            try std.testing.expect(repeated.isSet(0));
+            try std.testing.expect(repeated.isSet(1));
+            try std.testing.expect(!repeated.isSet(2));
             try std.testing.expect(dependencies.contains(@enumFromInt(2)));
             _ = try expand(a, g, &dependencies);
             const ordered = try dependencyOrder(a, g, &roots);

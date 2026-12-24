@@ -347,6 +347,15 @@ establish the following parts of the protocol independently.
    The test writes one capture and reads another vacant one. Private
    requirements, unresolved guards and derived predicates fail closed.
    Worker writes do not reach the submitter through this projection.
+   A private callback address used directly and exclusively by a checked
+   lend can rely on that entry proof. Reachability checks unique use of
+   both the address and the argument record. A separate address of the
+   same function, an exported entry or an address stored in a binding
+   still needs an independent entry proof. The real-core test exercises
+   a worker write and publication, rejects an extra address and rejects
+   a conflicting sender write. The sender aborts before receipt cleanup.
+   The native executor stores the address in a request as well, so this
+   evidence alone cannot authorize its dispatch.
 4. **Publish.** The existing `_initialize_task_output` operation requires
    the receipt, valid backing and generation, write access and vacancy.
    The plain output must be initialized on every normal return after

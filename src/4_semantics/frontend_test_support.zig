@@ -7305,6 +7305,29 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
     const abort_after_read = try std.mem.replaceOwned(u8, a, source, "value: Int32 = snapshot.first&", "value: Int32 = snapshot.first&\n    if value == 41 { unused ::= snapshot.second& abort }");
     defer a.free(abort_after_read);
     defer file.code = original;
+    // Stop before receipt disposal. The caller must have lost its
+    // grants even though the handoff does not return to its caller.
+    const direct = try std.mem.replaceOwned(u8, a, source, "    entry := _TaskEntry(.function = loan_worker)\n", "");
+    defer a.free(direct);
+    const bound = try std.mem.replaceOwned(u8, a, direct, ".entry = entry", ".entry = _TaskEntry(.function = loan_worker)");
+    defer a.free(bound);
+    const submission = "receipt ::= lend_packet($&packet)";
+    const cases = [_]struct { name: []const u8, body: []const u8, diagnostic: ?[]const u8 }{
+        .{ .name = "worker_direct", .body = submission ++ "\n    abort", .diagnostic = null },
+        .{ .name = "worker_escape", .body = submission ++ "\n    escaped := _TaskEntry(.function = loan_worker)\n    abort", .diagnostic = "worker input without a verified execution handoff" },
+        .{ .name = "worker_conflict", .body = submission ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
+    };
+    for (cases) |case| {
+        const program = try std.mem.replaceOwned(u8, a, bound, submission, case.body);
+        defer a.free(program);
+        file.code = program;
+        defer file.code = original;
+        _ = try environment.check(.{
+            .name = case.name,
+            .files = &.{.{ .path = "main.rg", .code = "main := () -> () { loan_entry() }" }},
+            .diagnostic = if (case.diagnostic) |message| .{ .origin = .bundled_core, .message = message } else null,
+        });
+    }
     inline for (.{ source, read_other, abort_after_read }, 0..) |variant, version| {
         file.code = variant;
         _ = try environment.check(.{
