@@ -144,6 +144,15 @@ storage. The witness may travel through ordinary functions. Its private
 Void field carries no runtime identity. Its destructor performs no join
 and abandoning an outstanding loan is invalid.
 
+A library can keep the address and witness in private fields of one
+move-only record. Its public API can return the record and consume it
+on explicit completion. Moving the record preserves the original loan.
+Reading the address field does not require access to the borrowed bytes.
+The [library example](../tests/feature_tests/concurrency/469_execution_witness_library/api/main.rg)
+uses a local owner to unpack the record. It never starts a worker.
+A library that does start one must synchronize before completion.
+Implicit cleanup cannot currently complete the loan.
+
 The caller of `trusted_execution_complete` must guarantee that no borrower
 started or that all borrower accesses have ended and their effects have
 been synchronized with this execution. The storage must remain live and

@@ -307,7 +307,12 @@ source provenance and transaction rollback as separate release checks.
 Start with the [public witness boundary](../description/173_concurrency.md#exclusive-execution-witnesses).
 Cases 465 through 468X exercise two simultaneous loans through wrappers,
 reverse completion, the remaining suspended grant, swapped witnesses and
-repeated consumption. This is a sender-side proof. The worker must still
+repeated consumption. Cases 469 through 471X carry a witness alongside
+the suspended address through a library record, check mismatched fields
+and reject implicit disposal. Pending identity follows the selected
+storage through moves. Only the field's own custody activates its
+cleanup. The library currently needs a lexical owner for unpacking
+and explicit completion. This is a sender-side proof. The worker must still
 receive its precise entry grants through authenticated submission. Do
 not open an isolated callback just because some caller took a loan.
 The generic witness and the private native receipt are different types

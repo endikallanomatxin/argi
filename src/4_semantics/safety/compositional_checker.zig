@@ -166,6 +166,7 @@ pub const Checker = struct {
                 error.UnsupportedBody => "the effects in this function body",
                 error.UnsupportedSharing => "this concurrent storage transition",
                 error.UnsupportedExecution => "worker input without a verified execution handoff",
+                error.UnsupportedWitnessBorrow => "borrowing or implicitly dropping an execution witness. Move it into explicit completion instead",
                 error.UnsupportedCleanup => "the reachable cleanup effects",
                 error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                 error.UnsupportedVirtual => "this Virtual dispatch or contract",
