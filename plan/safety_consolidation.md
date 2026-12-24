@@ -41,9 +41,9 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` now executes 18 programs and rejects 25 at the
+and `--run-positives` now executes 19 programs and rejects 28 at the
 intended use. Fourteen positives and five negatives stop at unsupported
-semantics. No unexpected outcomes remain in these 62 controls.
+semantics. No unexpected outcomes remain in these 66 controls.
 The shared mode is local to a place. Sharing suspends both ordinary
 grants and recovery requires that mode. Each transition renews the
 generation. A denied grant alone cannot justify recovery.
@@ -303,6 +303,16 @@ nothing about a persistent session. Keep session state, retained values,
 source provenance and transaction rollback as separate release checks.
 
 ### Submission and recovery
+
+Start with the [public witness boundary](../description/173_concurrency.md#exclusive-execution-witnesses).
+Cases 465 through 468X exercise two simultaneous loans through wrappers,
+reverse completion, the remaining suspended grant, swapped witnesses and
+repeated consumption. This is a sender-side proof. The worker must still
+receive its precise entry grants through authenticated submission. Do
+not open an isolated callback just because some caller took a loan.
+The generic witness and the private native receipt are different types
+sharing the graph's execution identity and loan transitions. In particular
+the public completion primitive cannot discharge a native task receipt.
 
 The [lend and worker checks](../src/4_semantics/safety/function_effects.zig)
 establish the following parts of the protocol independently.

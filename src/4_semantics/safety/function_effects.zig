@@ -582,10 +582,14 @@ pub const FunctionEffects = struct {
             var paths: std.heap.ArenaAllocator = .init(allocator);
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
-            if (signature.safety_primitive == .execution_lend) {
-                if (input.len != 2 or storage_formals.items.len != 1 or results.len != 1) return error.InvalidInterface;
+            if (signature.safety_primitive.isExecutionLoan()) {
+                const packet = signature.safety_primitive == .execution_lend;
+                const restore = signature.safety_primitive == .trusted_execution_complete;
+                if (storage_formals.items.len != 1 or input.len != (if (packet or restore) @as(usize, 2) else 1) or
+                    results.len != @intFromBool(!restore)) return error.InvalidInterface;
                 const payload = value_shape.describe(graph, graph.binding(input[0]).ty).reference.child;
-                try appendValuePorts(graph, allocator, paths.allocator(), input[0], payload, &next_region, &ports, &boundary, .lend);
+                if (!packet and !value_shape.isPlainValue(graph, payload)) return error.UnsupportedExecution;
+                if (packet) try appendValuePorts(graph, allocator, paths.allocator(), input[0], payload, &next_region, &ports, &boundary, .lend);
                 var sites: Sites = .empty;
                 defer sites.deinit(allocator);
                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -615,23 +619,32 @@ pub const FunctionEffects = struct {
                 }
                 var outputs: std.ArrayList(Port) = .empty;
                 defer outputs.deinit(allocator);
-                try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
                 const denied = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_required_step);
-                const receipt = findValuePort(outputs.items, results[0], &.{}, .execution_receipt) orelse return error.InvalidInterface;
-                // Result slots start vacant. Binding the call checks the actual destination.
-                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .clear_receipt } } });
-                for (outputs.items) |port| {
-                    if (port.property.kind == .value_custody)
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_custody } } });
-                    const action: effect_instruction.Action = switch (port.property.kind) {
-                        .value_occupied => .{ .set = true },
-                        .value_custody => .acquire_custody,
-                        .execution_receipt => .fresh,
-                        else => return error.InvalidInterface,
-                    };
-                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
+                if (restore) {
+                    try appendValuePorts(graph, allocator, paths.allocator(), input[1], graph.binding(input[1]).ty, &next_region, &ports, &boundary, .input);
+                    const receipt = findValuePort(boundary.items, input[1], &.{}, .execution_receipt) orelse return error.InvalidInterface;
+                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, 0, receipt.property, .restore, denied));
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
+                    const custody = findValuePort(boundary.items, input[1], &.{}, .value_custody) orelse return error.InvalidInterface;
+                    try clearOwner(allocator, &operations, ownerPorts(custody.property.region));
+                } else {
+                    try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
+                    const receipt = findValuePort(outputs.items, results[0], &.{}, .execution_receipt) orelse return error.InvalidInterface;
+                    // Result slots start vacant. Binding the call checks the actual destination.
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .clear_receipt } } });
+                    for (outputs.items) |port| {
+                        if (port.property.kind == .value_custody)
+                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_custody } } });
+                        const action: effect_instruction.Action = switch (port.property.kind) {
+                            .value_occupied => .{ .set = true },
+                            .value_custody => .acquire_custody,
+                            .execution_receipt => .fresh,
+                            else => return error.InvalidInterface,
+                        };
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
+                    }
+                    if (packet) try packetLoans(allocator, &operations, boundary.items[count..], 0, receipt.property, .lend, denied) else try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, 0, receipt.property, .lend, denied));
                 }
-                try packetLoans(allocator, &operations, boundary.items[count..], 0, receipt.property, .lend, denied);
                 const inputs = try boundary.toOwnedSlice(allocator);
                 errdefer allocator.free(inputs);
                 const published = try outputs.toOwnedSlice(allocator);
@@ -809,6 +822,7 @@ pub const FunctionEffects = struct {
             };
             var uses: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Uses) = .empty;
             defer uses.deinit(allocator);
+            var loans = false;
             var receipt_nodes = body_nodes.keyIterator();
             while (receipt_nodes.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -817,7 +831,7 @@ pub const FunctionEffects = struct {
                 const callee = graph.function(call.callee);
                 const transfer = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
                 const demand = transfer.requires_storage_input orelse transfer.consumes_storage_input;
-                if (demand == null and callee.safety_primitive != .none and callee.safety_primitive != .execution_lend) continue;
+                if (demand == null and callee.safety_primitive != .none and !callee.safety_primitive.isExecutionLoan()) continue;
                 const arguments = selectedCallArguments(graph, call.input, callee.input) catch continue;
                 var path: std.ArrayList(Projection) = .empty;
                 defer path.deinit(allocator);
@@ -838,19 +852,17 @@ pub const FunctionEffects = struct {
                     }
                     if (demand != null and demand.? != index) continue;
                     path.clearRetainingCapacity();
-                    const binding = (try structuralPlace(graph, allocator, argument.value, &.{}, &path)) orelse continue;
+                    const binding = (try structuralPlace(graph, allocator, if (actual == .address_of) actual.address_of else argument.value, &.{}, &path)) orelse continue;
                     // A borrowed projection does not transfer a linear receipt.
                     for (path.items) |step| {
                         if (step == .dereference) continue :arguments_loop;
                     }
-                    if (std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) == null) continue;
-                    // Aggregates already name all their receipts by type.
-                    // A bare address formal can demand an existing grant.
-                    // An integer field never becomes a grant by being used.
                     const ty = graph.node(argument.value).ty orelse continue;
                     const indirect = value_shape.describe(graph, ty) == .reference;
-                    if (indirect and !traversed.contains(binding)) continue;
-                    if (!indirect and (path.items.len != 0 or !@import("../global/types.zig").isBuiltin(graph, ty, .UIntNative))) continue;
+                    const parameter = actual != .address_of and std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null;
+                    // Aggregates carry typed receipts. A bare integer formal may
+                    // demand an acquisition grant, never manufacture one.
+                    if (!indirect and (!parameter or path.items.len != 0 or !@import("../global/types.zig").isBuiltin(graph, ty, .UIntNative))) continue;
                     if (demand != null) {
                         try appendReceiptPort(.acquisition_receipt, allocator, binding, &.{}, &next_region, &ports, &boundary);
                         continue;
@@ -863,6 +875,10 @@ pub const FunctionEffects = struct {
                         if (!std.mem.eql(u8, graph.text(graph.binding(formal.binding).name), graph.text(argument.name))) continue;
                         if (!indirect) {
                             try appendReceiptPort(.acquisition_receipt, allocator, binding, &.{}, &next_region, &ports, &boundary);
+                            continue;
+                        }
+                        if (!parameter) {
+                            loans = true;
                             continue;
                         }
                         path.shrinkRetainingCapacity(prefix);
@@ -1347,6 +1363,14 @@ pub const FunctionEffects = struct {
             defer allocator.free(edges);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
+            if (loans) {
+                const end = ports.items.len;
+                for (input_count..end) |i| {
+                    const port = ports.items[i];
+                    if (port.kind == .generation and Property.isLexicalRegion(port.region))
+                        try ports.append(allocator, .{ .region = port.region, .kind = .pending_execution });
+                }
+            }
             var identity = try EffectSummary.publishIdentity(allocator, ports.items);
             defer identity.deinit(allocator);
             defer identity.releaseInstructionIndex();
@@ -2922,7 +2946,7 @@ pub const FunctionEffects = struct {
                             .operation = .{ .property = .{ .target = property, .action = .name_lexical_storage } },
                         });
                     },
-                    .acquisition_receipt, .execution_receipt => try entry_operations.append(allocator, .{
+                    .pending_execution, .acquisition_receipt, .execution_receipt => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
                     }),
                     .custody => if (Property.isLexicalRegion(property.region))
@@ -5944,7 +5968,7 @@ pub const FunctionEffects = struct {
         fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, traversed: *std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
             if (target) |id| {
                 const function = graph.function(id);
-                if (function.safety_primitive != .relocate and function.safety_primitive != .execution_lend and (function.safety_primitive != .none or function.body == null)) return;
+                if (function.safety_primitive != .relocate and !function.safety_primitive.isExecutionLoan() and (function.safety_primitive != .none or function.body == null)) return;
             }
             const packet = graph.node(input).content;
             if (packet != .struct_value_literal) return;
@@ -6122,7 +6146,7 @@ pub const FunctionEffects = struct {
 
                     else => {},
                 }
-                if (primitive != .none and primitive != .relocate and primitive != .execution_lend) return null;
+                if (primitive != .none and primitive != .relocate and !primitive.isExecutionLoan()) return null;
                 return .{ .callee = call.callee, .input = call.input };
             }
             if (node != .virtual_call) return null;

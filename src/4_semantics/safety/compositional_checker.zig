@@ -308,6 +308,7 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.receipt_vacancy_step => try self.diagnostics.add(location, .semantic, "cannot overwrite an outstanding receipt", .{}),
                             @import("relocation_semantics.zig").source_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate source is not fully initialized", .{}),
                             @import("relocation_semantics.zig").destination_occupancy_step => try self.diagnostics.add(location, .semantic, "relocate destination is initialized", .{}),
+                            FunctionEffects.DiagnosticSite.execution_required_step => try self.diagnostics.add(location, .semantic, "execution requires a matching live witness and storage authority", .{}),
                             FunctionEffects.DiagnosticSite.separation_step => try self.diagnostics.add(location, .semantic, "operands alias the same storage", .{}),
                             FunctionEffects.DiagnosticSite.destroy_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot destroy a value in an empty slot", .{}),
                             FunctionEffects.DiagnosticSite.cleanup_retirement_step => try self.diagnostics.add(location, .semantic, "cleanup could not account for the storage's destruction obligation", .{}),

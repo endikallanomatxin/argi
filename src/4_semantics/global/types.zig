@@ -980,7 +980,7 @@ pub const Receipt = enum { acquisition, execution };
 /// An ordinary call of a destructor alias still has ordinary body effects.
 pub fn receiptKind(graph: *const graph_mod.GlobalSemanticGraph, ty: graph_mod.GlobalTypeId) ?Receipt {
     for (graph.functions.items) |function| {
-        if ((function.safety_primitive == .execution_lend or function.safety_primitive == .execution_transfer) and function.output.len == 1) {
+        if ((function.safety_primitive == .execution_begin or function.safety_primitive == .execution_lend or function.safety_primitive == .execution_transfer) and function.output.len == 1) {
             if (equal(graph, ty, graph.fields.items[function.output.start].ty)) return .execution;
         } else if ((function.flags.is_acquisition_discard or function.safety_primitive == .execution_complete) and function.input.len >= 1) {
             const input = graph.resolvedSemanticType(graph.fields.items[function.input.start].ty) orelse continue;

@@ -123,6 +123,40 @@ and captured-region identities, including symbolic receiver references. Deeper
 reference mappings, affinity and owning resource transfer remain open work. A bound on ordinary
 memory accesses is neither a synchronization guarantee nor thread-transfer permission.
 
+## Exclusive execution witnesses
+
+A library can suspend its ordinary access to initialized plain storage
+before handing control to an external execution protocol. This example
+exercises the refusal path, where no worker started.
+
+```rg
+value :: Int32 = 1
+slot ::= $&value
+witness ::= execution_begin(.storage = slot)
+-- No borrower was started. The caller still owes completion.
+trusted_execution_complete(.storage = slot, .witness = ~witness)
+slot&= 42
+```
+
+Each begin issues a distinct move-only `ExecutionWitness`. A copy of the
+address can identify the loan but cannot read or write the suspended
+storage. The witness may travel through ordinary functions. Its private
+Void field carries no runtime identity. Its destructor performs no join
+and abandoning an outstanding loan is invalid.
+
+The caller of `trusted_execution_complete` must guarantee that no borrower
+started or that all borrower accesses have ended and their effects have
+been synchronized with this execution. The storage must remain live and
+initialized in the same generation. Cancellation, returning from a launch
+call or merely possessing a witness proves none of these facts. A false
+promise can cause a data race. The checker verifies the exact pending
+identity and consumes the witness before ordinary access resumes.
+
+Neither operation launches a worker, grants a callback access to arbitrary
+memory, nor implements synchronization. The initial interface covers one
+exclusive loan. It cannot certify native task acceptance, shared readers
+or transfer of an owner.
+
 ## Futures and executors
 
 ```rg

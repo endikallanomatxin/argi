@@ -111,6 +111,10 @@ probe "$p/dynamic_array_stale" 'if saved&' "$expired"
 probe "$p/string_stale" 'byte_data(.text = saved)' "$expired"
 probe "$p/array_owned_strings_stale" 'bytes_get(.view = selected' "$expired"
 probe "$p/array_owned_strings_loop_saved" 'bytes_get(.view = first' "$expired"
+probe "$t/concurrency/465_execution_witness_loop"
+probe "$t/concurrency/466X_execution_witness_swapped" 'trusted_execution_complete' 'execution requires a matching live witness and storage authority'
+probe "$t/concurrency/467X_execution_witness_pending" 'next&= cell' 'reference does not have authority to read this storage'
+probe "$t/concurrency/468X_execution_witness_repeat" '-- repeated' 'cannot move a value from an empty slot'
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/06X_exclusive_alias_read" 'if alias&' 'read access overlaps an active write loan'
 probe "$t/polymorphism/173_virtual_relocates"

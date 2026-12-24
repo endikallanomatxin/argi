@@ -204,6 +204,12 @@ pub const SafetyPrimitive = enum {
     require_live_storage,
     trusted_opaque_borrow,
     execution_output,
+    execution_begin,
+    trusted_execution_complete,
+
+    pub fn isExecutionLoan(self: SafetyPrimitive) bool {
+        return self == .execution_lend or self == .execution_begin or self == .trusted_execution_complete;
+    }
 };
 
 pub const FunctionFlags = packed struct(u32) {

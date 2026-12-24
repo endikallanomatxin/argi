@@ -69,3 +69,18 @@ _initialize_task_output := #(.t: Type) (.invocation: _ExecutionInvocation, .valu
     )
     trusted_opaque_move#(.t: t)(.destination = destination, .source = ~value)
 }
+
+-- A linear witness for an exclusive loan of initialized plain storage.
+-- The private field carries no identity. Only the safety effect issues it.
+ExecutionWitness := (._reserved: Void)
+implement Deinit#(ExecutionWitness) (
+    .deinit = (.self: $&ExecutionWitness) -> () {}
+)
+
+execution_begin := #(.t: Type) (.storage: $&t) -> (.witness: ExecutionWitness) {
+    witness = (._reserved = Void())
+}
+
+-- The caller has synchronized with the borrower, or proved that the
+-- operation was never started. No access may escape this boundary.
+trusted_execution_complete := #(.t: Type) (.storage: $&t, .witness: ExecutionWitness) -> () {}
