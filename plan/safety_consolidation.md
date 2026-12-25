@@ -41,9 +41,11 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` now executes 19 programs and rejects 28 at the
-intended use. Fourteen positives and five negatives stop at unsupported
-semantics. No unexpected outcomes remain in these 66 controls.
+and `--run-positives` executes 20 programs and rejects 29 at the
+intended use. Eighteen positives and seven negatives stop at unsupported
+semantics across 74 controls. The eight additions cover packaging and
+delivery. An unsupported implicit drop in 471X still counts as blocked
+even though its fixture checks that the current diagnostic is explicit.
 The shared mode is local to a place. Sharing suspends both ordinary
 grants and recovery requires that mode. Each transition renews the
 generation. A denied grant alone cannot justify recovery.
@@ -62,7 +64,7 @@ the release suite.
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
-| Can authority cross an execution? | C interop 141X and 143X reject ambient global and unknown native access | Concurrency 01 and 06X both stop at the missing worker handoff in future.rg |
+| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X and 470X reject mismatches, premature reads and reuse. C interop 141X and 143X reject ambient global and unknown native access | None of the seven real provider controls reaches its acceptance condition |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. None of the 13 previously blocked programs stops at the network import | Eight stop at the deferred mapped result in GeneralPurposeAllocator. The other five stop in their own bodies. None has reached its acceptance criterion |
 
@@ -303,6 +305,32 @@ nothing about a persistent session. Keep session state, retained values,
 source provenance and transaction rollback as separate release checks.
 
 ### Submission and recovery
+
+**Decision.** Bind the entry, packet and permitted accesses once, before
+erasure, in a linear request. A provider can move the request or consume
+it at a certified boundary. Making the callback address available separately
+would require another proof of its use. Avoid extending the callback
+use counter to chase bindings, fields or aliases. A transfer contract
+must preserve the exact obligation on the chosen outcome.
+
+| Evidence on a normal return | Sender may reuse | Still owed |
+| --- | --- | --- |
+| Request forwarded | Neither the packet for writing nor the exclusive captures | The original request |
+| Refused before any start | Packet and captures | No loan |
+| Accepted after synchronous copy | Packet storage | Completion of this execution for its captures |
+| Failed synchronization | Packet storage | The same completion |
+| Certified completion | Grants suspended by this execution | Ordinary result extraction or destruction |
+
+Use the same receipt identity at the point where a hidden grant becomes
+visible again. Discharging an obligation cannot retroactively authorize
+an earlier access, revive a generation or hide a loan at scope exit.
+The [provider controls](safety_repros/check.sh) cover threaded execution
+(01), rejection (05), premature access (06X), reuse (21X), forwarding
+(115), inline execution (144) and a custom implementation (147).
+At `b10128fb3` the first six stop at callback admission. The last stops
+at worker invocation. Even after admission, erased dispatch needs
+outcome-specific transfer and completion. An unsupported rejection proves
+neither side of the contract.
 
 Start with the [public witness boundary](../description/173_concurrency.md#exclusive-execution-witnesses).
 Cases 465 through 468X exercise two simultaneous loans through wrappers,

@@ -115,8 +115,17 @@ probe "$t/concurrency/465_execution_witness_loop"
 probe "$t/concurrency/466X_execution_witness_swapped" 'trusted_execution_complete' 'execution requires a matching live witness and storage authority'
 probe "$t/concurrency/467X_execution_witness_pending" 'next&= cell' 'reference does not have authority to read this storage'
 probe "$t/concurrency/468X_execution_witness_repeat" '-- repeated' 'cannot move a value from an empty slot'
+probe "$t/concurrency/469_execution_witness_library"
+probe "$t/concurrency/470X_execution_witness_fields" 'trusted_execution_complete(.storage = next' 'execution requires a matching live witness and storage authority'
+probe "$t/concurrency/471X_execution_witness_unspent" 'holder :: Holder' 'storage may still have outstanding destruction obligations at this boundary'
+# A standalone witness cannot certify a callback or an erased submission.
 probe "$t/concurrency/01_mutation_await"
+probe "$t/concurrency/05_failed_submit"
 probe "$t/concurrency/06X_exclusive_alias_read" 'if alias&' 'read access overlaps an active write loan'
+probe "$t/concurrency/21X_executor_reuses_request" 'result = Executor#(ThreadedExecutor).submit' 'cannot move a value from an empty slot'
+probe "$t/concurrency/115_virtual_forwarding_executor"
+probe "$t/concurrency/144_inline_execution"
+probe "$t/concurrency/147_custom_inline_executor"
 probe "$t/polymorphism/173_virtual_relocates"
 probe "$t/polymorphism/41_recursive_virtual_summaries"
 probe "$t/c_interop/141X_isolated_callback_global_reference" 'Callback(.function' 'isolated callback cannot access nonplain global storage'

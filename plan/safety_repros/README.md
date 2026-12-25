@@ -26,6 +26,8 @@ a syntax update before the checker can see its original semantics.
 
 | Family | Positive controls | Required rejection |
 | --- | --- | --- |
+| Sender authority | 465 completes simultaneous loans in reverse order in a loop. 469 packages a witness in an external library. | 466X and 470X exchange witnesses, 467X reads before completion and 468X spends a witness twice. 471X leaves the witness unspent. Unsupported implicit cleanup counts as blocked. |
+| Execution through a provider | 01 joins a writer, 05 handles refusal, 115 forwards through another provider, 144 moves and drops inline tasks and 147 supplies a custom executor. | 06X reads through a saved alias before joining. 21X submits one request twice. Both must reach the offending operation. |
 | Erased shared receiver | 462 invokes one helper with two layouts and recovers one owner while continuing to read the other | 463X uses the recovered receiver. 464X hides a global read in the second implementation. |
 | Virtual access bounds | 353 reads a shared receiver under an explicit read bound | 357X recovers before dispatch. 460X delegates a read under an empty bound. 32X and 33X exceed the bound through a helper or global. |
 | Shared read authority | 452 forwards a copied concurrent handle and delegates the representation read to a readonly helper. 453 repeats shared reads and recovery in a loop | 454X reads an expired view after sharing again. 455X reads the owner alongside a live view. 338X and 348X use expired shared handles directly and through a record. 339X uses an ordinary alias predating sharing. |

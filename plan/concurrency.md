@@ -10,9 +10,10 @@ below are not simultaneous release requirements.
 
 The [language specification](../description/173_concurrency.md) describes the
 target behavior. Earlier checker results are regression requirements during
-the migration. The compositional checker still rejects isolated execution
-boundaries. Verify ordinary loans and completion before extending admission
-to owners, opaque receipts, affinity or protected access.
+the migration. The compositional checker can check an isolated worker at
+a typed loan. [Submission through an executor](safety_consolidation.md#submission-and-recovery)
+still needs an end-to-end proof. Verify refusal and completion before
+extending admission to owners, opaque receipts, affinity or protected access.
 
 ## Principles to preserve
 

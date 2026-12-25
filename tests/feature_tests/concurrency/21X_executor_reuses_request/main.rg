@@ -11,7 +11,7 @@ implement Executor#(TwiceExecutor) (
 work := () -> () {}
 main := (.system: System) -> () {
     base ::= ThreadedExecutor(.ffi = system.ffi)
-    provider: TwiceExecutor = (.base = $&base)
+    provider :: TwiceExecutor = (.base = $&base)
     assume executor ::= Virtual#(Executor)($&provider)
     future ::= unwrap_or_abort(.value = async#(work)(.args = ()))
     _ = unwrap_or_abort(.value = await($&future))

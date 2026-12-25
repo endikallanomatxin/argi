@@ -26,7 +26,7 @@ consume_ticket := (.ticket: Ticket) -> (.result: Int32) {
 }
 
 main := () -> () {
-    provider: FailingExecutor = (.unused = false)
+    provider :: FailingExecutor = (.unused = false)
     assume executor ::= Virtual#(Executor)($&provider)
     value :: Int32 = 1
     match async#(write)(.args = (.value = $&value)) {
