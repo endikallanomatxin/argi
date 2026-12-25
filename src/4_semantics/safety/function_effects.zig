@@ -584,8 +584,9 @@ pub const FunctionEffects = struct {
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
             if (signature.safety_primitive.isExecutionLoan()) {
-                const packet = signature.safety_primitive == .execution_lend;
-                const restore = signature.safety_primitive == .trusted_execution_complete;
+                const refusal = signature.safety_primitive == .execution_refuse;
+                const packet = refusal or signature.safety_primitive == .execution_lend;
+                const restore = refusal or signature.safety_primitive == .trusted_execution_complete;
                 if (storage_formals.items.len != 1 or input.len != (if (packet or restore) @as(usize, 2) else 1) or
                     results.len != @intFromBool(!restore)) return error.InvalidInterface;
                 const payload = value_shape.describe(graph, graph.binding(input[0]).ty).reference.child;
@@ -624,8 +625,12 @@ pub const FunctionEffects = struct {
                 if (restore) {
                     try appendValuePorts(graph, allocator, paths.allocator(), input[1], graph.binding(input[1]).ty, &next_region, &ports, &boundary, .input);
                     const receipt = findValuePort(boundary.items, input[1], &.{}, .execution_receipt) orelse return error.InvalidInterface;
-                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, 0, receipt.property, .restore, denied));
-                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
+                    if (packet) {
+                        try packetLoans(allocator, &operations, boundary.items[count..], 0, receipt.property, .refused, denied);
+                    } else {
+                        try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, 0, receipt.property, .restore, denied));
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
+                    }
                     const custody = findValuePort(boundary.items, input[1], &.{}, .value_custody) orelse return error.InvalidInterface;
                     try clearOwner(allocator, &operations, ownerPorts(custody.property.region));
                 } else {

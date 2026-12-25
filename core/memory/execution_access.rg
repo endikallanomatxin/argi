@@ -21,6 +21,14 @@ _execution_lend := #(.t: Type, .output: Type) (.inputs: $&t, .entry: _TaskEntry)
     receipt = (._marker = 1)
 }
 
+-- Only the submission adapter can certify that no borrower started.
+-- A provisional receipt must still own the entire packet loan.
+_execution_refuse := #(.t: Type) (.inputs: $&t, .receipt: _ExecutionReceipt) -> () {
+    pending ::= ~receipt
+    if pending._marker != 1 or pending._handle != 0 { abort }
+    pending._marker = 0
+}
+
 _execution_complete := (.receipt: $&_ExecutionReceipt, .join: ?$&ForeignFunctionInterface = ..none) -> () {
     if receipt&._marker > 2 or [receipt&._marker == 1 and receipt&._handle != 0] { abort }
     if receipt&._marker == 2 {

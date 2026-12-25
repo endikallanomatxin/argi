@@ -25,6 +25,7 @@ pub const specs = [_]Spec{
     .{ .primitive = .recover_ordinary, .path = "core/concurrency/ConcurrentAlias.rg", .name = "recover_ordinary", .signatures = &.{"#(.T: Type)(.owner: $&T) -> ()"} },
     .{ .primitive = .execution_begin, .path = "core/memory/execution_access.rg", .name = "execution_begin", .signatures = &.{"#(.t: Type)(.storage: $&t) -> (.witness: ExecutionWitness)"} },
     .{ .primitive = .trusted_execution_complete, .path = "core/memory/execution_access.rg", .name = "trusted_execution_complete", .signatures = &.{"#(.t: Type)(.storage: $&t, .witness: ExecutionWitness) -> ()"} },
+    .{ .primitive = .execution_refuse, .path = "core/memory/execution_access.rg", .name = "_execution_refuse", .signatures = &.{"#(.t: Type)(.inputs: $&t, .receipt: _ExecutionReceipt) -> ()"} },
     .{ .primitive = .execution_lend, .path = "core/memory/execution_access.rg", .name = "_execution_lend", .signatures = &.{"#(.t: Type, .output: Type)(.inputs: $&t, .entry: _TaskEntry) -> (.receipt: _ExecutionReceipt)"} },
     .{ .primitive = .execution_transfer, .path = "core/memory/execution_access.rg", .name = "_execution_transfer", .signatures = &.{"#(.t: Type, .F: Function)(.inputs: t) -> (.receipt: _ExecutionReceipt)"} },
     .{ .primitive = .task_input_handoff, .path = "core/tasks/future.rg", .name = "_retire_task_input", .signatures = &.{"#(.T: Type)(.value: T) -> ()"} },
@@ -258,7 +259,7 @@ pub fn forPrimitive(primitive: primitives.SafetyPrimitive) Transfer {
     return switch (primitive) {
         .require_storage_capability => .{ .value = .empty, .requires_storage_input = 0 },
         .execution_begin, .execution_lend, .execution_transfer => .{ .value = .execution_lend },
-        .trusted_execution_complete, .execution_complete => .{ .value = .execution_complete },
+        .execution_refuse, .trusted_execution_complete, .execution_complete => .{ .value = .execution_complete },
         .execution_input => .{ .value = .execution_input },
         .execution_output, .none, .recover_ordinary, .float_math, .allocation_metadata_layout, .prepare_storage_metadata, .task_input_handoff, .require_task_input_transfer, .require_task_output_transfer, .recover_task_output_evidence, .bind_task_output => .{ .value = .empty },
         // Physical release identity selects an execution boundary. Language
@@ -357,7 +358,7 @@ pub fn memoryAccesses(primitive: primitives.SafetyPrimitive) ?[]const safety.Inp
         .select_storage => &.{},
         .prepare_storage_metadata => &.{.{ .target = window_backing, .mode = .write, .backing = true }},
         .execution_begin, .trusted_execution_complete => &.{},
-        .execution_lend => &.{.{ .target = .{ .input_index = 0 }, .mode = .read }},
+        .execution_refuse, .execution_lend => &.{.{ .target = .{ .input_index = 0 }, .mode = .read }},
         .execution_complete => &.{.{ .target = .{ .input_index = 0 }, .mode = .write }},
         inline .trusted_opaque_move, .trusted_opaque_move_in, .trusted_opaque_move_out, .trusted_opaque_relocate => |op| comptime opaqueTransfer(op).?.accesses(),
         .relocate => &relocation_accesses,

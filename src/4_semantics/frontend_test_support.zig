@@ -7290,6 +7290,11 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         \\    entry := _TaskEntry(.function = loan_worker)
         \\    result = _execution_lend#(LoanPacket, Int32)(.inputs = packet, .entry = entry)
         \\}
+        \\LoanRequest := (.packet: $&LoanPacket, .access: _ExecutionReceipt)
+        \\refuse_request := (.request: LoanRequest) -> (.returned: _ExecutionReceipt) {
+        \\    pending ::= ~request
+        \\    returned = ~pending.access
+        \\}
         \\loan_entry := () -> () {
         \\    number :: Int32 = 1
         \\    other :: Int32 = 2
@@ -7305,14 +7310,23 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
     const abort_after_read = try std.mem.replaceOwned(u8, a, source, "value: Int32 = snapshot.first&", "value: Int32 = snapshot.first&\n    if value == 41 { unused ::= snapshot.second& abort }");
     defer a.free(abort_after_read);
     defer file.code = original;
-    // Stop before receipt disposal. The caller must have lost its
-    // grants even though the handoff does not return to its caller.
+    // The provider returns a provisional receipt on refusal. Only the
+    // typed submitter can restore the original packet and its captures.
     const direct = try std.mem.replaceOwned(u8, a, source, "    entry := _TaskEntry(.function = loan_worker)\n", "");
     defer a.free(direct);
     const bound = try std.mem.replaceOwned(u8, a, direct, ".entry = entry", ".entry = _TaskEntry(.function = loan_worker)");
     defer a.free(bound);
     const submission = "receipt ::= lend_packet($&packet)";
+    const request = submission ++
+        "\n    request: LoanRequest = (.packet = $&packet, .access = ~receipt)" ++
+        "\n    returned ::= refuse_request(~request)";
+    const refuse = "\n    _execution_refuse#(LoanPacket)(.inputs = $&packet, .receipt = ~returned)";
+    const mismatch = "execution requires a matching live witness and storage authority";
     const cases = [_]struct { name: []const u8, body: []const u8, diagnostic: ?[]const u8 }{
+        .{ .name = "worker_request", .body = request ++ refuse ++ "\n    number = 4\n    other = 5", .diagnostic = null },
+        .{ .name = "worker_wrong_snapshot", .body = "copy :: LoanPacket = packet\n    " ++ request ++
+            "\n    _execution_refuse#(LoanPacket)(.inputs = $&copy, .receipt = ~returned)\n    abort", .diagnostic = mismatch },
+        .{ .name = "worker_request_pending", .body = request ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
         .{ .name = "worker_direct", .body = submission ++ "\n    abort", .diagnostic = null },
         .{ .name = "worker_escape", .body = submission ++ "\n    escaped := _TaskEntry(.function = loan_worker)\n    abort", .diagnostic = "worker input without a verified execution handoff" },
         .{ .name = "worker_conflict", .body = submission ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },

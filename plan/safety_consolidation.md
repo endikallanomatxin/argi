@@ -332,8 +332,15 @@ establish the following parts of the protocol independently.
    Composing the copy event with an inferred wrapper releases the source
    alone. Refusal restores all grants and consumes the provisional token.
    A repeated copy, a capture substituted for the packet and a refusal
-   after acceptance fail. These tests supply the event explicitly. Native
-   event authentication through erased submission remains open.
+   after acceptance fail. The typed refusal operation consumes a
+   provisional receipt and restores the original packet and captures.
+   The real-core test passes a request through a provider that returns
+   the receipt. Returning it alone leaves the sender suspended. A copy
+   of the packet with identical reference fields cannot replace the
+   original during recovery. The private adapter must establish that
+   nothing started. Its marker and handle checks alone cannot prove
+   this. Native event authentication through erased submission remains
+   open.
    A pending place cannot be projected out of a retiring frame.
 2. **Bind.** The checker verifies the typed worker input and output,
    including unused inputs and same-width signedness substitutions.
