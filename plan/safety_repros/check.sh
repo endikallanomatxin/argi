@@ -120,18 +120,20 @@ probe "$t/concurrency/470X_execution_witness_fields" 'trusted_execution_complete
 probe "$t/concurrency/471X_execution_witness_unspent" 'holder :: Holder' 'implicitly dropping an execution witness leaves its loan outstanding[.] Complete it before destroying its owner'
 probe "$t/concurrency/472X_execution_storage_expiry" 'cell :: Int32' 'storage cannot expire while an execution still borrows it'
 # A standalone witness cannot certify a callback or an erased submission.
+pending_read='reference does not have authority to read this storage because the read access overlaps an active write loan to a pending execution'
+pending_write='reference does not have authority to write this storage during a pending execution'
 probe "$t/concurrency/473_execution_delivery"
-probe "$t/concurrency/474X_execution_delivery_other" 'if before&' 'reference does not have authority to read this storage'
+probe "$t/concurrency/474X_execution_delivery_other" 'if before&' "$pending_read"
 probe "$t/concurrency/475_execution_delivery_refused"
-probe "$t/concurrency/476X_execution_delivery_inline" 'value = 2' 'reference does not have authority to write this storage'
+probe "$t/concurrency/476X_execution_delivery_inline" 'value = 2' "$pending_write"
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/03_shared_readers"
 probe "$t/concurrency/05_failed_submit"
-probe "$t/concurrency/06X_exclusive_alias_read" 'if alias&' 'read access overlaps an active write loan'
-probe "$t/concurrency/07X_exclusive_alias_write" 'alias& = 2' 'write this storage during a pending execution'
-probe "$t/concurrency/08X_shared_write" 'value = 2' 'write this storage during a pending execution'
-probe "$t/concurrency/10X_join_other_future" 'value = 3' 'write this storage during a pending execution'
-probe "$t/concurrency/11X_drop_other_reader" 'value = 3' 'write this storage during a pending execution'
+probe "$t/concurrency/06X_exclusive_alias_read" 'if alias&' "$pending_read"
+probe "$t/concurrency/07X_exclusive_alias_write" 'alias& = 2' "$pending_write"
+probe "$t/concurrency/08X_shared_write" 'value = 2' "$pending_write"
+probe "$t/concurrency/10X_join_other_future" 'value = 3' "$pending_write"
+probe "$t/concurrency/11X_drop_other_reader" 'value = 3' "$pending_write"
 probe "$t/concurrency/21X_executor_reuses_request" 'result = Executor#(ThreadedExecutor).submit' 'cannot move a value from an empty slot'
 probe "$t/concurrency/115_virtual_forwarding_executor"
 probe "$t/concurrency/144_inline_execution"

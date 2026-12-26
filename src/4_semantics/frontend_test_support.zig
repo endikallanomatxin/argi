@@ -3654,6 +3654,26 @@ test "compositional first initialization is a lexical grant independent of occup
     });
 }
 
+test "compositional execution loan check closes an unopened lexical slot on early return" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\read := (.cell: &Int32) -> (.result: Int32) { result = cell& }
+        \\conditional := (.skip: Bool) -> (.number: Int32 = 0) {
+        \\    if skip { return }
+        \\    local :: Int32 = 7
+        \\    number = read(&local)
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    status_code = conditional(true) + conditional(false)
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "early_exit_before_borrow",
+        .files = &.{.{ .path = "main.rg", .code = source }},
+    }, .{}));
+}
+
 test "production compositional safety composes borrows of lexical storage" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

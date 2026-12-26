@@ -3061,7 +3061,10 @@ pub const FunctionEffects = struct {
                         try entry_operations.append(allocator, clearStorageCustody(property.region)),
                     .value_generation => try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .fresh } } }),
                     .value_occupied => try entry_operations.append(allocator, booleanWrite(property, false)),
-                    .local_control => if (Property.isLexicalRegion(property.region))
+                    // An early exit can leave a scope before a declaration
+                    // opens its slot. A private, unopened slot has neither
+                    // access nor a suspended loan from the caller.
+                    .authority, .read_authority, .local_control => if (Property.isLexicalRegion(property.region))
                         try entry_operations.append(allocator, booleanWrite(property, false)),
                     .value_custody => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_custody } },
