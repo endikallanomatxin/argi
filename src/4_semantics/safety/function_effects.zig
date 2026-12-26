@@ -3398,7 +3398,11 @@ pub const FunctionEffects = struct {
                 if (!plainScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
             }
             for (results) |binding| {
-                if (!plainScalar(graph, graph.binding(binding).ty)) return error.UnsupportedForeign;
+                // A by-value result may also be a plain C record. Only
+                // initialization crosses the boundary. Do not lift an
+                // address, a callback or a choice tag from opaque bytes.
+                const ty = graph.binding(binding).ty;
+                if (valueFact(graph, ty) != .initialization or !value_shape.isPlainValue(graph, ty)) return error.UnsupportedForeign;
             }
 
             var ports: std.ArrayList(Property) = .empty;
@@ -6847,9 +6851,16 @@ pub const FunctionEffects = struct {
         }
 
         fn arrayStore(graph: *const Graph.GlobalSemanticGraph, array: Site, index: Site, value: Site) Store {
-            const root = StorageOperand.fromPlace(graph, array);
+            // The graph retains the array expression, including a projected
+            // place or an explicit dereference. Preserve the same root as
+            // an ordinary field selection. Synthetic projections used by
+            // cleanup may already hold an address.
+            const ty = graph.node(array).ty;
             return .{
-                .target = if (root == .indirect) root else .{ .indirect = array },
+                .target = if (ty != null and value_shape.describe(graph, ty.?) == .reference)
+                    StorageOperand.fromAddress(graph, array)
+                else
+                    StorageOperand.fromPlace(graph, array),
                 .selection = .{ .index = index },
                 .value = value,
             };

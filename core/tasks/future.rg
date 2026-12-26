@@ -139,16 +139,18 @@ await := #(.T: Type) (.self: $&Future#(T)) -> (
     }
     #if is_plain_data(.type = T) {
         result_size ::= size_of(.type = T)
-        address ::= _task_result_address(.task = $&self&._task, .size = result_size)
+        handle ::= self&._task._access._handle
+        ffi ::= self&._task._ffi
+        address ::= _task_join(.handle = handle, .size = result_size, .ffi = ffi)
         if address == 0 {
             result = ..error(.reason = ..task_join_failed)
             return
         }
-        _execution_complete(.receipt = $&self&._task._access, .ffi = self&._task._ffi)
+        _execution_complete(.receipt = $&self&._task._access, .ffi = ffi)
         value ::= _copy_plain_task_result#(
             .T: T,
             .N = #run () -> (.size: UIntNative) { size = size_of(.type = T) }
-        )(.task = &self&._task)!
+        )(.handle = handle, .ffi = ffi)!
         self&._task._result_taken = true
         result = ..ok ~value
     } #else {
@@ -171,14 +173,14 @@ _TaskResultStorage := #(.T: Type, .N: UIntNative) (
     ._alignment: [0]T, ._bytes: [N]UInt8
 )
 
-_copy_plain_task_result := #(.T: Type, .N: UIntNative) (.task: &TaskReceipt) -> (
+_copy_plain_task_result := #(.T: Type, .N: UIntNative) (.handle: UIntNative, .ffi: $&ForeignFunctionInterface) -> (
     .result: Errable#(T, (..task_join_failed))
 ) {
     if N != size_of(.type = T) { abort }
-    storage: _TaskResultStorage#(T, N) = (._alignment = (), ._bytes = zeroed#([N]UInt8)())
+    storage :: _TaskResultStorage#(T, N) = (._alignment = (), ._bytes = zeroed#([N]UInt8)())
     offset :: UIntNative = 0
     while offset < N {
-        block ::= _read_task_result_block(.task = task, .offset = offset)
+        block ::= _task_result_block(.handle = handle, .offset = offset, .ffi = ffi)
         if block._count == 0 or block._count > 32 or block._count > N - offset {
             result = ..error(.reason = ..task_join_failed)
             return
@@ -192,6 +194,6 @@ _copy_plain_task_result := #(.T: Type, .N: UIntNative) (.task: &TaskReceipt) -> 
     }
     -- Only plain results instantiate this helper. Every byte came from the
     -- matching typed worker after join, including aggregate representation.
-    value ::= trusted_reinterpret_reference#(.from: [N]UInt8, .to: T)(.base = &storage._bytes)
+    value ::= trusted_reinterpret_reference#(.from: _TaskResultStorage#(T, N), .to: T)(.base = &storage)
     result = ..ok value&
 }

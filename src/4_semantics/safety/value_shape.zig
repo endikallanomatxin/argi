@@ -215,7 +215,7 @@ pub fn isUnsignedRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.Gl
 }
 
 /// Execution may also transfer native layouts. Payload elision is
-/// restricted to regular records, arrays and choices.
+/// restricted to regular and C struct fields, arrays and choices.
 pub fn isPlainExecutionStorage(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
     return plain(semantic, ty, .execution, 0);
 }
@@ -242,7 +242,11 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
             (use == .execution or !types.hasDestructor(semantic, ty)) and
             plain(semantic, element, use, next_depth),
         .record => |fields| blk: {
-            if (use != .execution and (!isRegularRecord(semantic, ty) or types.hasDestructor(semantic, ty))) break :blk false;
+            if (use != .execution) {
+                if (types.hasDestructor(semantic, ty)) break :blk false;
+                const layout = recordLayout(semantic, ty) orelse break :blk false;
+                if (layout != .regular and (use != .payload or layout != .c_struct)) break :blk false;
+            }
             if (use == .unsigned_record and fields.len == 0) break :blk false;
             for (semantic.fields.items[fields.start..][0..fields.len]) |field|
                 if (!plain(semantic, field.ty, use, next_depth)) break :blk false;
@@ -259,23 +263,22 @@ fn plain(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId, com
     };
 }
 
-fn isRegularRecord(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    const layout = switch (semantic.semanticType(ty)) {
+fn recordLayout(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?@import("../primitives/schema.zig").StructLayout {
+    return switch (semantic.semanticType(ty)) {
         .structural => |record| record.layout,
         .nominal => |declaration| semantic.typeDefinition(declaration).struct_layout,
         .generic => if (types.genericInstance(semantic, ty)) |instance| switch (instance.shape) {
             .structure => |record| record.layout,
-            else => return false,
-        } else return false,
-        else => return false,
+            else => null,
+        } else null,
+        else => null,
     };
-    return layout == .regular;
 }
 
 /// A stored snapshot needs a definite field path. Indexed and guarded
 /// observations require a selection or a discriminant of their own.
 pub fn supportsRecordStore(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) bool {
-    if (!isRegularRecord(semantic, ty) or !transport(semantic, ty).copiesObservations()) return false;
+    if (recordLayout(semantic, ty) != .regular or !transport(semantic, ty).copiesObservations()) return false;
     const shape = describe(semantic, ty);
     if (shape != .record or Value.fromType(semantic, ty).observesStorage()) return false;
     var children: Children = .{ .shape = shape };

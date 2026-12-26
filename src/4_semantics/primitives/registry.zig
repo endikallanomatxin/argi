@@ -380,9 +380,9 @@ pub fn forwardsIdenticalReference(graph: *const @import("../global/graph.zig").G
     return @import("../global/types.zig").equal(graph, graph.fields.items[function.input.start].ty, graph.fields.items[function.output.start].ty);
 }
 
-/// The exact storage footprint can survive changing only reference mutability.
-/// Readonly Any erasure retains the source as a conservative footprint.
-/// Other referent types may select a different extent or layout instead.
+/// A view can preserve a storage footprint without preserving the type
+/// of its referent. It inherits the original observation and all its
+/// access checks. It never grants initialization or fresh authority.
 pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").GlobalSemanticGraph, function: @import("../global/graph.zig").Function) bool {
     switch (function.safety_primitive) {
         .reinterpret_reference, .mutable_reinterpret_reference, .read_reference, .trusted_concurrent_view => {},
@@ -392,11 +392,22 @@ pub fn preservesReferenceStorage(graph: *const @import("../global/graph.zig").Gl
     const input = graph.semanticType(graph.fields.items[function.input.start].ty);
     const output = graph.semanticType(graph.fields.items[function.output.start].ty);
     if (input != .pointer or output != .pointer) return false;
-    if (@import("../global/types.zig").equal(graph, input.pointer.child, output.pointer.child)) return true;
+    const types = @import("../global/types.zig");
+    if (types.equal(graph, input.pointer.child, output.pointer.child)) return true;
+    if (output.pointer.mutability != .read_only) return false;
     // Readonly erasure cannot select fields or enlarge the observed extent.
     // Retaining the original footprint is conservative, not pointer-type identity.
     const child = graph.semanticType(output.pointer.child);
-    return output.pointer.mutability == .read_only and child == .builtin and child.builtin == .Any;
+    if (child == .builtin and child.builtin == .Any) return true;
+    // The trusted caller still establishes representation validity. Only
+    // a whole-object read of plain data can use the original footprint.
+    // Equal byte counts cannot justify fabricating references or custody.
+    if (function.safety_primitive != .reinterpret_reference) return false;
+    const shape = @import("../safety/value_shape.zig");
+    if (!shape.isPlainValue(graph, input.pointer.child) or !shape.isPlainValue(graph, output.pointer.child)) return false;
+    const from = types.layoutOf(graph, input.pointer.child) catch return false;
+    const to = types.layoutOf(graph, output.pointer.child) catch return false;
+    return from.size == to.size and from.alignment >= to.alignment;
 }
 
 /// A transfer moves one payload between two endpoints. The storage

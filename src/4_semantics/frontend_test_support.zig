@@ -4714,6 +4714,79 @@ test "production compositional safety preserves preparation order for owner repl
     });
 }
 
+test "compositional foreign record results carry initialization without forging provenance" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const use =
+        \\_fetch() -> (.block: Buffer): CFunction(.symbol = "get_block") where { no_access() }
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    saved ::= _fetch(.ffi = $&ffi)
+        \\    if saved.data[0] != 0 { abort }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "foreign_numeric_record",
+        .files = &.{.{ .path = "main.rg", .code = "Buffer: CStruct = (.data: [32]UInt8, .source: UIntNative)\n" ++ use }},
+    });
+    _ = try environment.check(.{
+        .name = "foreign_address_record",
+        .files = &.{.{ .path = "main.rg", .code = "Buffer: CStruct = (.data: [32]UInt8, .source: RawPointer#(UInt8))\n" ++ use }},
+        .diagnostic = .{ .message = "does not yet support this foreign signature or access contract" },
+    });
+}
+
+test "compositional projected arrays check the containing place through direct and indirect writes" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const header = "Box := (.bytes: [2]UInt8)\nmain := () -> () {\n";
+    const access =
+        \\    view ::= $&cell
+        \\    cell.bytes[0] = 4
+        \\    view&.bytes[1] = cell.bytes[0]
+        \\    if view&.bytes[1] != 4 { abort }
+        \\}
+    ;
+    _ = try environment.check(.{
+        .name = "array_in_a_record",
+        .files = &.{.{ .path = "main.rg", .code = header ++ "    cell :: Box = (.bytes = zeroed#([2]UInt8)())\n" ++ access }},
+    });
+    _ = try environment.check(.{
+        .name = "uninitialized_array_in_a_record",
+        .files = &.{.{ .path = "main.rg", .code = header ++ "    cell :: Box\n" ++ access }},
+        .diagnostic = .{ .message = "cannot write a field or element of an uninitialized value", .marker = "bytes[0] =" },
+    });
+}
+
+test "compositional plain reinterpretation preserves the whole storage observation" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const header = "main := () -> () {\n    number :: UInt32";
+    const view = "\n    view ::= trusted_reinterpret_reference#(.from: UInt32, .to: Float32)(.base = &number)\n";
+    const read = "    if view& != 0.0 { abort }\n}";
+    _ = try environment.check(.{
+        .name = "whole_object_view",
+        .files = &.{.{ .path = "main.rg", .code = header ++ " = 0" ++ view ++ read }},
+    });
+    _ = try environment.check(.{
+        .name = "whole_object_uninitialized",
+        .files = &.{.{ .path = "main.rg", .code = header ++ view ++ read }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "view&" },
+    });
+    _ = try environment.check(.{
+        .name = "whole_object_reused",
+        .files = &.{.{ .path = "main.rg", .code = header ++ " = 0" ++ view ++
+            "    saved :: UInt32\n    relocate($&number, $&saved)\n    relocate($&saved, $&number)\n" ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "view&" },
+    });
+    _ = try environment.check(.{
+        .name = "whole_object_oversized",
+        .files = &.{.{ .path = "main.rg", .code = "main := () -> () {\n    number :: UInt8 = 0\n" ++
+            "    view ::= trusted_reinterpret_reference#(.from: UInt8, .to: Float32)(.base = &number)\n" ++ read }},
+        .diagnostic = .{ .message = "access through a lifetime dependency without a distinct storage target" },
+    });
+}
+
 test "production compositional safety composes audited scalar foreign calls" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
