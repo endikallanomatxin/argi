@@ -171,6 +171,8 @@ pub const DiagnosticId = enum(u32) { _ };
 pub const Action = union(enum) {
     set: bool,
     require: bool,
+    /// Demand a property of a logical capability without accessing its bytes.
+    authorize,
     copy,
     fresh,
     acquire_custody,
@@ -237,6 +239,7 @@ pub const Instruction = struct {
                 .consume_receipt => if (source != target or !target.isReceipt()) return error.InvalidProperty,
                 .acquire_custody, .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
                 .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
+                .authorize => if (self.source != null or (target != .occupancy and target != .authority and target != .read_authority)) return error.InvalidProperty,
                 .require => if (!target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,
             }
         }

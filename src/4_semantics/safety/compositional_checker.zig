@@ -112,7 +112,7 @@ pub const Checker = struct {
         while (descriptors.next()) |id| {
             const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
             self.publisher.checkErasedRequirements(descriptor) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.InvalidInterface => return err,
                 error.UnsupportedVirtual, error.VirtualAccessNotProven => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
             };
         }

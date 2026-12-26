@@ -7784,6 +7784,42 @@ test "compositional recovery consumes sharing and cannot revive an earlier grant
     });
 }
 
+test "compositional Virtual submission proves the selected footprint before erasure" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\Scheduler := (.ffi: $&ForeignFunctionInterface, .count: $&Int32)
+        \\implement Executor#(Scheduler) (
+        \\    .state = region(self, self.count)
+        \\    .submit = (.self: $&Scheduler, .request: TaskRequest) -> (
+        \\        .result: Errable#(TaskReceipt, (..task_start_failed))
+        \\    ) {
+        \\        pending ::= ~request
+        \\        if self&.count& == 0 {
+        \\            result = ..error(.reason = ..task_start_failed)
+        \\            return
+        \\        }
+        \\        result = execute_inline(.request = ~pending, .ffi = self&.ffi)
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    count :: Int32 = 1
+        \\    provider :: Scheduler = (.ffi = $&ffi, .count = $&count)
+        \\    handle ::= Virtual#(Executor)($&provider)
+        \\}
+    ;
+    _ = try environment.check(.{ .name = "bounded_submission", .files = &.{.{ .path = "main.rg", .code = source }} });
+    const unmapped = try std.mem.replaceOwned(u8, a, source, "region(self, self.count)", "region(self)");
+    defer a.free(unmapped);
+    _ = try environment.check(.{
+        .name = "hidden_submission_access",
+        .files = &.{.{ .path = "main.rg", .code = unmapped }},
+        .diagnostic = .{ .message = "cannot prove its declared access bounds" },
+    });
+}
+
 test "compositional Virtual completion checks the rejected request, not another input" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);

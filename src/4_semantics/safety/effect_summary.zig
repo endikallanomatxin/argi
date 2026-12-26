@@ -177,6 +177,7 @@ pub const EffectSummary = struct {
     // an input survives publication until its producer becomes visible.
     const Use = enum {
         predicate,
+        authorization,
         destroy,
         copied,
         completed,
@@ -635,6 +636,15 @@ pub const EffectSummary = struct {
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
                 try self.appendCheck(allocator, check);
                 return false;
+            }
+            if (check.use == .authorization) {
+                // A proof of entitlement is not a memory access. Do not
+                // fold a subsequent real read or write into this root.
+                for (self.effect.checks.items) |prior| {
+                    if (prior.use == .authorization and prior.operand == check.operand and prior.expected == check.expected) return true;
+                }
+                try self.appendCheck(allocator, check);
+                return true;
             }
             const entry = try self.passed.getOrPut(allocator, check.operand);
             if (entry.found_existing) {
@@ -2072,13 +2082,14 @@ pub const EffectSummary = struct {
                     };
                     try copies.write(allocator, &builder, instruction.parallel_copy, port, property.kind, value);
                 },
-                .require => |expected| {
+                .require, .authorize => {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
                     const operand = try builder.read(allocator, port, ports);
                     if (!try builder.recordCheck(allocator, .{
                         .operand = operand,
-                        .expected = expected,
+                        .expected = if (operation.action == .authorize) true else operation.action.require,
                         .origin = instruction.diagnostic,
+                        .use = if (operation.action == .authorize) .authorization else .predicate,
                     })) return builder.sealTerminal(allocator);
                 },
                 .issue_receipt_if => {
@@ -3266,7 +3277,7 @@ pub const EffectSummary = struct {
                 // retiring storage. Consuming a selection can clear aliases.
                 for (access.use.write.operands) |operand| switch (operand.operation) {
                     .property => |property| switch (property.action) {
-                        .require, .require_identity, .require_location, .require_available => {},
+                        .require, .authorize, .require_identity, .require_location, .require_available => {},
                         .set, .copy => if (!property.target.kind.isControl()) return error.UnsupportedProjection,
                         else => return error.UnsupportedProjection,
                     },
@@ -3912,7 +3923,7 @@ pub const EffectSummary = struct {
             try mentioned.put(allocator, operation.operand(), {});
             if (operation.other) |other| try mentioned.put(allocator, other, {});
             switch (operation.action) {
-                .require, .require_identity, .require_location, .require_available => {},
+                .require, .authorize, .require_identity, .require_location, .require_available => {},
                 else => written.insert(operation.target.kind),
             }
         };
@@ -5194,28 +5205,51 @@ pub const EffectSummary = struct {
         };
     }
 
-    /// The caller supplies readable, initialized input regions.
+    pub const AccessBounds = struct {
+        writable: *const std.DynamicBitSetUnmanaged,
+        readable: ?*const std.DynamicBitSetUnmanaged = null,
+        linear: ?*const std.DynamicBitSetUnmanaged = null,
+        /// A logical authorization may be outside the memory footprint
+        /// only when the caller still applies the full precondition.
+        retains_checks: bool = false,
+
+        fn readableAt(self: AccessBounds, ordinal: u32) bool {
+            const permissions = self.readable orelse return true;
+            return ordinal < permissions.capacity() and permissions.isSet(ordinal);
+        }
+    };
+
     /// Check every obligation, including those on paths without an exit.
-    pub fn requiresOnlyAccess(self: *const EffectSummary, readable: ?*const std.DynamicBitSetUnmanaged, writable: *const std.DynamicBitSetUnmanaged) bool {
+    pub fn requiresOnlyAccess(self: *const EffectSummary, bounds: AccessBounds) bool {
         for (self.checks.items) |check| {
-            if (check.origin == null) continue;
-            if (!check.expected) return false;
+            if (check.origin == null and check.use != .copied) continue;
             const term = self.sufficientOperand(check);
-            if (term != .input) return false;
+            if (term != .input or term.input >= bounds.writable.capacity()) return false;
             const property = self.ports[term.input];
-            if (term.input >= writable.capacity()) return false;
+            if (check.use == .authorization and check.expected and check.other == null and bounds.retains_checks) continue;
+            if (bounds.linear) |moved| if (moved.isSet(term.input)) {
+                if (check.use == .copied) {
+                    if (property.kind != .execution_receipt or !bounds.readableAt(term.input)) return false;
+                    continue;
+                }
+                if (property.kind == .value_occupied and check.expected and check.other == null) continue;
+                if (check.other) |id| {
+                    const other = self.nodes.items[@intFromEnum(id)];
+                    if (!check.expected and property.kind == .value_custody and other == .vacant_custody) continue;
+                    if (!check.expected and property.kind == .execution_receipt and other == .absent_receipt and bounds.readableAt(term.input)) continue;
+                }
+            };
+            if (!check.expected) return false;
             if (check.other) |id| {
                 const other = self.nodes.items[@intFromEnum(id)];
                 if (other != .input) return false;
                 const peer = self.ports[other.input];
-                if (other.input >= writable.capacity() or peer.region != property.region or !((property.kind == .generation and peer.kind == .generation_snapshot) or
+                if (other.input >= bounds.writable.capacity() or peer.region != property.region or !((property.kind == .generation and peer.kind == .generation_snapshot) or
                     (peer.kind == .generation and property.kind == .generation_snapshot))) return false;
             } else switch (property.kind) {
                 .backing_valid => {},
-                .occupancy, .read_authority => if (readable) |allowed| {
-                    if (term.input >= allowed.capacity() or !allowed.isSet(term.input)) return false;
-                },
-                .authority => if (!writable.isSet(term.input)) return false,
+                .occupancy, .read_authority => if (!bounds.readableAt(term.input)) return false,
+                .authority => if (!bounds.writable.isSet(term.input)) return false,
                 else => return false,
             }
         }
@@ -11186,6 +11220,32 @@ test "compositional custody moves preserve identity across storage and value bou
     }
 }
 
+test "compositional access bounds never confuse entitlement with the actual write" {
+    const a = std.testing.allocator;
+    const port: Property = .{ .region = 0, .kind = .authority };
+    var none = try std.DynamicBitSetUnmanaged.initEmpty(a, 1);
+    defer none.deinit(a);
+    const retained: EffectSummary.AccessBounds = .{ .writable = &none, .retains_checks = true };
+    var identity = try EffectSummary.publishIdentity(a, &.{port});
+    defer identity.deinit(a);
+    var authorization = try identity.thenAccessInstructions(a, &.{.{
+        .operation = .{ .property = .{ .target = port, .action = .authorize } },
+        .diagnostic = @enumFromInt(0),
+    }});
+    defer authorization.deinit(a);
+    try std.testing.expect(authorization.requiresOnlyAccess(retained));
+    try std.testing.expect(!authorization.requiresOnlyAccess(.{ .writable = &none }));
+    try std.testing.expect(authorization.checkEntry(&.{0}, &[_]bool{false}, 1, null) == .failure);
+    var write = try identity.thenAccessInstructions(a, &.{.{
+        .operation = .{ .property = .{ .target = port, .action = .{ .require = true } } },
+        .diagnostic = @enumFromInt(1),
+    }});
+    defer write.deinit(a);
+    var both = try authorization.then(a, &write);
+    defer both.deinit(a);
+    try std.testing.expect(!both.requiresOnlyAccess(retained));
+}
+
 test "compositional access bounds cover a guarded permission only when the grant is sufficient" {
     const a = std.testing.allocator;
     const ports = [_]Property{
@@ -11214,9 +11274,9 @@ test "compositional access bounds cover a guarded permission only when the grant
         try std.testing.expectEqual(1, closed.effects.items.len);
         const effect = &closed.effects.items[0];
         writable.unset(1);
-        try std.testing.expect(!effect.requiresOnlyAccess(null, &writable));
+        try std.testing.expect(!effect.requiresOnlyAccess(.{ .writable = &writable }));
         writable.set(1);
-        try std.testing.expectEqual(!other_grant, effect.requiresOnlyAccess(null, &writable));
+        try std.testing.expectEqual(!other_grant, effect.requiresOnlyAccess(.{ .writable = &writable }));
     }
 }
 
