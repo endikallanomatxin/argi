@@ -39,6 +39,24 @@ pub const FunctionEffects = struct {
                     return port.relativeTo(self.prefix);
                 }
 
+                // Project without allocating a second copy of the path.
+                // A plain field may have no ports at all.
+                fn child(self: View, step: Projection) ?View {
+                    for (self.layout) |port| {
+                        const path = self.member(port) orelse continue;
+                        if (path.len != 0 and path[0].eql(step))
+                            return Leaf.view(self.layout, self.key, port.projections[0 .. self.prefix.len + 1]);
+                    }
+                    return null;
+                }
+
+                fn custody(self: View) !Property {
+                    // A payload and its choice share one token. Interior
+                    // fields of that payload keep their complete paths.
+                    const root = Leaf.view(self.layout, self.key, Publisher.custodyPath(self.prefix));
+                    return (root.get(&.{}, .value_custody) orelse return error.UnsupportedProjection).property;
+                }
+
                 fn get(self: View, suffix: []const Projection, kind: Property.Kind) ?Leaf {
                     for (self.layout) |port| {
                         const path = self.member(port) orelse continue;
@@ -671,8 +689,7 @@ pub const FunctionEffects = struct {
                     // Acceptance requires a live offer and its original
                     // receipt. Move both, even when the native handle is zero.
                     const offer = Port.view(boundary.items, input[0], &.{});
-                    const owner = offer.get(&.{}, .value_custody) orelse return error.InvalidInterface;
-                    for ([_]Property{ owner.property, leaf.property }) |property|
+                    for ([_]Property{ try offer.custody(), leaf.property }) |property|
                         try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } }, .diagnostic = denied });
                     for (outputs.items) |port| try operations.append(allocator, vacantValue(port.property) orelse return error.InvalidInterface);
                     try moveValue(allocator, offer, Port.view(outputs.items, results[0], &.{}), .{
@@ -1473,6 +1490,16 @@ pub const FunctionEffects = struct {
             var identity = try EffectSummary.publishIdentity(allocator, ports.items);
             defer identity.deinit(allocator);
             defer identity.releaseInstructionIndex();
+            const evaluate: Evaluation = .{
+                .allocator = allocator,
+                .graph = graph,
+                .inputs = input,
+                .boundary = boundary.items,
+                .snapshots = &snapshots,
+                .locals = &locals,
+                .ports = ports.items,
+                .sites = &sites,
+            };
             @memset(edges, &.{});
             var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.blocks.len);
             defer seen.deinit(allocator);
@@ -1622,7 +1649,7 @@ pub const FunctionEffects = struct {
                                     const callee = graph.function(native.call.callee);
                                     const arguments = try selectedCallArguments(graph, native.call.input, callee.input);
                                     for (arguments) |argument|
-                                        try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                        try evaluate.readArgument(argument.value, &operations);
                                 } else {
                                     const value = graph.node(site).content;
                                     if (value != .int_literal or value.int_literal != acquisition.failure.sentinel(graph.target.stdTarget()))
@@ -1669,7 +1696,7 @@ pub const FunctionEffects = struct {
                                     if (write != null) return error.UnsupportedVirtual;
                                     try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
                                 } else {
-                                    try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    try evaluate.readArgument(argument.value, &reads);
                                 }
                             }
                             try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, dispatch, contract, &.{}, arguments, receiver, call_site, &sites, &reads);
@@ -1758,7 +1785,7 @@ pub const FunctionEffects = struct {
                                     });
                                     continue;
                                 }
-                                try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                try evaluate.readArgument(argument.value, &reads);
                             }
                             const selected_result = if (write != null) blk: {
                                 // A call with no output ports still initializes
@@ -2381,7 +2408,7 @@ pub const FunctionEffects = struct {
                                         _ = try observeReference(allocator, graph, boundary.items, &snapshots, arguments[1].value, statement, &sites, &reads);
                                     } else {
                                         if (node != .function_call) return error.UnsupportedExecution;
-                                        try self.lowerArgument(allocator, graph, arguments[1].value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                        try evaluate.readArgument(arguments[1].value, &reads);
                                         const slot = output_slot orelse return error.InvalidInterface;
                                         const region = slot.region;
                                         const destination: ReferenceOperand = .{
@@ -2460,7 +2487,7 @@ pub const FunctionEffects = struct {
                                             if (!attach and std.mem.eql(u8, graph.text(formals[path.input_index].name), graph.text(argument.name)))
                                                 break try borrowFootprint(graph, argument.value, .read_write);
                                         } else argument.value;
-                                        try self.lowerArgument(allocator, graph, operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                        try evaluate.readArgument(operand, &reads);
                                     }
                                     var dependency: ?ReferenceOperand = if (view)
                                         try resolveReference(graph, allocator, boundary.items, &snapshots, try primitiveArgument(graph, formals, arguments, 0), &.{})
@@ -2585,7 +2612,7 @@ pub const FunctionEffects = struct {
                                         .target = occupied,
                                         .action = .{ .require = false },
                                     });
-                                    try self.evaluateOwner(allocator, graph, update, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                    try evaluate.initializeOwner(update, &operations);
                                     try operations.append(allocator, booleanWrite(occupied, true));
                                     if (block.operand == .replacement and node == .pointer_assignment) {
                                         // Only the observation used for this write sees
@@ -2612,7 +2639,7 @@ pub const FunctionEffects = struct {
                                     const prefix = update.field orelse &.{};
                                     if (!moving and (shape == .record or shape == .choice) and
                                         (update.field == null or target.kind == .generation or target.kind == .occupancy))
-                                        try self.lowerArgument(allocator, graph, source, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                        try evaluate.readArgument(source, &operations);
                                     const operand = graph.node(update.operand).content;
                                     if (update.field == null and operand == .virtualize) {
                                         const descriptor = graph.virtualizes.items[@intFromEnum(operand.virtualize)];
@@ -2654,14 +2681,14 @@ pub const FunctionEffects = struct {
                                 if (update.kind == .boolean and value != .binding_use and value != .bool_literal and target.kind == .local_control) {
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
-                                    try self.requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                    try evaluate.readPlain(update.operand, &reads);
                                     try appendDecision(allocator, edge_arena.allocator(), &identity, &reads, target, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    try self.requirePlainValue(allocator, graph, update.operand, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                    try evaluate.readPlain(update.operand, &operations);
                                     const statement_node = graph.node(statement).content;
                                     if (statement_node == .binding_declaration and Property.isLexicalRegion(target.region) and target.kind == .occupancy) {
                                         const binding = graph.binding(statement_node.binding_declaration);
@@ -2704,7 +2731,7 @@ pub const FunctionEffects = struct {
                             if (staticStore(graph, node)) |store| {
                                 var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer operations.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                try evaluate.readPlain(store.value, &operations);
                                 try requireModuleAccess(allocator, &operations, &sites, statement, store.binding, true);
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
                                 continue;
@@ -2727,7 +2754,7 @@ pub const FunctionEffects = struct {
                                                 if (graph.binding(binding).mutability == .constant) return error.UnsupportedProjection;
                                                 try readPosition(allocator, ports.items[locals.get(binding) orelse return error.UnsupportedProjection], statement, &sites, &operations);
                                             } else try requireOwner(allocator, graph, boundary.items, value_ports.items, binding, owner.?, path.items, statement, .write, &sites, &operations);
-                                            try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operations);
+                                            try evaluate.readPlain(store.value, &operations);
                                             // Changing address bits is equivalent to constructing
                                             // a raw pointer from a number. Forget just this leaf's
                                             // observation, never the backing or its other observers.
@@ -2791,11 +2818,11 @@ pub const FunctionEffects = struct {
                                 defer operands.deinit(allocator);
                                 if (store.selection) |selection| {
                                     if (selection == .index)
-                                        try self.requirePlainValue(allocator, graph, selection.index, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
+                                        try evaluate.readPlain(selection.index, &operands);
                                 }
                                 if (structural) {
-                                    try self.lowerArgument(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
-                                } else try self.requirePlainValue(allocator, graph, store.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &operands);
+                                    try evaluate.readArgument(store.value, &operands);
+                                } else try evaluate.readPlain(store.value, &operands);
                                 try operations.append(allocator, try storageWrite(allocator, &sites, statement, reference, projected, operands.items));
                                 if (structural) {
                                     const pointer_site = storage.indirect;
@@ -2803,7 +2830,7 @@ pub const FunctionEffects = struct {
                                     if (reference.originProperty() != null or root.projections.len != 0 or graph.node(pointer_site).content != .binding_use or
                                         graph.node(pointer_site).content.binding_use != root.binding) return error.UnsupportedProjection;
                                     const first = operations.items.len;
-                                    try transferValue(allocator, graph, boundary.items, &snapshots, boundary.items, root.binding, store.value, .pointee, &sites, &operations);
+                                    try transferValue(allocator, graph, boundary.items, &snapshots, Port.view(boundary.items, root.binding, &.{.dereference}), store.value, .pointee, &sites, &operations);
                                     if (operations.items.len == first) return error.UnsupportedProjection;
                                     for (operations.items[first..]) |*op| op.parallel_copy = true;
                                     for (boundary.items) |leaf| {
@@ -2919,7 +2946,7 @@ pub const FunctionEffects = struct {
                                 // Without a control coordinate both successors remain possible.
                                 var checks: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer checks.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, condition.expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &checks);
+                                try evaluate.readPlain(condition.expression, &checks);
                                 if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard|
                                     try checks.append(allocator, guardInstruction(guard.outcome, guard.success == expected));
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, checks.items, edge.destination, &row.transitions);
@@ -2952,7 +2979,7 @@ pub const FunctionEffects = struct {
                                 // and admit either tag on each evaluation.
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
-                                try self.requirePlainValue(allocator, graph, expression, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
+                                try evaluate.readPlain(expression, &reads);
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                 continue;
                             }
@@ -2993,9 +3020,11 @@ pub const FunctionEffects = struct {
                                     if (variants.len != 2 or !value_shape.isPlainValue(graph, propagation.error_payload_type) or
                                         !value_shape.isPlainValue(graph, propagation.propagated_error_payload_type) or
                                         @import("../global/types.zig").hasDestructor(graph, result_ty)) return error.UnsupportedBody;
-                                    try transferValue(allocator, graph, boundary.items, &snapshots, value_ports.items, results[0], arm.expression, .{
-                                        .plain_variant = @intFromBool(try choiceTag(graph, result_ty, propagation.propagated_error_variant)),
-                                    }, &sites, &operations);
+                                    const result = Port.view(value_ports.items, results[0], &.{});
+                                    const tag = try choiceTag(graph, result_ty, propagation.propagated_error_variant);
+                                    try evaluate.selectVariant(result, @intFromBool(tag), arm.expression, &operations);
+                                    if (result.get(&.{}, .value_occupied)) |occupied|
+                                        try operations.append(allocator, booleanWrite(occupied.property, true));
                                     // A temporary error with plain payload has no
                                     // active custody. Projection still checks every
                                     // child and receipt before dropping the carrier.
@@ -3010,7 +3039,7 @@ pub const FunctionEffects = struct {
                                 if (value_shape.transport(graph, payload_ty).carriesState()) {
                                     if (active == null) return error.UnsupportedBody;
                                     var prefix = [_]Projection{ .{ .variant = variant }, .{ .field = arm.payload_field orelse 0 } };
-                                    try transferValue(allocator, graph, boundary.items, &snapshots, value_ports.items, binding, arm.expression, .{
+                                    try transferValue(allocator, graph, boundary.items, &snapshots, Port.view(value_ports.items, binding, &.{}), arm.expression, .{
                                         .source = prefix[0 .. 1 + @as(usize, @intFromBool(arm.payload_field != null))],
                                     }, &sites, &operations);
                                 } else {
@@ -3823,25 +3852,28 @@ pub const FunctionEffects = struct {
             transfer: Transfer,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            if (transfer.carrier != .storage) {
-                const token = switch (transfer.carrier) {
-                    .storage => unreachable,
-                    .token => |token| token,
-                    .value => value: {
-                        const from = (source.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
-                        const to = (destination.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
-                        try operations.appendSlice(allocator, &.{
-                            .{ .operation = .{ .property = .{ .target = from, .action = .{ .require = true } } }, .diagnostic = transfer.source },
-                            .{ .operation = .{ .property = .{ .target = to, .action = .{ .require = false } } }, .diagnostic = transfer.destination },
-                        });
-                        try vacate(allocator, operations, from);
-                        try operations.append(allocator, booleanWrite(to, true));
-                        break :value (source.get(&.{}, .value_custody) orelse return error.InvalidInterface).property;
-                    },
-                };
-                const target = destination.get(&.{}, .value_custody) orelse return error.InvalidInterface;
+            if (transfer.carrier == .value) {
+                const from = (source.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
                 try operations.append(allocator, .{
-                    .operation = .{ .property = .{ .target = target.property, .source = token, .action = .move_linear } },
+                    .operation = .{ .property = .{ .target = from, .action = .{ .require = true } } },
+                    .diagnostic = transfer.source,
+                });
+                try vacate(allocator, operations, from);
+                // Fields are initialized within an already vacant envelope.
+                // Its occupancy changes only when construction finishes.
+                if (destination.prefix.len == 0) {
+                    const to = (destination.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
+                    try operations.append(allocator, .{
+                        .operation = .{ .property = .{ .target = to, .action = .{ .require = false } } },
+                        .diagnostic = transfer.destination,
+                    });
+                    try operations.append(allocator, booleanWrite(to, true));
+                }
+            }
+            if (transfer.carrier != .storage) {
+                const token = if (transfer.carrier == .token) transfer.carrier.token else try source.custody();
+                try operations.append(allocator, .{
+                    .operation = .{ .property = .{ .target = try destination.custody(), .source = token, .action = .move_linear } },
                     .diagnostic = transfer.destination,
                 });
             }
@@ -4281,137 +4313,335 @@ pub const FunctionEffects = struct {
             });
         }
 
-        fn evaluateOwner(
-            self: *Publisher,
+        // Evaluate against the current flow node and a fixed layout. All
+        // consumers emit ordered instructions and use the same site IDs.
+        const Evaluation = struct {
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
-            update: ValueWrite,
             inputs: []const Graph.GlobalBindingId,
             boundary: []const Port,
             snapshots: *const Snapshots,
             locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
             ports: []const Property,
             sites: *Sites,
-            operations: *std.ArrayList(effect_instruction.Instruction),
-        ) !void {
-            const root = update.operand;
-            if (graph.node(root).content == .move_value) {
-                var path: std.ArrayList(Projection) = .empty;
-                defer path.deinit(allocator);
-                const buffer: ProjectionBuffer = .{ .allocator = allocator, .reverse = &path };
-                const storage = try StorageOperand.resolvePlace(graph, graph.node(root).content.move_value, buffer);
-                const place = try Place.resolve(graph, boundary, snapshots, storage, buffer);
-                if (place.binding == update.binding) return error.UnsupportedBody;
-                const carrier = try place.requireConsumption(allocator, graph, boundary, snapshots.aggregate_ports, root, .move, sites, operations);
-                const contents = if (place.through() or !Property.isLexicalRegion(carrier[0].region)) boundary else snapshots.aggregate_ports;
-                const custody = if (place.member().len == 0) whole: {
-                    try vacate(allocator, operations, carrier[1]);
-                    break :whole carrier[0];
-                } else field: {
-                    try place.requireIndependent(graph);
-                    const field = findValuePort(contents, place.binding, place.path, .value_custody) orelse return error.UnsupportedProjection;
-                    try operations.append(allocator, renewField(field.property.region));
-                    break :field field.property;
-                };
-                return update.moveFrom(allocator, snapshots.aggregate_ports, place.contents(contents), .{ .token = custody }, root, sites, operations);
-            }
 
-            // Nested moves and calls have already captured their values in
-            // evaluation order. Consume each capture before assembling the
-            // result without visiting the original place a second time.
-            var pending: std.ArrayList(Site) = .empty;
-            defer pending.deinit(allocator);
-            try pending.append(allocator, root);
-            while (pending.pop()) |value| {
-                const child = graph.node(value);
-                const ty = child.ty orelse return error.UnsupportedBody;
-                if (value_shape.containsCustody(graph, ty)) {
-                    if (snapshots.evaluated(value)) |temporary| {
-                        const occupied = temporary.leaf(&.{}, .value_occupied) orelse return error.UnsupportedBody;
-                        try appendAccessCheck(allocator, sites, operations, value, DiagnosticSite.move_occupancy_step, booleanCheck(occupied.region, occupied.kind));
-                        try vacate(allocator, operations, occupied);
-                        continue;
-                    }
-                    if (child.content == .choice_literal) {
-                        if (value != root) return error.UnsupportedBody;
-                        if (child.content.choice_literal.payload) |payload| try pending.append(allocator, payload);
-                        continue;
-                    }
-                    if (ownerRecordLiteral(graph, ty, value)) {
-                        const fields = child.content.struct_value_literal.fields;
-                        var remaining = fields.len;
-                        while (remaining != 0) {
-                            remaining -= 1;
-                            try pending.append(allocator, graph.value_fields.items[fields.start + remaining].value);
-                        }
-                        continue;
-                    }
-                    return error.UnsupportedBody;
+            fn initializeOwner(ev: *const Evaluation, update: ValueWrite, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+                const root = update.operand;
+                if (ev.graph.node(root).content == .move_value) {
+                    var path: std.ArrayList(Projection) = .empty;
+                    defer path.deinit(ev.allocator);
+                    const buffer: ProjectionBuffer = .{ .allocator = ev.allocator, .reverse = &path };
+                    const storage = try StorageOperand.resolvePlace(ev.graph, ev.graph.node(root).content.move_value, buffer);
+                    const place = try Place.resolve(ev.graph, ev.boundary, ev.snapshots, storage, buffer);
+                    if (place.binding == update.binding) return error.UnsupportedBody;
+                    const carrier = try place.requireConsumption(ev.allocator, ev.graph, ev.boundary, ev.snapshots.aggregate_ports, root, .move, ev.sites, operations);
+                    const contents = if (place.through() or !Property.isLexicalRegion(carrier[0].region)) ev.boundary else ev.snapshots.aggregate_ports;
+                    const custody = if (place.member().len == 0) whole: {
+                        try vacate(ev.allocator, operations, carrier[1]);
+                        break :whole carrier[0];
+                    } else field: {
+                        try place.requireIndependent(ev.graph);
+                        const field = findValuePort(contents, place.binding, place.path, .value_custody) orelse return error.UnsupportedProjection;
+                        try operations.append(ev.allocator, renewField(field.property.region));
+                        break :field field.property;
+                    };
+                    return update.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, place.contents(contents), .{ .token = custody }, root, ev.sites, operations);
                 }
-                try self.lowerArgument(allocator, graph, value, inputs, boundary, snapshots, locals, ports, sites, operations);
-            }
-            try update.transfer(allocator, graph, boundary, snapshots, root, sites, operations);
-        }
 
-        fn lowerArgument(
-            self: *Publisher,
-            allocator: std.mem.Allocator,
-            graph: *const Graph.GlobalSemanticGraph,
-            expression: Site,
-            inputs: []const Graph.GlobalBindingId,
-            boundary: []const Port,
-            snapshots: *const Snapshots,
-            locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
-            ports: []const Property,
-            sites: *Sites,
-            reads: *std.ArrayList(effect_instruction.Instruction),
-        ) anyerror!void {
-            if (snapshots.evaluated(expression) != null) return;
-            const operand = graph.node(expression);
-            const ty = operand.ty orelse return error.UnsupportedBody;
-            if (operand.content == .move_value and value_shape.transport(graph, ty).copiesObservations()) {
-                try accessValue(allocator, graph, boundary, snapshots, operand.content.move_value, .take, sites, reads);
-                return;
+                // Walk written fields in evaluation order. The first captured
+                // value supplies a whole subtree. Never reopen its initializer.
+                if (update.layout) |layout| return ev.assemble(OperandPort.view(layout, root, &.{}), root, operations);
+                return ev.assemble(Port.view(ev.snapshots.aggregate_ports, update.binding orelse return error.InvalidInterface, &.{}), root, operations);
             }
-            const fact = valueFact(graph, ty);
-            if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal))
-                return self.requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads);
-            switch (operand.content) {
-                .binding_use => try accessValue(allocator, graph, boundary, snapshots, expression, .read, sites, reads),
-                .bool_literal, .int_literal, .float_literal, .char_literal => {},
-                .address_of => {
-                    const reference = try resolveStoredObservation(graph, allocator, boundary, snapshots, expression, &.{}, .unavailable) orelse return error.UnsupportedStorageEstablishment;
-                    try requireObservationAccess(allocator, reference, expression, .address, sites, reads);
-                },
-                .dereference, .struct_field_access => {
-                    if (!value_shape.Value.fromType(graph, ty).observesStorage()) {
-                        const base = graph.node(try peelFields(graph, expression, null));
-                        if ((base.content != .binding_use and base.content != .dereference) or
-                            !value_shape.transport(graph, base.ty orelse return error.UnsupportedBody).copiesObservations() or !value_shape.transport(graph, ty).copiesObservations())
-                            return error.UnsupportedBody;
-                        // Loading the envelope checks its place. Only selecting
-                        // an active payload can demand the stored observation.
-                        return accessValue(allocator, graph, boundary, snapshots, expression, .read, sites, reads);
+
+            // Establish the discriminant without publishing a value. Even
+            // an inactive payload cannot hide an outstanding obligation.
+            fn selectVariant(ev: *const Evaluation, destination: anytype, tag: u32, site: Site, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+                for (destination.layout) |leaf| {
+                    const path = destination.member(leaf) orelse continue;
+                    const target = leaf.property;
+                    switch (target.kind) {
+                        .variant_tag => if (path.len != 0)
+                            try operations.append(ev.allocator, booleanWrite(target, path.len == 1 and path[0].variant == tag)),
+                        .local_control => if (path.len == 0) try operations.append(ev.allocator, booleanWrite(target, tag != 0)),
+                        .reference_origin => try clearObservation(ev.allocator, target.region, operations),
+                        .custody, .value_custody, .acquisition_receipt, .execution_receipt => try appendAccessCheck(ev.allocator, ev.sites, operations, site, DiagnosticSite.result_vacancy_step, .{ .target = target, .action = .{ .require_available = false } }),
+                        else => {},
                     }
-                    _ = try resolveReadReference(graph, allocator, boundary, snapshots, expression, sites, reads);
-                },
-                .choice_literal => |literal| {
-                    if (value_shape.containsCustody(graph, ty)) return error.UnsupportedBody;
-                    if (literal.payload) |payload| try self.lowerArgument(allocator, graph, payload, inputs, boundary, snapshots, locals, ports, sites, reads);
-                },
-                .struct_value_literal => |record| {
-                    const fields = value_shape.describe(graph, ty).literalFields() orelse return error.UnsupportedBody;
-                    if (fields.len != record.fields.len or
-                        value_shape.containsCustody(graph, ty))
-                        return error.UnsupportedBody;
-                    for (graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
-                        try self.lowerArgument(allocator, graph, field.value, inputs, boundary, snapshots, locals, ports, sites, reads);
-                },
-                // A computed scalar passed as data needs its operand checks.
-                // Its truth value only matters when it controls a branch.
-                else => try self.requirePlainValue(allocator, graph, expression, inputs, boundary, snapshots, locals, ports, sites, reads),
+                }
             }
-        }
+
+            fn assemble(ev: *const Evaluation, target: anytype, value: Site, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+                const graph = ev.graph;
+                const types = @import("../global/types.zig");
+                const node = graph.node(value);
+                const ty = node.ty orelse return error.UnsupportedBody;
+                if (!value_shape.containsCustody(graph, ty)) {
+                    try ev.readArgument(value, operations);
+                    return transferValue(ev.allocator, graph, ev.boundary, ev.snapshots, target, value, .value, ev.sites, operations);
+                }
+                if (ev.snapshots.evaluated(value)) |temporary| {
+                    const from = OperandPort.view(temporary.layout, value, &.{});
+                    return moveValue(ev.allocator, from, target, .{
+                        .source = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.move_occupancy_step),
+                        .destination = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.cleanup_retirement_step),
+                        .carrier = .value,
+                    }, operations);
+                }
+                if (node.content == .choice_literal) {
+                    const tag = try literalVariant(graph, value);
+                    try ev.selectVariant(target, tag, value, operations);
+                    if (node.content.choice_literal.payload) |payload| {
+                        try ev.assemble(target.child(.{ .variant = tag }) orelse return error.InvalidInterface, payload, operations);
+                        if (value_shape.containsCustody(graph, graph.node(payload).ty orelse return error.UnsupportedBody)) return;
+                    }
+                    if (!types.hasDestructor(graph, ty)) return;
+                } else {
+                    if (!ownerRecordLiteral(graph, ty, value) or types.receiptKind(graph, ty) == .execution) return error.UnsupportedBody;
+                    const literal = node.content.struct_value_literal;
+                    for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len], 0..) |field, pos| {
+                        const name = graph.text(field.name);
+                        const index: u32 = if (pos < literal.dispatch_prefix_positional_count or name.len == 0) @intCast(pos) else (types.findField(graph, ty, name) orelse return error.InvalidInterface).index;
+                        if (target.child(.{ .field = index })) |child| {
+                            try ev.assemble(child, field.value, operations);
+                        } else {
+                            if (value_shape.containsCustody(graph, graph.node(field.value).ty orelse return error.UnsupportedBody)) return error.UnsupportedProjection;
+                            try ev.readArgument(field.value, operations);
+                        }
+                    }
+                }
+                try appendAccessCheck(ev.allocator, ev.sites, operations, value, DiagnosticSite.result_vacancy_step, .{
+                    .target = try target.custody(),
+                    .action = .acquire_custody,
+                });
+            }
+
+            fn readArgument(ev: *const Evaluation, expression: Site, reads: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+                if (ev.snapshots.evaluated(expression) != null) return;
+                const operand = ev.graph.node(expression);
+                const ty = operand.ty orelse return error.UnsupportedBody;
+                if (operand.content == .move_value and value_shape.transport(ev.graph, ty).copiesObservations()) {
+                    try accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, operand.content.move_value, .take, ev.sites, reads);
+                    return;
+                }
+                const fact = valueFact(ev.graph, ty);
+                if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal))
+                    return ev.readPlain(expression, reads);
+                switch (operand.content) {
+                    .binding_use => try accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, expression, .read, ev.sites, reads),
+                    .bool_literal, .int_literal, .float_literal, .char_literal => {},
+                    .address_of => {
+                        const reference = try resolveStoredObservation(ev.graph, ev.allocator, ev.boundary, ev.snapshots, expression, &.{}, .unavailable) orelse return error.UnsupportedStorageEstablishment;
+                        try requireObservationAccess(ev.allocator, reference, expression, .address, ev.sites, reads);
+                    },
+                    .dereference, .struct_field_access => {
+                        if (!value_shape.Value.fromType(ev.graph, ty).observesStorage()) {
+                            const base = ev.graph.node(try peelFields(ev.graph, expression, null));
+                            if ((base.content != .binding_use and base.content != .dereference) or
+                                !value_shape.transport(ev.graph, base.ty orelse return error.UnsupportedBody).copiesObservations() or !value_shape.transport(ev.graph, ty).copiesObservations())
+                                return error.UnsupportedBody;
+                            // Loading the envelope checks its place. Only selecting
+                            // an active payload can demand the stored observation.
+                            return accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, expression, .read, ev.sites, reads);
+                        }
+                        _ = try resolveReadReference(ev.graph, ev.allocator, ev.boundary, ev.snapshots, expression, ev.sites, reads);
+                    },
+                    .choice_literal => |literal| {
+                        if (value_shape.containsCustody(ev.graph, ty)) return error.UnsupportedBody;
+                        if (literal.payload) |payload| try ev.readArgument(payload, reads);
+                    },
+                    .struct_value_literal => |record| {
+                        const fields = value_shape.describe(ev.graph, ty).literalFields() orelse return error.UnsupportedBody;
+                        if (fields.len != record.fields.len or
+                            value_shape.containsCustody(ev.graph, ty))
+                            return error.UnsupportedBody;
+                        for (ev.graph.value_fields.items[record.fields.start..][0..record.fields.len]) |field|
+                            try ev.readArgument(field.value, reads);
+                    },
+                    // A computed scalar passed as data needs its operand checks.
+                    // Its truth value only matters when it controls a branch.
+                    else => try ev.readPlain(expression, reads),
+                }
+            }
+
+            fn readPlain(ev: *const Evaluation, root: Site, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+                var pending: std.ArrayList(Site) = .empty;
+                defer pending.deinit(ev.allocator);
+                try pending.append(ev.allocator, root);
+                while (pending.pop()) |site| {
+                    if (ev.snapshots.evaluated(site) != null) continue;
+                    const node = ev.graph.node(site);
+                    const ty = node.ty orelse return error.UnsupportedBody;
+                    if (valueFact(ev.graph, ty) == null) return error.UnsupportedBody;
+                    switch (node.content) {
+                        .int_literal, .float_literal, .bool_literal, .char_literal, .function_address => {},
+                        .move_value => |source| {
+                            if (ev.graph.node(source).content == .struct_field_access) {
+                                try accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, source, .take, ev.sites, operations);
+                                continue;
+                            }
+                            const place = try Place.moved(ev.graph, ev.snapshots, site);
+                            if (place.via != null) return error.UnsupportedBody;
+                            const binding = place.binding;
+                            const coordinate = ev.locals.get(binding) orelse return error.UnsupportedBody;
+                            const occupied = ev.ports[coordinate];
+                            // Only an initialization bit can be consumed here.
+                            // Addressed storage and linear leaves need their own transfer.
+                            if (occupied.kind != .local_control or valueFact(ev.graph, ty) != .initialization)
+                                return error.UnsupportedBody;
+                            for (ev.snapshots.aggregate_ports) |leaf| if (leaf.binding == binding and leaf.property.kind.requiresDisposition())
+                                return error.UnsupportedAcquisition;
+                            _ = try accessPartition(ev.allocator, ev.graph, ev.snapshots, binding, &.{}, site, .take, ev.sites, operations);
+                            try appendAccessCheck(ev.allocator, ev.sites, operations, site, DiagnosticSite.move_occupancy_step, booleanCheck(occupied.region, occupied.kind));
+                            try operations.append(ev.allocator, booleanWrite(occupied, false));
+                        },
+                        .binding_use => |binding| {
+                            _ = try accessPartition(ev.allocator, ev.graph, ev.snapshots, binding, &.{}, site, .read, ev.sites, operations);
+                            if (!ev.locals.contains(binding) and std.mem.indexOfScalar(Graph.GlobalBindingId, ev.inputs, binding) != null) continue;
+                            const coordinate = ev.locals.get(binding) orelse {
+                                if (staticScalar(ev.graph, binding)) {
+                                    if (ev.graph.binding(binding).mutability == .variable)
+                                        try requireModuleAccess(ev.allocator, operations, ev.sites, site, binding, false);
+                                    continue;
+                                }
+                                return error.UnsupportedBody;
+                            };
+                            // Boolean slots retain their actual value. Their
+                            // initialization requires a separate fact.
+                            if (valueFact(ev.graph, ty) != .initialization) return error.UnsupportedBody;
+                            if (ev.ports[coordinate].kind == .occupancy)
+                                try requireLocalGrant(ev.allocator, ev.sites, operations, site, ev.snapshots, ev.ports[coordinate].region, .read);
+                            try appendAccessCheck(ev.allocator, ev.sites, operations, site, DiagnosticSite.read_occupancy_step, .{
+                                .target = ev.ports[coordinate],
+                                .action = .{ .require = true },
+                            });
+                        },
+                        .dereference => |read| try requireStorageAccess(ev.allocator, ev.graph, ev.boundary, ev.snapshots, read.pointer, site, .read, ev.sites, operations),
+                        .array_index => |access| {
+                            // This summary represents whole-array initialization.
+                            // Bounds are checked by the native array operation.
+                            if (!value_shape.isPlainValue(ev.graph, access.array_type)) return error.UnsupportedBody;
+                            try pending.appendSlice(ev.allocator, &.{ access.index, access.array_ptr });
+                        },
+                        .function_call => |call| {
+                            if (call.callee_value != null) return error.UnsupportedBody;
+                            const callee = ev.graph.function(call.callee);
+                            // This primitive is lowered to immutable type
+                            // geometry by both backends. It cannot reach storage.
+                            if (callee.safety_primitive == .allocation_metadata_layout) {
+                                if (callee.input.len != 0 or callee.output.len != 1) return error.InvalidInterface;
+                                _ = try selectedCallArguments(ev.graph, call.input, callee.input);
+                                continue;
+                            }
+                            if (callee.output.len == 0) return error.UnsupportedBody;
+                            switch (callee.safety_primitive) {
+                                .prepare_storage_metadata => {
+                                    const arguments = try selectedCallArguments(ev.graph, call.input, callee.input);
+                                    for (arguments) |argument|
+                                        try ev.readArgument(argument.value, operations);
+                                    // Plain elements have no companion state. Otherwise
+                                    // preparation writes the reserved prefix without
+                                    // reading or initializing any payload slot.
+                                    const element = try @import("../global/types.zig").storageParticipant(ev.graph, call.callee);
+                                    if (value_shape.isPlainValue(ev.graph, element)) continue;
+                                    const accesses = @import("../primitives/registry.zig").memoryAccesses(callee.safety_primitive) orelse return error.UnsupportedBody;
+                                    const formals = ev.graph.fields.items[callee.input.start..][0..callee.input.len];
+                                    for (accesses) |access| {
+                                        if (!access.backing or access.mode != .write or access.target.storage_domain != null) return error.UnsupportedBody;
+                                        const argument = try primitiveArgument(ev.graph, formals, arguments, access.target.input_index);
+                                        const address = try resolveReference(ev.graph, ev.allocator, ev.boundary, ev.snapshots, argument, access.target.projections);
+                                        try validateBacking(ev.snapshots.checked_inputs.items, ev.allocator, ev.allocator, address, site, ev.sites, operations);
+                                        try requireObservationAccess(ev.allocator, address, site, .backing_write, ev.sites, operations);
+                                    }
+                                    continue;
+                                },
+                                else => return error.UnsupportedBody,
+                            }
+                        },
+                        .binary_operation => |binary| try pending.appendSlice(ev.allocator, &.{ binary.right, binary.left }),
+                        .comparison => |compare| try pending.appendSlice(ev.allocator, &.{ compare.right, compare.left }),
+                        .struct_field_access => |field| {
+                            // A field read only needs its own path to be intact.
+                            var path: std.ArrayList(Projection) = .empty;
+                            defer path.deinit(ev.allocator);
+                            const storage = try StorageOperand.resolvePlace(ev.graph, site, .{ .allocator = ev.allocator, .reverse = &path });
+                            if (storage == .indirect) {
+                                try requireStorageAccess(ev.allocator, ev.graph, ev.boundary, ev.snapshots, storage.indirect, site, .read, ev.sites, operations);
+                                continue;
+                            }
+                            const base = ev.graph.node(storage.direct).content;
+                            std.mem.reverse(Projection, path.items);
+                            if (base == .binding_use) {
+                                if (try accessPartition(ev.allocator, ev.graph, ev.snapshots, base.binding_use, path.items, site, .read, ev.sites, operations)) {
+                                    const coordinate = ev.locals.get(base.binding_use) orelse return error.UnsupportedProjection;
+                                    try readPosition(ev.allocator, ev.ports[coordinate], site, ev.sites, operations);
+                                    continue;
+                                }
+                                if (plainOccupancy(ev.snapshots.aggregate_ports, base.binding_use, path.items)) |occupied| {
+                                    try readPosition(ev.allocator, occupied, site, ev.sites, operations);
+                                    continue;
+                                }
+                            }
+                            switch (base) {
+                                .binding_use => |binding| {
+                                    if (ownerRegion(ev.boundary, ev.snapshots.aggregate_ports, binding)) |region| {
+                                        try requireOwner(ev.allocator, ev.graph, ev.boundary, ev.snapshots.aggregate_ports, binding, region, path.items, site, .read, ev.sites, operations);
+                                    } else if (std.mem.indexOfScalar(Graph.GlobalBindingId, ev.inputs, binding) == null) {
+                                        try pending.append(ev.allocator, field.value);
+                                    } else if (value_shape.containsCustody(ev.graph, ev.graph.binding(binding).ty)) {
+                                        return error.UnsupportedBody;
+                                    }
+                                },
+                                else => try pending.append(ev.allocator, field.value),
+                            }
+                        },
+                        .array_literal => |array| {
+                            if (array.elements.len != array.length) return error.UnsupportedBody;
+                            const elements = ev.graph.node_refs.items[array.elements.start..][0..array.elements.len];
+                            var remaining = elements.len;
+                            while (remaining != 0) {
+                                remaining -= 1;
+                                try pending.append(ev.allocator, elements[remaining]);
+                            }
+                        },
+                        .struct_value_literal => |record| {
+                            const fields = value_shape.describe(ev.graph, ty).literalFields() orelse return error.UnsupportedBody;
+                            // Lexical candidates are resolved by sema. The
+                            // runtime record evaluates only its completed fields.
+                            if (record.fields.len != fields.len) return error.UnsupportedBody;
+                            const values = ev.graph.value_fields.items[record.fields.start..][0..record.fields.len];
+                            // The pending list is LIFO. Evaluate fields in the
+                            // order in which the Semantic Graph stores them.
+                            var remaining = values.len;
+                            while (remaining != 0) {
+                                remaining -= 1;
+                                try pending.append(ev.allocator, values[remaining].value);
+                            }
+                        },
+                        .choice_payload_access => |access| {
+                            const envelope = ev.graph.node(access.value);
+                            const ty_id = envelope.ty orelse return error.UnsupportedBody;
+                            if (envelope.content != .binding_use or valueFact(ev.graph, ty_id) != .choice_tag)
+                                return error.UnsupportedBody;
+                            const binding = envelope.content.binding_use;
+                            try accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, access.value, .read, ev.sites, operations);
+                            const property: Property = if (ev.locals.get(binding)) |coordinate|
+                                ev.ports[coordinate]
+                            else if (std.mem.indexOfScalar(Graph.GlobalBindingId, ev.inputs, binding)) |ordinal|
+                                .{ .region = @intCast(ordinal), .kind = .control }
+                            else
+                                return error.UnsupportedBody;
+                            try appendAccessCheck(ev.allocator, ev.sites, operations, site, DiagnosticSite.choice_payload_step, .{
+                                .target = property,
+                                .action = .{ .require = try choiceTag(ev.graph, ty_id, access.variant) },
+                            });
+                        },
+                        .choice_literal => |choice| if (choice.payload) |payload| try pending.append(ev.allocator, payload),
+                        else => return error.UnsupportedBody,
+                    }
+                }
+            }
+        };
 
         fn clearObservation(allocator: std.mem.Allocator, region: u32, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             for (referencePorts(region)) |property|
@@ -5024,11 +5254,8 @@ pub const FunctionEffects = struct {
         // A match extracts a subtree.
         const TransferProjection = union(enum) {
             pointee,
-            subtree: []const Projection,
+            value,
             source: []const Projection,
-            // Only the discriminant has a value. No payload leaf
-            // originates from the expression being tested.
-            plain_variant: u32,
         };
 
         fn transferValue(
@@ -5037,36 +5264,26 @@ pub const FunctionEffects = struct {
             boundary: []const Port,
             snapshots: *const Snapshots,
             destination: anytype,
-            binding: @TypeOf(destination[0].binding),
             root: Site,
             route: TransferProjection,
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             const prefix: []const Projection = if (route == .source) route.source else &.{};
-            const ty = if (@TypeOf(binding) == Site) graph.node(binding).ty orelse return error.UnsupportedBody else graph.binding(binding).ty;
             var path: std.ArrayList(Projection) = .empty;
             defer path.deinit(allocator);
             try path.appendSlice(allocator, prefix);
-            for (destination) |leaf| {
-                if (leaf.binding != binding) continue;
-                const member = if (route == .subtree) relative: {
-                    break :relative leaf.relativeTo(route.subtree) orelse continue;
-                } else if (route == .pointee) member: {
-                    if (!leaf.stored_observation) continue;
-                    if (leaf.projections.len == 0 or leaf.projections[0] != .dereference) return error.UnsupportedProjection;
-                    break :member leaf.projections[1..];
-                } else leaf.projections;
+            for (destination.layout) |leaf| {
+                const member = destination.member(leaf) orelse continue;
+                if (route == .pointee and !leaf.stored_observation) continue;
+                if (leaf.property.kind == .variant_tag and member.len == 0) continue;
                 const target = leaf.property;
                 switch (target.kind) {
                     // Evaluation has checked the source once. Commit each
                     // destination leaf without evaluating its initializer again.
                     .value_occupied, .local_control => {
-                        if (route == .plain_variant) {
-                            const bit = if (target.kind == .local_control) route.plain_variant != 0 else true;
-                            try operations.append(allocator, booleanWrite(target, bit));
-                        } else if (route == .subtree and leaf.projections.len != 0 and
-                            (target.kind == .local_control or route.subtree.len == 0))
+                        if (route == .value and leaf.projections.len != 0 and
+                            (target.kind == .local_control or destination.prefix.len == 0))
                             try operations.append(allocator, booleanWrite(target, true));
                         continue;
                     },
@@ -5076,40 +5293,24 @@ pub const FunctionEffects = struct {
                 path.shrinkRetainingCapacity(prefix.len);
                 try path.appendSlice(allocator, member);
                 if (target.kind == .variant_tag) {
-                    const tag: ValueSource.Tag = if (route == .plain_variant)
-                        .{ .literal = member.len == 1 and member[0].variant == route.plain_variant }
-                    else
-                        try ValueSource.tag(graph, allocator, boundary, snapshots, root, path.items);
+                    const tag = try ValueSource.tag(graph, allocator, boundary, snapshots, root, path.items);
                     try operations.append(allocator, switch (tag) {
                         .literal => |active| booleanWrite(target, active),
                         .port => |property| .{ .operation = .{ .property = .{ .target = target, .source = property, .action = .copy } } },
                     });
                     continue;
                 }
-                var source = if (route == .plain_variant) null else try ValueSource.project(graph, snapshots, root, path.items);
-                if (route != .plain_variant and target.kind.isCustody() and path.items.len == 0 and snapshots.evaluated(root) == null and graph.node(root).content == .choice_literal) {
-                    // A choice with its own destructor owns the envelope
-                    // even when the selected payload carries no custody.
-                    if (!@import("../global/types.zig").hasDestructor(graph, ty)) source = null;
-                    if (graph.node(root).content.choice_literal.payload) |payload| {
-                        if (value_shape.containsCustody(graph, graph.node(payload).ty orelse return error.UnsupportedBody))
-                            source = .{ .site = payload, .path = &.{} };
-                    }
-                }
+                const source = try ValueSource.project(graph, snapshots, root, path.items);
                 const node = if (source) |src| graph.node(src.site).content else null;
                 switch (target.kind) {
                     .reference_origin => {
-                        const reference = if (source) |src| try resolveStoredObservation(graph, allocator, boundary, snapshots, src.site, src.path, if (prefix.len != 0 or value_shape.transport(graph, ty).movesOwner()) .checked else .{ .read = .{ .sites = sites, .operations = operations } }) else null;
+                        const reference = if (source) |src| try resolveStoredObservation(graph, allocator, boundary, snapshots, src.site, src.path, if (prefix.len != 0) .checked else .{ .read = .{ .sites = sites, .operations = operations } }) else null;
                         if (reference) |ref| try transportObservation(allocator, target.region, ref, root, sites, operations) else try clearObservation(allocator, target.region, operations);
                     },
                     .custody, .value_custody => {
-                        if (node != null and (node.? == .move_value or node.? == .binding_use or snapshots.evaluated(source.?.site) != null)) {
-                            const origin = try source.?.property(allocator, graph, boundary, snapshots, target.kind);
-                            try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .source = origin, .action = .move_linear });
-                        } else try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.result_vacancy_step, .{
-                            .target = target,
-                            .action = if (source == null) .{ .require_available = false } else .acquire_custody,
-                        });
+                        if (route != .source) return error.UnsupportedProjection;
+                        const origin = try (source orelse return error.UnsupportedProjection).property(allocator, graph, boundary, snapshots, target.kind);
+                        try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .source = origin, .action = .move_linear });
                     },
                     .acquisition_receipt, .execution_receipt => {
                         const receipt: ?Property = if (source) |src| receipt: {
@@ -5142,196 +5343,6 @@ pub const FunctionEffects = struct {
             if (projection.field >= fields.len or literal.fields.len != fields.len) return error.UnsupportedBody;
             const name = graph.fields.items[fields.start + projection.field].name;
             return @import("../global/record_literals.zig").suppliedField(graph, literal, projection.field, graph.text(name)) orelse error.UnsupportedBody;
-        }
-
-        fn requirePlainValue(
-            self: *Publisher,
-            allocator: std.mem.Allocator,
-            graph: *const Graph.GlobalSemanticGraph,
-            root: Site,
-            inputs: []const Graph.GlobalBindingId,
-            boundary: []const Port,
-            snapshots: *const Snapshots,
-            locals: *const std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32),
-            ports: []const Property,
-            sites: *Sites,
-            operations: *std.ArrayList(effect_instruction.Instruction),
-        ) !void {
-            var pending: std.ArrayList(Site) = .empty;
-            defer pending.deinit(allocator);
-            try pending.append(allocator, root);
-            while (pending.pop()) |site| {
-                if (snapshots.evaluated(site) != null) continue;
-                const node = graph.node(site);
-                const ty = node.ty orelse return error.UnsupportedBody;
-                if (valueFact(graph, ty) == null) return error.UnsupportedBody;
-                switch (node.content) {
-                    .int_literal, .float_literal, .bool_literal, .char_literal, .function_address => {},
-                    .move_value => |source| {
-                        if (graph.node(source).content == .struct_field_access) {
-                            try accessValue(allocator, graph, boundary, snapshots, source, .take, sites, operations);
-                            continue;
-                        }
-                        const place = try Place.moved(graph, snapshots, site);
-                        if (place.via != null) return error.UnsupportedBody;
-                        const binding = place.binding;
-                        const coordinate = locals.get(binding) orelse return error.UnsupportedBody;
-                        const occupied = ports[coordinate];
-                        // Only an initialization bit can be consumed here.
-                        // Addressed storage and linear leaves need their own transfer.
-                        if (occupied.kind != .local_control or valueFact(graph, ty) != .initialization)
-                            return error.UnsupportedBody;
-                        for (snapshots.aggregate_ports) |leaf| if (leaf.binding == binding and leaf.property.kind.requiresDisposition())
-                            return error.UnsupportedAcquisition;
-                        _ = try accessPartition(allocator, graph, snapshots, binding, &.{}, site, .take, sites, operations);
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.move_occupancy_step, booleanCheck(occupied.region, occupied.kind));
-                        try operations.append(allocator, booleanWrite(occupied, false));
-                    },
-                    .binding_use => |binding| {
-                        _ = try accessPartition(allocator, graph, snapshots, binding, &.{}, site, .read, sites, operations);
-                        if (!locals.contains(binding) and std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) != null) continue;
-                        const coordinate = locals.get(binding) orelse {
-                            if (staticScalar(graph, binding)) {
-                                if (graph.binding(binding).mutability == .variable)
-                                    try requireModuleAccess(allocator, operations, sites, site, binding, false);
-                                continue;
-                            }
-                            return error.UnsupportedBody;
-                        };
-                        // Boolean slots retain their actual value. Their
-                        // initialization requires a separate fact.
-                        if (valueFact(graph, ty) != .initialization) return error.UnsupportedBody;
-                        if (ports[coordinate].kind == .occupancy)
-                            try requireLocalGrant(allocator, sites, operations, site, snapshots, ports[coordinate].region, .read);
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.read_occupancy_step, .{
-                            .target = ports[coordinate],
-                            .action = .{ .require = true },
-                        });
-                    },
-                    .dereference => |read| try requireStorageAccess(allocator, graph, boundary, snapshots, read.pointer, site, .read, sites, operations),
-                    .array_index => |access| {
-                        // This summary represents whole-array initialization.
-                        // Bounds are checked by the native array operation.
-                        if (!value_shape.isPlainValue(graph, access.array_type)) return error.UnsupportedBody;
-                        try pending.appendSlice(allocator, &.{ access.index, access.array_ptr });
-                    },
-                    .function_call => |call| {
-                        if (call.callee_value != null) return error.UnsupportedBody;
-                        const callee = graph.function(call.callee);
-                        // This primitive is lowered to immutable type
-                        // geometry by both backends. It cannot reach storage.
-                        if (callee.safety_primitive == .allocation_metadata_layout) {
-                            if (callee.input.len != 0 or callee.output.len != 1) return error.InvalidInterface;
-                            _ = try selectedCallArguments(graph, call.input, callee.input);
-                            continue;
-                        }
-                        if (callee.output.len == 0) return error.UnsupportedBody;
-                        switch (callee.safety_primitive) {
-                            .prepare_storage_metadata => {
-                                const arguments = try selectedCallArguments(graph, call.input, callee.input);
-                                for (arguments) |argument|
-                                    try self.lowerArgument(allocator, graph, argument.value, inputs, boundary, snapshots, locals, ports, sites, operations);
-                                // Plain elements have no companion state. Otherwise
-                                // preparation writes the reserved prefix without
-                                // reading or initializing any payload slot.
-                                const element = try @import("../global/types.zig").storageParticipant(graph, call.callee);
-                                if (value_shape.isPlainValue(graph, element)) continue;
-                                const accesses = @import("../primitives/registry.zig").memoryAccesses(callee.safety_primitive) orelse return error.UnsupportedBody;
-                                const formals = graph.fields.items[callee.input.start..][0..callee.input.len];
-                                for (accesses) |access| {
-                                    if (!access.backing or access.mode != .write or access.target.storage_domain != null) return error.UnsupportedBody;
-                                    const argument = try primitiveArgument(graph, formals, arguments, access.target.input_index);
-                                    const address = try resolveReference(graph, allocator, boundary, snapshots, argument, access.target.projections);
-                                    try validateBacking(snapshots.checked_inputs.items, allocator, allocator, address, site, sites, operations);
-                                    try requireObservationAccess(allocator, address, site, .backing_write, sites, operations);
-                                }
-                                continue;
-                            },
-                            else => return error.UnsupportedBody,
-                        }
-                    },
-                    .binary_operation => |binary| try pending.appendSlice(allocator, &.{ binary.right, binary.left }),
-                    .comparison => |compare| try pending.appendSlice(allocator, &.{ compare.right, compare.left }),
-                    .struct_field_access => |field| {
-                        // A field read only needs its own path to be intact.
-                        var path: std.ArrayList(Projection) = .empty;
-                        defer path.deinit(allocator);
-                        const storage = try StorageOperand.resolvePlace(graph, site, .{ .allocator = allocator, .reverse = &path });
-                        if (storage == .indirect) {
-                            try requireStorageAccess(allocator, graph, boundary, snapshots, storage.indirect, site, .read, sites, operations);
-                            continue;
-                        }
-                        const base = graph.node(storage.direct).content;
-                        std.mem.reverse(Projection, path.items);
-                        if (base == .binding_use) {
-                            if (try accessPartition(allocator, graph, snapshots, base.binding_use, path.items, site, .read, sites, operations)) {
-                                const coordinate = locals.get(base.binding_use) orelse return error.UnsupportedProjection;
-                                try readPosition(allocator, ports[coordinate], site, sites, operations);
-                                continue;
-                            }
-                            if (plainOccupancy(snapshots.aggregate_ports, base.binding_use, path.items)) |occupied| {
-                                try readPosition(allocator, occupied, site, sites, operations);
-                                continue;
-                            }
-                        }
-                        switch (base) {
-                            .binding_use => |binding| {
-                                if (ownerRegion(boundary, snapshots.aggregate_ports, binding)) |region| {
-                                    try requireOwner(allocator, graph, boundary, snapshots.aggregate_ports, binding, region, path.items, site, .read, sites, operations);
-                                } else if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding) == null) {
-                                    try pending.append(allocator, field.value);
-                                } else if (value_shape.containsCustody(graph, graph.binding(binding).ty)) {
-                                    return error.UnsupportedBody;
-                                }
-                            },
-                            else => try pending.append(allocator, field.value),
-                        }
-                    },
-                    .array_literal => |array| {
-                        if (array.elements.len != array.length) return error.UnsupportedBody;
-                        const elements = graph.node_refs.items[array.elements.start..][0..array.elements.len];
-                        var remaining = elements.len;
-                        while (remaining != 0) {
-                            remaining -= 1;
-                            try pending.append(allocator, elements[remaining]);
-                        }
-                    },
-                    .struct_value_literal => |record| {
-                        const fields = value_shape.describe(graph, ty).literalFields() orelse return error.UnsupportedBody;
-                        // Lexical candidates are resolved by sema. The
-                        // runtime record evaluates only its completed fields.
-                        if (record.fields.len != fields.len) return error.UnsupportedBody;
-                        const values = graph.value_fields.items[record.fields.start..][0..record.fields.len];
-                        // The pending list is LIFO. Evaluate fields in the
-                        // order in which the Semantic Graph stores them.
-                        var remaining = values.len;
-                        while (remaining != 0) {
-                            remaining -= 1;
-                            try pending.append(allocator, values[remaining].value);
-                        }
-                    },
-                    .choice_payload_access => |access| {
-                        const envelope = graph.node(access.value);
-                        const ty_id = envelope.ty orelse return error.UnsupportedBody;
-                        if (envelope.content != .binding_use or valueFact(graph, ty_id) != .choice_tag)
-                            return error.UnsupportedBody;
-                        const binding = envelope.content.binding_use;
-                        try accessValue(allocator, graph, boundary, snapshots, access.value, .read, sites, operations);
-                        const property: Property = if (locals.get(binding)) |coordinate|
-                            ports[coordinate]
-                        else if (std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, binding)) |ordinal|
-                            .{ .region = @intCast(ordinal), .kind = .control }
-                        else
-                            return error.UnsupportedBody;
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.choice_payload_step, .{
-                            .target = property,
-                            .action = .{ .require = try choiceTag(graph, ty_id, access.variant) },
-                        });
-                    },
-                    .choice_literal => |choice| if (choice.payload) |payload| try pending.append(allocator, payload),
-                    else => return error.UnsupportedBody,
-                }
-            }
         }
 
         // A private field has its own occupancy. Consuming it leaves
@@ -7023,9 +7034,9 @@ pub const FunctionEffects = struct {
             }
 
             fn transfer(self: ValueWrite, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, source: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-                const route: TransferProjection = .{ .subtree = self.field orelse &.{} };
-                if (self.layout) |layout| return transferValue(allocator, graph, boundary, snapshots, layout, self.operand, source, route, sites, operations);
-                return transferValue(allocator, graph, boundary, snapshots, snapshots.aggregate_ports, self.binding orelse return error.UnsupportedBody, source, route, sites, operations);
+                if (self.layout) |layout| return transferValue(allocator, graph, boundary, snapshots, OperandPort.view(layout, self.operand, &.{}), source, .value, sites, operations);
+                const to = Port.view(snapshots.aggregate_ports, self.binding orelse return error.UnsupportedBody, self.field orelse &.{});
+                return transferValue(allocator, graph, boundary, snapshots, to, source, .value, sites, operations);
             }
         };
 

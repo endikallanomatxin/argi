@@ -8317,3 +8317,64 @@ test "compositional field conditions check the load and both possible successors
         .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "ready { status_code" },
     });
 }
+test "compositional assembly keeps both captures across erasure and payload extraction" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.counter: $&Int32, .weight: Int32)
+        \\implement Deinit#(Item) (
+        \\    .deinit = (.self: $&Item) -> () {
+        \\        self&.counter& = self&.counter& + self&.weight
+        \\    }
+        \\)
+        \\Pair := (.left: Item, .right: Item)
+        \\forward := (.x: Item) -> (.r: Item) { r = ~x }
+        \\pack := (.one: Item, .two: Item) -> (.r: Pair) {
+        \\    r = (.right = forward(~two), .left = forward(~one))
+        \\}
+        \\Relay#(.T: Type): Contract = (
+        \\    .relay: (.self: &T, .item: Pair) -> (.r: Pair) where {
+        \\        transfers(r, item)
+        \\        no_access()
+        \\    }
+        \\)
+        \\Cell := (.number: Int32)
+        \\Other := (.flag: Bool)
+        \\implement Relay#(Cell) (.relay = (.self: &Cell, .item: Pair) -> (.r: Pair) { r = ~item })
+        \\implement Relay#(Other) (.relay = (.self: &Other, .item: Pair) -> (.r: Pair) { r = ~item })
+        \\Attempt: Type = (..ok Pair, ..error)
+        \\issue := (.handle: Virtual#(Relay), .pair: Pair) -> (.r: Attempt) {
+        \\    r = ..ok relay(&handle, ~pair)
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    p :: Int32 = 0
+        \\    q :: Int32 = 0
+        \\    temp :: Int32
+        \\    cell ::= Cell(1)
+        \\    handle ::= Virtual#(Relay)(&cell)
+        \\    other ::= Other(false)
+        \\    second ::= Virtual#(Relay)(&other)
+        \\    a :: Item = (.counter = $&p, .weight = 1)
+        \\    b :: Item = (.counter = $&q, .weight = 10)
+        \\    attempt ::= issue(handle, pack(~a, ~b))
+        \\    match attempt {
+        \\        ..error { abort }
+        \\        ..ok ~batch {
+        \\            selected ::= ~batch.left
+    ;
+    const close = "\n        }\n    }\n";
+    const drop = "\n            deinit(.self = $&selected)";
+    const ok = prefix ++ drop ++ "\n            if p != 1 { abort }\n            if q != 0 { abort }" ++ close ++
+        "    if p != 1 { abort }\n    if q != 10 { abort }\n}";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "erased_pair",
+        .files = &.{.{ .path = "main.rg", .code = ok }},
+    }, .{}));
+    inline for (.{ "\n            relocate($&p, $&temp)" ++ drop, drop ++ "\n            relocate($&q, $&temp)" }, 0..) |retire, index| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("erased_pair_expired_{d}", .{index}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ retire ++ close ++ "}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "self&.counter& =" },
+        });
+    }
+}
