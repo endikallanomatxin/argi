@@ -302,6 +302,16 @@ Keep these comparisons distinct. Exact substitution, contract refinement,
 linear partition and abstract inclusion have different proof obligations.
 They share the same identities, guarded leaves and ordered checks.
 
+A destructor must preserve the borrowed places of its receiver. Prove
+this at publication, when the full output graph is still available.
+A direct change to a protected property cannot be hidden. A property
+that only reflects writes at other places can keep its entry value if
+every hit is the corresponding writer's post-value and the all-miss
+path forwards the entry. Publish one ordinary separation obligation
+per writer. Bind the test to the place even if a read-only parameter
+omits the write grant. Retain the writers, their checks and any earlier
+accesses. This proves a frame for the final state only.
+
 ### Implementation order and deletion criteria
 
 The current publisher has one inference entry, `inferFlow`. A statement

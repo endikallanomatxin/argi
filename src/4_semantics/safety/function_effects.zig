@@ -3304,14 +3304,32 @@ pub const FunctionEffects = struct {
             defer allocator.free(published_ports);
             @memcpy(published_ports[0..input_count], ports.items[0..input_count]);
             for (outputs.items, published_ports[input_count..]) |output, *slot| slot.* = output.property;
-            const framed = try allocator.alloc(bool, boundary.items.len);
+            const framed = try allocator.alloc(EffectSummary.BoundaryOutput, boundary.items.len);
             defer allocator.free(framed);
-            for (boundary.items, framed) |port, *slot|
-                // Only a referent's temporary access snapshot is private.
-                // Replacing a stored reference publishes its snapshot with its origin.
-                slot.* = port.projections.len != 0 and port.property.kind == .generation_snapshot and !port.stored_observation;
-            if (input_count != ports.items.len or std.mem.indexOfScalar(bool, framed, true) != null) {
+            var project = input_count != ports.items.len;
+            for (boundary.items, framed) |port, *slot| {
+                slot.* = .publish;
+                if (port.projections.len == 0) continue;
+                // A referent's temporary access snapshot is private. A
+                // stored reference publishes both its origin and snapshot.
+                if (port.property.kind == .generation_snapshot and !port.stored_observation) {
+                    slot.* = .private_snapshot;
+                } else if (signature.flags.is_deinit and port.projections[0] == .dereference and !port.stored_observation) {
+                    // Destroying the receiver may empty its children or
+                    // retire owned storage. It must frame borrowed referents,
+                    // including conditional aliases of an indirect write.
+                    switch (port.property.kind) {
+                        .value_custody, .value_generation, .execution_receipt => {},
+                        else => if (!try isAddressPort(graph, port)) {
+                            slot.* = .{ .preserve = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step) };
+                        },
+                    }
+                }
+                project = project or slot.* != .publish;
+            }
+            if (project) {
                 const projected = effects.projectBoundary(allocator, published_ports, input_count, framed) catch |err| switch (err) {
+                    error.ObservableInput => return error.UnsupportedCleanup,
                     error.OutstandingAcquisitionReceipt => return error.UnsupportedAcquisition,
                     error.OutstandingExecution => return error.UnsupportedExecution,
                     else => return err,
@@ -3629,7 +3647,7 @@ pub const FunctionEffects = struct {
             if (cleanup.self_field_index != 0 or cleanup.input == null) return null;
             const graph = self.graph;
             const function = graph.function(callee);
-            if (function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
+            if (!function.flags.is_deinit or function.input.len != 1 or function.output.len != 0 or function.safety_primitive != .none) return null;
             const arguments = selectedCallArguments(graph, cleanup.input.?, function.input) catch return null;
             if (arguments.len != 1) return null;
             const prior_failure = self.failure;
@@ -3646,20 +3664,11 @@ pub const FunctionEffects = struct {
             if (effects.len == 1 and effects[0].identity) return publication;
             if (publication.outputs.len != 0) return null;
             const receiver = graph.binding_refs.items[function.input_bindings.start];
-            for (publication.inputs, 0..) |port, ordinal| {
+            for (publication.inputs) |port| {
                 if (port.binding != receiver) return null;
                 if (port.projections.len == 0) {
                     if (port.property.region != 0) return null;
-                    continue;
-                }
-                // Consumption of the receiver grants no right to consume
-                // or replace the referents of its fields.
-                if (port.projections[0] != .dereference) return null;
-                if (port.property.kind == .value_custody or port.property.kind == .value_generation or try isAddressPort(graph, port)) continue;
-                if (port.stored_observation or port.property.kind == .execution_receipt) continue;
-                for (effects) |*effect| {
-                    if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
-                }
+                } else if (port.projections[0] != .dereference) return null;
             }
             return publication;
         }
