@@ -87,6 +87,6 @@ _recover_task_output_evidence := #(.T: Type, .Receipt: Type) (.value: T, .receip
 
 -- The native output slot remains identifiable if submission reports an error
 -- and no TaskReceipt is returned.
-_bind_task_output := (.slot: UIntNative, .receipt: &_ExecutionReceipt) -> (.result: UIntNative) {
+_bind_task_output := (.slot: UIntNative, .receipt: &_ExecutionOffer) -> (.result: UIntNative) {
     result = slot
 }

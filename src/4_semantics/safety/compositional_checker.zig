@@ -126,6 +126,11 @@ pub const Checker = struct {
                 self.graph.node(site).source
             else
                 self.graph.declaration(failed.declaration).source;
+            if (err == error.PartialWitnessUpdate) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "cannot replace part of an execution witness or take its address. Move the whole value instead", .{});
+                return error.Reported;
+            }
             if (err == error.ConflictingReceiptBindings) {
                 const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                 try self.diagnostics.add(location, .semantic, "cannot bind one receipt to multiple linear inputs", .{});

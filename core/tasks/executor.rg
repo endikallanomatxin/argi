@@ -7,21 +7,8 @@ _TaskLayout := (
     ._input_alignment: UIntNative, ._output_alignment: UIntNative
 )
 
--- Entry, layout and source are one authenticated request. Providers can forward
--- it, but cannot change an entry's buffer bounds or retain the source borrow.
-TaskRequest := (
-    ._entry: _TaskEntry, ._input: &Any,
-    ._layout: _TaskLayout,
-    ._output_slot: UIntNative = 0, ._access: _ExecutionReceipt
-)
-
--- A request that was never accepted has no native execution to join. On
--- success its receipt moves into the returned task before request cleanup.
-implement Deinit#(TaskRequest) (
-    .deinit = (.self: $&TaskRequest) -> () {
-        deinit(.self = $&self&._access)
-    }
-)
+-- A provider can forward the whole offer or submit it exactly once.
+TaskRequest: Type = _ExecutionOffer
 
 Executor#(.Provider: Type): Contract = (
     .state: Region#(Provider)
@@ -114,7 +101,7 @@ _start_task := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface, .inline
 ) {
     pending ::= ~request
     -- Validate the provisional receipt before even an inline worker can run.
-    if pending._access._marker != 1 or pending._access._handle != 0 { abort }
+    if pending._ready == false { abort }
     handle ::= _task_start(
         .slot = pending._output_slot, .inline_run = inline_run,
         .ffi = ffi, .entry = pending._entry, .input = pending._input,
@@ -126,11 +113,9 @@ _start_task := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface, .inline
         result = ..error(.reason = ..task_start_failed)
         return
     }
-    pending._access._handle = handle
-    pending._access._marker = 2
     result = ..ok(
         ._ffi = ffi, ._entry = pending._entry, ._output_slot = pending._output_slot,
-        ._access = ~pending._access
+        ._access = (._marker = 2, ._handle = handle)
     )
 }
 

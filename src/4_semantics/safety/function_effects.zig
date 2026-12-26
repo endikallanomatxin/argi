@@ -920,6 +920,13 @@ pub const FunctionEffects = struct {
             var node_keys = body_nodes.keyIterator();
             while (node_keys.next()) |site| {
                 const node = graph.node(site.*).content;
+                // A sealed carrier has one logical leaf even when its native
+                // representation has several fields. There is no independent
+                // permission to replace, move or borrow part of that leaf.
+                if (editsSealedValue(graph, node)) {
+                    self.failure = .{ .function = function, .site = site.* };
+                    return error.PartialWitnessUpdate;
+                }
                 const target = switch (node) {
                     .address_of, .move_value => |operand| operand,
                     .assignment => |assignment| {
@@ -6557,6 +6564,26 @@ pub const FunctionEffects = struct {
                 }
             };
         };
+
+        fn editsSealedValue(graph: *const Graph.GlobalSemanticGraph, operation: @FieldType(Graph.Node, "content")) bool {
+            const types = @import("../global/types.zig");
+            var place = switch (operation) {
+                .struct_field_store => |store| blk: {
+                    const pointer = graph.node(store.struct_ptr);
+                    const shape = value_shape.describe(graph, pointer.ty orelse return false);
+                    if (shape == .reference and types.receiptKind(graph, shape.reference.child) == .execution) return true;
+                    if (pointer.content != .address_of) return false;
+                    break :blk pointer.content.address_of;
+                },
+                .address_of, .move_value => |value| value,
+                else => return false,
+            };
+            while (graph.node(place).content == .struct_field_access) {
+                place = graph.node(place).content.struct_field_access.value;
+                if (types.receiptKind(graph, graph.node(place).ty orelse return false) == .execution) return true;
+            }
+            return false;
+        }
 
         fn storeOperand(graph: *const Graph.GlobalSemanticGraph, site: Site) ?Store {
             return switch (graph.node(site).content) {

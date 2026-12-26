@@ -45,13 +45,10 @@ async := #(.F: Function) (
 ) -> (.result: Errable#(Future#(result_of#(F)), (..task_start_failed, ..unsupported_task_value, ..executor_mismatch))) {
     prepared ::= ~args
     #if is_borrowable_data(.type = inputs_of#(F)) and is_plain_data(.type = result_of#(F)) {
-        entry := _TaskEntry(.function = _task_worker#(F))
-        snapshot := $&prepared
-        request: TaskRequest = (
-            ._entry = entry, ._layout = _task_layout#(F)(),
-            ._input = erase_mutable_reference#(inputs_of#(F))(.base = snapshot),
-            ._access = _execution_lend#(inputs_of#(F), result_of#(F))(.inputs = snapshot, .entry = entry)
+        request ::= _execution_lend#(inputs_of#(F), result_of#(F))(
+            .inputs = $&prepared, .entry = _TaskEntry(.function = _task_worker#(F))
         )
+        entry := request._entry
         provider ::= executor
         task ::= Executor#().submit(.self = $&provider, .request = ~request)!
         -- A provider cannot substitute a task with a different typed worker.
@@ -68,12 +65,12 @@ async := #(.F: Function) (
 }
 
 -- Only layout is independent of the actual packet and its loan.
-_task_layout := #(.F: Function) () -> (.result: _TaskLayout) {
+_task_layout := #(.Input: Type, .Output: Type) () -> (.result: _TaskLayout) {
     result = (
-        ._input_size = size_of(.type = inputs_of#(F)),
-        ._output_size = size_of(.type = result_of#(F)),
-        ._input_alignment = alignment_of(.type = inputs_of#(F)),
-        ._output_alignment = alignment_of(.type = result_of#(F))
+        ._input_size = size_of(.type = Input),
+        ._output_size = size_of(.type = Output),
+        ._input_alignment = alignment_of(.type = Input),
+        ._output_alignment = alignment_of(.type = Output)
     )
 }
 
@@ -95,12 +92,10 @@ async_owned := #(.F: Function) (
     _require_task_input_transfer#(inputs_of#(F))(.value = &prepared)
     entry ::= _TaskEntry(.function = _owned_task_worker#(F))
     reservation ::= _reserve_task_output(.entry = entry, .ffi = ffi)!
-    access ::= _execution_transfer#(.t: inputs_of#(F), .F = F)(.inputs = prepared)
-    bound_slot ::= _bind_task_output(.slot = reservation._slot, .receipt = &access)
-    request: TaskRequest = (
-        ._entry = entry, ._layout = _task_layout#(F)(), ._output_slot = reservation._slot,
-        ._input = erase_reference#(inputs_of#(F))(.base = &prepared), ._access = ~access
+    request ::= _execution_transfer#(.t: inputs_of#(F), .F = F)(
+        .inputs = &prepared, .entry = entry, .slot = reservation._slot
     )
+    bound_slot ::= _bind_task_output(.slot = reservation._slot, .receipt = &request)
     provider ::= executor
     submitted ::= Executor#().submit(.self = $&provider, .request = ~request)
     accepted ::= _task_output_accepted(.slot = reservation._slot, .entry = entry, .ffi = ffi) != 0

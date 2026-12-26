@@ -7205,9 +7205,9 @@ test "compositional worker handoff checks types before erasure without granting 
             \\    value: Int32 = 42
             \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
             \\}
-            \\Carrier := (.first: _ExecutionReceipt, .second: _ExecutionReceipt)
-            \\pack_access := (.a: _ExecutionReceipt, .b: _ExecutionReceipt) -> (.result: Carrier) { result = (.first = ~b, .second = ~a) }
-            \\relay_access := (.a: _ExecutionReceipt, .b: _ExecutionReceipt) -> (.result: Carrier) { result = pack_access(~a, ~b) }
+            \\Carrier := (.first: _ExecutionOffer, .second: _ExecutionOffer)
+            \\pack_access := (.a: _ExecutionOffer, .b: _ExecutionOffer) -> (.result: Carrier) { result = (.first = ~b, .second = ~a) }
+            \\relay_access := (.a: _ExecutionOffer, .b: _ExecutionOffer) -> (.result: Carrier) { result = pack_access(~a, ~b) }
             \\handoff_entry := () -> () {
             \\    entry := _TaskEntry(.function = handoff_worker)
             ,
@@ -7286,14 +7286,21 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         \\    value: Int32 = snapshot.first&
         \\    _initialize_task_output#(Int32)(.invocation = invocation, .value = ~value)
         \\}
-        \\lend_packet := (.packet: $&LoanPacket) -> (.result: _ExecutionReceipt) {
+        \\lend_packet := (.packet: $&LoanPacket) -> (.result: _ExecutionOffer) {
         \\    entry := _TaskEntry(.function = loan_worker)
         \\    result = _execution_lend#(LoanPacket, Int32)(.inputs = packet, .entry = entry)
         \\}
-        \\LoanRequest := (.packet: $&LoanPacket, .access: _ExecutionReceipt)
-        \\refuse_request := (.request: LoanRequest) -> (.returned: _ExecutionReceipt) {
+        \\forward_request := (.request: TaskRequest) -> (.returned: TaskRequest) {
+        \\    returned = ~request
+        \\}
+        \\refuse_request := (.request: TaskRequest) -> (.returned: TaskRequest) {
         \\    pending ::= ~request
-        \\    returned = ~pending.access
+        \\    returned = forward_request(~pending)
+        \\}
+        \\Envelope := (.packet: $&LoanPacket, .offer: TaskRequest)
+        \\unwrap_offer := (.envelope: Envelope) -> (.returned: TaskRequest) {
+        \\    pending ::= ~envelope
+        \\    returned = ~pending.offer
         \\}
         \\loan_entry := () -> () {
         \\    number :: Int32 = 1
@@ -7310,23 +7317,30 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
     const abort_after_read = try std.mem.replaceOwned(u8, a, source, "value: Int32 = snapshot.first&", "value: Int32 = snapshot.first&\n    if value == 41 { unused ::= snapshot.second& abort }");
     defer a.free(abort_after_read);
     defer file.code = original;
-    // The provider returns a provisional receipt on refusal. Only the
-    // typed submitter can restore the original packet and its captures.
+    // The provider sees only an erased offer. Neither forwarding nor
+    // returning it can detach the source from its captured loans.
     const direct = try std.mem.replaceOwned(u8, a, source, "    entry := _TaskEntry(.function = loan_worker)\n", "");
     defer a.free(direct);
     const bound = try std.mem.replaceOwned(u8, a, direct, ".entry = entry", ".entry = _TaskEntry(.function = loan_worker)");
     defer a.free(bound);
     const submission = "receipt ::= lend_packet($&packet)";
     const request = submission ++
-        "\n    request: LoanRequest = (.packet = $&packet, .access = ~receipt)" ++
+        "\n    request ::= forward_request(~receipt)" ++
         "\n    returned ::= refuse_request(~request)";
-    const refuse = "\n    _execution_refuse#(LoanPacket)(.inputs = $&packet, .receipt = ~returned)";
+    const refuse = "\n    _execution_refuse#(LoanPacket)(.inputs = $&packet, .offer = ~returned)";
     const mismatch = "execution requires a matching live witness and storage authority";
     const cases = [_]struct { name: []const u8, body: []const u8, diagnostic: ?[]const u8 }{
         .{ .name = "worker_request", .body = request ++ refuse ++ "\n    number = 4\n    other = 5", .diagnostic = null },
+        .{ .name = "worker_wrapped_offer", .body = submission ++ "\n    envelope: Envelope = (.packet = $&packet, .offer = ~receipt)\n    returned ::= unwrap_offer(~envelope)" ++ refuse ++ "\n    number = 4", .diagnostic = null },
         .{ .name = "worker_wrong_snapshot", .body = "copy :: LoanPacket = packet\n    " ++ request ++
-            "\n    _execution_refuse#(LoanPacket)(.inputs = $&copy, .receipt = ~returned)\n    abort", .diagnostic = mismatch },
+            "\n    _execution_refuse#(LoanPacket)(.inputs = $&copy, .offer = ~returned)\n    abort", .diagnostic = mismatch },
         .{ .name = "worker_request_pending", .body = request ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
+        .{ .name = "worker_request_reuse", .body = request ++ "\n    second ::= forward_request(~request)\n    abort", .diagnostic = "cannot move a value from an empty slot" },
+        .{ .name = "worker_packet_pending", .body = "copy :: LoanPacket = packet\n    " ++ request ++ "\n    packet = copy\n    abort", .diagnostic = "authority to write this storage" },
+        .{ .name = "worker_replace_packet", .body = "copy :: LoanPacket = packet\n    " ++ submission ++ "\n    receipt._input = erase_mutable_reference#(LoanPacket)(.base = $&copy)\n    abort", .diagnostic = "cannot replace part of an execution witness" },
+        .{ .name = "worker_replace_entry", .body = submission ++ "\n    receipt._entry = receipt._entry\n    abort", .diagnostic = "cannot replace part of an execution witness" },
+        .{ .name = "worker_replace_layout", .body = submission ++ "\n    receipt._layout._input_size = 0\n    abort", .diagnostic = "cannot replace part of an execution witness" },
+        .{ .name = "worker_borrow_layout", .body = submission ++ "\n    layout ::= $&receipt._layout\n    abort", .diagnostic = "cannot replace part of an execution witness" },
         .{ .name = "worker_direct", .body = submission ++ "\n    abort", .diagnostic = null },
         .{ .name = "worker_escape", .body = submission ++ "\n    escaped := _TaskEntry(.function = loan_worker)\n    abort", .diagnostic = "worker input without a verified execution handoff" },
         .{ .name = "worker_conflict", .body = submission ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },

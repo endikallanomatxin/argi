@@ -13,20 +13,38 @@ implement Deinit#(_ExecutionReceipt) (
     }
 )
 
-_execution_transfer := #(.t: Type, .F: Function) (.inputs: t) -> (.receipt: _ExecutionReceipt) {
-    receipt = (._marker = 1)
+-- The offer is the linear carrier before acceptance. Its private fields
+-- describe the same invocation whose loans were checked before erasure.
+_ExecutionOffer := (
+    ._entry: _TaskEntry, ._input: &Any,
+    ._layout: _TaskLayout,
+    ._output_slot: UIntNative = 0, ._ready: Bool = false
+)
+
+implement Deinit#(_ExecutionOffer) (
+    .deinit = (.self: $&_ExecutionOffer) -> () {
+        -- An unsubmitted offer owns no native task.
+    }
+)
+
+_execution_lend := #(.t: Type, .output: Type) (.inputs: $&t, .entry: _TaskEntry) -> (.offer: _ExecutionOffer) {
+    offer = (
+        ._entry = entry, ._input = erase_mutable_reference#(t)(.base = inputs),
+        ._layout = _task_layout#(t, output)(), ._ready = true
+    )
 }
 
-_execution_lend := #(.t: Type, .output: Type) (.inputs: $&t, .entry: _TaskEntry) -> (.receipt: _ExecutionReceipt) {
-    receipt = (._marker = 1)
+_execution_transfer := #(.t: Type, .F: Function) (.inputs: &t, .entry: _TaskEntry, .slot: UIntNative) -> (.offer: _ExecutionOffer) {
+    offer = (
+        ._entry = entry, ._input = erase_reference#(t)(.base = inputs),
+        ._layout = _task_layout#(t, result_of#(F))(), ._output_slot = slot, ._ready = true
+    )
 }
 
 -- Only the submission adapter can certify that no borrower started.
 -- A provisional receipt must still own the entire packet loan.
-_execution_refuse := #(.t: Type) (.inputs: $&t, .receipt: _ExecutionReceipt) -> () {
-    pending ::= ~receipt
-    if pending._marker != 1 or pending._handle != 0 { abort }
-    pending._marker = 0
+_execution_refuse := #(.t: Type) (.inputs: $&t, .offer: _ExecutionOffer) -> () {
+    if offer._ready == false { abort }
 }
 
 _execution_complete := (.receipt: $&_ExecutionReceipt, .join: ?$&ForeignFunctionInterface = ..none) -> () {

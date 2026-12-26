@@ -327,10 +327,12 @@ an earlier access, revive a generation or hide a loan at scope exit.
 The [provider controls](safety_repros/check.sh) cover threaded execution
 (01), rejection (05), premature access (06X), reuse (21X), forwarding
 (115), inline execution (144) and a custom implementation (147).
-At `b10128fb3` the first six stop at callback admission. The last stops
-at worker invocation. Even after admission, erased dispatch needs
-outcome-specific transfer and completion. An unsupported rejection proves
-neither side of the contract.
+The audit at `9dd16b2da` reproduced 20 executable controls, 29
+intended diagnostics and 25 blocked cases. All seven provider controls
+were blocked before checking the relevant outcome. After sealing the
+request, 01, 05, 06X, 21X and 144 reach Virtual verification. 115 still
+needs shared captures and 147 stops at worker invocation. Keep them
+blocked until the positives run or the intended violation is diagnosed.
 
 Start with the [public witness boundary](../description/173_concurrency.md#exclusive-execution-witnesses).
 Cases 465 through 468X exercise two simultaneous loans through wrappers,
@@ -363,11 +365,10 @@ establish the following parts of the protocol independently.
    after acceptance fail. The typed refusal operation consumes a
    provisional receipt and restores the original packet and captures.
    The real-core test passes a request through a provider that returns
-   the receipt. Returning it alone leaves the sender suspended. A copy
+   the offer. Returning it alone leaves the sender suspended. A copy
    of the packet with identical reference fields cannot replace the
    original during recovery. The private adapter must establish that
-   nothing started. Its marker and handle checks alone cannot prove
-   this. Native event authentication through erased submission remains
+   nothing started. A provisional offer cannot hold a native handle. Native event authentication through erased submission remains
    open.
    A pending place cannot be projected out of a retiring frame.
 2. **Bind.** The checker verifies the typed worker input and output,
@@ -389,8 +390,8 @@ establish the following parts of the protocol independently.
    still needs an independent entry proof. The real-core test exercises
    a worker write and publication, rejects an extra address and rejects
    a conflicting sender write. The sender aborts before receipt cleanup.
-   The native executor stores the address in a request as well, so this
-   evidence alone cannot authorize its dispatch.
+   The native executor receives that address inside the sealed offer.
+   Access to its representation cannot authorize a second invocation.
 4. **Publish.** The existing `_initialize_task_output` operation requires
    the receipt, valid backing and generation, write access and vacancy.
    The plain output must be initialized on every normal return after
@@ -403,22 +404,28 @@ establish the following parts of the protocol independently.
    [the native adapter](../core/memory/execution_access.rg). An outstanding
    result still needs extraction or destruction.
 
-The [typed sender](../core/tasks/future.rg) constructs the borrowed request
-from one snapshot and one entry at the lend site. Only the buffer layout
-is computed independently. The [start adapter](../core/tasks/executor.rg)
-checks provisional state before invoking even an inline worker. On success
-it records the returned handle directly in the receipt. Join, result access
-and release use that single handle. Completion leaves joined storage alive
-until release. A zero return leaves a provisional receipt for cleanup.
+The [typed sender](../core/tasks/future.rg) now gets the entire request
+from the authenticated lend. `TaskRequest` is a library alias for its
+result. Before erasure the issuer establishes the worker, the input
+address and layout in one operation. These fields form one linear leaf.
+Ordinary functions can transport it inside records but cannot take a
+field address or substitute an entry, source or layout. The checker
+identifies this leaf through registered primitive signatures. A provisional
+offer contains no joinable task. Only a successful [start](../core/tasks/executor.rg)
+installs a handle in a new receipt. The worker identity in the effect
+graph is independent of that handle. The owned issuer packages its input
+by reference so that rejection leaves cleanup with the sender. Verification
+of owned worker handoff remains open.
 
 These are library invariants. The [native probe](../tests/feature_tests/concurrency/148_execution_protocol_failures/native.c)
 checks snapshot isolation and duplicate submission to a reserved output.
 Borrowed requests have no output reservation. Their single submission
 depends on linear consumption of the request.
 
-The missing link is the identity of the packet actually submitted after
-erasure. Test a swapped entry of identical type, a different snapshot,
-a repeated submission and a join for another task. Refusal must preserve
+The next proof is the transition from that offer to an authenticated
+native receipt, or to refusal. Resolve grants using the receipt identity
+when the lender becomes visible under composition. Check repeated
+submission and a join for another task. Refusal must preserve
 the sender unless an earlier operation already transferred responsibility.
 Until this holds, keep the standalone worker entry blocked. Checking the
 worker's graph inside a rejected program supplies no end-to-end handoff
