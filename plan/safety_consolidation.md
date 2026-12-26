@@ -42,9 +42,9 @@ refusal, submission and release by destructor. An opaque member still
 needs its full lifecycle checked.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend
-worker and `--run-positives` executes 22 programs and rejects 33 at the
-intended use. Eighteen positives and six negatives stop at unsupported
-semantics across 79 controls. In 471X the destruction edge checks for
+worker and `--run-positives` at `05b6e4f80` executed 27 programs and rejected
+38 at the intended use. Fourteen positives and five negatives stopped
+at unsupported semantics across 84 controls. In 471X the destruction edge checks for
 an outstanding receipt after composing the destructor. This check
 survives a wrapper and a later abort, and disappears on a moved leaf.
 472X rejects the end of the borrowed storage while the witness is still
@@ -67,7 +67,7 @@ the release suite.
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
-| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | 473 to 476X cover public submission and destruction. The original seven controls still need explicit join, reuse and forwarding |
+| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | 473 to 476X cover public submission and destruction. 01 and 03 join workers. 21X and 115 still stop before reuse and forwarding |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. None of the 13 previously blocked programs stops at the network import | Eight stop at the deferred mapped result in GeneralPurposeAllocator. The other five stop in their own bodies. None has reached its acceptance criterion |
 
@@ -84,29 +84,60 @@ diagnostic mismatch from an accepted negative.
 
 ### What to change next
 
-The December 26 review reproduced the 74 controls at `9dd16b2da` with
-one frontend worker. Twenty executed, 29 failed at the intended use and
-25 stopped too soon. The first changes above close the disposal gap and
-add a separate scope-expiry control. Keep the matrix split by outcome.
-An unsupported positive and an unsafe use rejected before its critical
-operation are both open.
+At `9dd16b2da` the 74 controls yielded 20 executions, 29 intended
+rejections and 25 early stops. The [delivery controls](#submission-and-recovery)
+now reach native calls, shared readers, refusal and disposal.
+The grant itself carries its suspended state, so two pending coordinates
+per region disappeared. Do not infer completion from cleanup or a provider
+name. Preserve the controls for expiry before divergence and out-of-order
+release. The old visitor remains in internal tests outside production.
 
-* Keep one reduced graph for calls, cleanup and callbacks. Its normal
-  outputs and ordered obligations are the evidence. The old visitor is
-  still reachable from internal tests, outside the production path.
-* Stop growing separate operand interpreters. A borrowed field needs
-  access to the enclosing place and an exact binding for any stored
-  obligation. Treating the borrow as an overwrite requires a vacant
-  field just when its current contents are needed.
-* Close the delivery boundary first. Use the same input-relative release
-  evidence to check a destructor, an outcome guarantee and the caller's
-  resumed access. Require both a real provider and a substitution control.
-  No compiler recognition of a provider, its field names or its strategy.
-* Next separate the first blocked straight-line transfers from repeated
-  storage. Sixteen controls stop at outcome, storage or library boundaries.
-  A reduced DAG and deduplication do not imply a finite cyclic domain.
-  Recursion still encounters a pending publication. Require inclusion of
-  normal and violating effects for one more step before claiming closure.
+**First semantic limits at `05b6e4f80`.** Give two owners destructors that
+add 1 to p and 10 to q. Take the first through a mutable reference to
+their pair. Forward it, explicitly destroy it, then leave the pair's
+scope. Check (1, 0) and (1, 10). Repeat after moving p or q away. Each
+case changes the boundary around the very same value.
+
+| Boundary | First observation | Decision |
+| --- | --- | --- |
+| Ordinary and bounded loop | Both run. Expiring p breaks the selected destructor. Expiring q after the first drop breaks the remainder | Keep this as the semantic control. Do not turn a loop with one circulating owner into evidence about growing populations |
+| Virtual | A known receiver with `transfers` works. `no_access` rejects local consumption. With an unknown receiver the interface requires a plain result | Check the transfer once per implementation. The caller moves the evaluated input with its captures. Transport alone grants no dereference |
+| Opaque | A single typed slot and an array backed by CAllocator both stop at the plain payload restriction on insertion, before any growth | The library identifies the member and promises vacancy or presence locally. The graph must still move the actual token and dependencies. Test a second retained member before claiming a population abstraction |
+| Execution | Ordinary refusal disposes the selected owner once and preserves the remainder. The owned worker stops at packet ingress | Distinguish the loan on packet storage from ownership of the contents and authorization over p. A type witness cannot establish that authorization |
+| Recursion | Even a decreasing relay reaches a pending publication | Solve entry and backedges over the same bounded interface, including violation paths. Graph equality alone supplies no bound |
+
+**Implementation order.** Use the existing exact transfer contract first.
+Have each source provide a typed slice of the graph's evaluated leaves.
+One transfer preserves the guarded observations and consumes linear
+leaves. Storage access and renewal concern the endpoints. Eliminate
+separate walks that rediscover the constructor of a captured value.
+Next require a selected member and residual obligations for hidden storage
+and packet handoff. Bind both outcomes before generalizing the cyclic
+domain. Bound escaping identities, selections and guard predicates,
+preserve outstanding custody and prove inclusion after one more step.
+A count alone cannot identify the observation needed for destruction.
+
+**Limit inference at the operation.** Prefer an existing checked contract
+or a narrow public primitive to reconstructing a proof by inspecting an
+initializer, an allocator or an executor. Acquisition consumes a receipt.
+The library justifies opaque membership, traversal and the publication
+point. An ordinary array client needs none of those premises. A trusted
+premise may establish occupancy for a selected member, never renew an
+expired capture, erase an outstanding token or lend an unrelated region.
+Require an external library to express the same transition. Add an
+operation only for an observable distinction the current interface cannot
+express, and retire any equivalent inference. See the [storage audit](#storage-operations).
+
+**Cost checkpoint.** From `9dd16b2da` through `05b6e4f80` the prefixes
+before the first Zig test grew by 334 lines in `function_effects.zig`
+and 327 in `effect_summary.zig`. Track deletions as well as additions.
+On Linux Debug, one frontend worker, warm module snapshots and object
+emission, median GlobalSafety over three builds of the two-owner probes
+was 13.8 ms ordinary, 16.8 ms known receiver, 17.0 ms loop and 35.2 ms
+refusal. Whole-process peak RSS was at most 112 MiB. The single root
+alternative reported by the CLI does not bound intermediate products.
+Compare the same successful programs after a change. Early rejection
+is not a speedup.
 
 Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries).
 Move one of two owners with distinct captures through a boundary. Retire
