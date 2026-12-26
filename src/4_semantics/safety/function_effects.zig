@@ -668,25 +668,18 @@ pub const FunctionEffects = struct {
                 if (start) {
                     const denied = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_required_step);
                     try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
-                    // Repackage one obligation. No second identity is issued,
-                    // and a zero handle must be closed before it is discarded.
-                    for (outputs.items) |target| {
-                        const source = findValuePort(boundary.items, input[0], &.{}, target.property.kind) orelse return error.InvalidInterface;
-                        if (target.property.kind == .value_occupied) {
-                            try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.move_occupancy_step, booleanCheck(source.property.region, .value_occupied));
-                            try vacate(allocator, &operations, source.property);
-                            try operations.append(allocator, booleanWrite(target.property, true));
-                            continue;
-                        }
-                        const clear: effect_instruction.Action = switch (target.property.kind) {
-                            .value_custody => .clear_custody,
-                            .execution_receipt => .clear_receipt,
-                            else => return error.InvalidInterface,
-                        };
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = source.property, .action = .{ .require_available = true } } }, .diagnostic = denied });
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .action = clear } } });
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .source = source.property, .action = .move_linear } }, .diagnostic = denied });
-                    }
+                    // Acceptance requires a live offer and its original
+                    // receipt. Move both, even when the native handle is zero.
+                    const offer = Port.view(boundary.items, input[0], &.{});
+                    const owner = offer.get(&.{}, .value_custody) orelse return error.InvalidInterface;
+                    for ([_]Property{ owner.property, leaf.property }) |property|
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } }, .diagnostic = denied });
+                    for (outputs.items) |port| try operations.append(allocator, vacantValue(port.property) orelse return error.InvalidInterface);
+                    try moveValue(allocator, offer, Port.view(outputs.items, results[0], &.{}), .{
+                        .source = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.move_occupancy_step),
+                        .destination = denied,
+                        .carrier = .value,
+                    }, &operations);
                 } else {
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .completed } } } });
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .clear_receipt } } });
@@ -743,10 +736,8 @@ pub const FunctionEffects = struct {
                     try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
                     const receipt = findValuePort(outputs.items, results[0], &.{}, .execution_receipt) orelse return error.InvalidInterface;
                     // Result slots start vacant. Binding the call checks the actual destination.
-                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .clear_receipt } } });
                     for (outputs.items) |port| {
-                        if (port.property.kind == .value_custody)
-                            try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_custody } } });
+                        try operations.append(allocator, vacantValue(port.property) orelse return error.InvalidInterface);
                         const action: effect_instruction.Action = switch (port.property.kind) {
                             .value_occupied => .{ .set = true },
                             .value_custody => .acquire_custody,
@@ -1599,7 +1590,7 @@ pub const FunctionEffects = struct {
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 } },
                             } } });
-                            try moveContents(allocator, place.contents(value_ports.items), Port.view(boundary.items, destination.binding, destination.projections), .{
+                            try moveValue(allocator, place.contents(value_ports.items), Port.view(boundary.items, destination.binding, destination.projections), .{
                                 .source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 .destination = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
                             }, &operations);
@@ -1687,7 +1678,7 @@ pub const FunctionEffects = struct {
                                 const update = write orelse return error.UnsupportedVirtual;
                                 const operand = arguments[ordinal].value;
                                 const actual = snapshots.evaluated(operand) orelse return error.UnsupportedVirtual;
-                                try update.install(allocator, value_ports.items, actual, operand, &sites, &reads);
+                                try update.moveFrom(allocator, value_ports.items, OperandPort.view(actual.layout, operand, &.{}), .value, operand, &sites, &reads);
                             } else if (write) |update| {
                                 const target = ports.items[update.target];
                                 if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
@@ -3089,21 +3080,15 @@ pub const FunctionEffects = struct {
                             .operation = .{ .property = .{ .target = property, .action = .name_lexical_storage } },
                         });
                     },
-                    .acquisition_receipt, .execution_receipt => try entry_operations.append(allocator, .{
-                        .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
-                    }),
+                    .acquisition_receipt, .execution_receipt, .value_occupied, .value_custody => try entry_operations.append(allocator, vacantValue(property).?),
                     .custody => if (Property.isLexicalRegion(property.region))
                         try entry_operations.append(allocator, clearStorageCustody(property.region)),
                     .value_generation => try entry_operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .fresh } } }),
-                    .value_occupied => try entry_operations.append(allocator, booleanWrite(property, false)),
                     // An early exit can leave a scope before a declaration
                     // opens its slot. A private, unopened slot has neither
                     // access nor a suspended loan from the caller.
                     .authority, .read_authority, .local_control => if (Property.isLexicalRegion(property.region))
                         try entry_operations.append(allocator, booleanWrite(property, false)),
-                    .value_custody => try entry_operations.append(allocator, .{
-                        .operation = .{ .property = .{ .target = property, .action = .clear_custody } },
-                    }),
                     else => {},
                 }
             }
@@ -3668,6 +3653,18 @@ pub const FunctionEffects = struct {
             return .{ .operation = .{ .property = .{ .target = property, .action = .{ .set = value } } } };
         }
 
+        // Only for fresh, private coordinates. Installing a result in
+        // existing storage must prove vacancy instead of clearing it.
+        fn vacantValue(property: Property) ?effect_instruction.Instruction {
+            const action: effect_instruction.Action = switch (property.kind) {
+                .acquisition_receipt, .execution_receipt => .clear_receipt,
+                .value_custody => .clear_custody,
+                .value_occupied => .{ .set = false },
+                else => return null,
+            };
+            return .{ .operation = .{ .property = .{ .target = property, .action = action } } };
+        }
+
         // A contents boundary transports a borrowed value without
         // traversing the references stored inside it.
         const ReferenceBoundary = union(enum) { input, through: usize, contents, lend, result, local: enum { stable, movable } };
@@ -3799,7 +3796,7 @@ pub const FunctionEffects = struct {
             const child = value_shape.projectedType(graph, graph.binding(source).ty, .dereference) orelse return error.UnsupportedProjection;
             const recipe = semantics.observedRelocation(regions, observations, value_shape.containsCustody(graph, child));
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
-            try moveContents(allocator, Port.view(layout, source, &.{.dereference}), Port.view(layout, destination, &.{.dereference}), .{
+            try moveValue(allocator, Port.view(layout, source, &.{.dereference}), Port.view(layout, destination, &.{.dereference}), .{
                 .source = @enumFromInt(semantics.source_occupancy_step),
                 .destination = @enumFromInt(semantics.destination_occupancy_step),
             }, operations);
@@ -3810,16 +3807,44 @@ pub const FunctionEffects = struct {
             return false;
         }
 
-        // A transfer transports exactly the descendants of the selected
-        // carrier, independently of its enclosing record. The enclosing
-        // operation accounts for its root. Only positions have versions.
-        fn moveContents(
+        const Transfer = struct {
+            source: DiagnosticId,
+            destination: DiagnosticId,
+            // A storage transition (including an indirect commit) may
+            // already have moved the root. A selected place can also yield
+            // a token without an independent occupancy bit, as for a field.
+            carrier: union(enum) { storage, token: Property, value } = .storage,
+        };
+
+        fn moveValue(
             allocator: std.mem.Allocator,
             source: anytype,
             destination: anytype,
-            diagnostics: struct { source: DiagnosticId, destination: DiagnosticId },
+            transfer: Transfer,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
+            if (transfer.carrier != .storage) {
+                const token = switch (transfer.carrier) {
+                    .storage => unreachable,
+                    .token => |token| token,
+                    .value => value: {
+                        const from = (source.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
+                        const to = (destination.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
+                        try operations.appendSlice(allocator, &.{
+                            .{ .operation = .{ .property = .{ .target = from, .action = .{ .require = true } } }, .diagnostic = transfer.source },
+                            .{ .operation = .{ .property = .{ .target = to, .action = .{ .require = false } } }, .diagnostic = transfer.destination },
+                        });
+                        try vacate(allocator, operations, from);
+                        try operations.append(allocator, booleanWrite(to, true));
+                        break :value (source.get(&.{}, .value_custody) orelse return error.InvalidInterface).property;
+                    },
+                };
+                const target = destination.get(&.{}, .value_custody) orelse return error.InvalidInterface;
+                try operations.append(allocator, .{
+                    .operation = .{ .property = .{ .target = target.property, .source = token, .action = .move_linear } },
+                    .diagnostic = transfer.destination,
+                });
+            }
             for (source.layout) |port| {
                 const suffix = source.member(port) orelse continue;
                 const property = port.property;
@@ -3854,7 +3879,7 @@ pub const FunctionEffects = struct {
                     // projected child outside a choice must be present.
                     if (!conditionalMember(suffix)) try operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } },
-                        .diagnostic = diagnostics.source,
+                        .diagnostic = transfer.source,
                     });
                     if (@TypeOf(source) == Port.View) try operations.append(allocator, renewField(property.region));
                     if (destination.get(suffix, .value_generation) != null)
@@ -3864,7 +3889,7 @@ pub const FunctionEffects = struct {
                     .target = target.property,
                     .source = property,
                     .action = .move_linear,
-                } }, .diagnostic = diagnostics.destination });
+                } }, .diagnostic = transfer.destination });
             }
         }
 
@@ -4288,7 +4313,7 @@ pub const FunctionEffects = struct {
                     try operations.append(allocator, renewField(field.property.region));
                     break :field field.property;
                 };
-                return update.moveFrom(allocator, snapshots.aggregate_ports, place.contents(contents), custody, root, sites, operations);
+                return update.moveFrom(allocator, snapshots.aggregate_ports, place.contents(contents), .{ .token = custody }, root, sites, operations);
             }
 
             // Nested moves and calls have already captured their values in
@@ -6983,34 +7008,17 @@ pub const FunctionEffects = struct {
                 return (findValuePort(values, self.binding orelse return null, path, kind) orelse return null).property;
             }
 
-            fn install(self: ValueWrite, allocator: std.mem.Allocator, values: []const Port, input: Snapshots.Value, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-                if (input.layout.len == 0 or input.layout[0].binding != site) return error.InvalidInterface;
-                const occupied = input.leaf(&.{}, .value_occupied) orelse return error.UnsupportedBody;
-                const custody = input.leaf(&.{}, .value_custody) orelse return error.UnsupportedBody;
-                const target = self.output(values, &.{}, .value_occupied) orelse return error.UnsupportedBody;
-                try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.move_occupancy_step, booleanCheck(occupied.region, occupied.kind));
-                try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .action = .{ .require = false } });
-                try vacate(allocator, operations, occupied);
-                try self.moveFrom(allocator, values, OperandPort.view(input.layout, site, &.{}), custody, site, sites, operations);
-                try operations.append(allocator, booleanWrite(target, true));
-            }
-
-            // The caller handles occupancy and access to the carrier.
-            // Transfer its token and the same relative descendants whether
-            // it came from a place, an earlier operand or a call result.
-            fn moveFrom(self: ValueWrite, allocator: std.mem.Allocator, values: []const Port, source: anytype, custody: Property, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+            fn moveFrom(self: ValueWrite, allocator: std.mem.Allocator, values: []const Port, source: anytype, carrier: @FieldType(Transfer, "carrier"), site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
                 if (self.kind != .owner or self.field != null) return error.UnsupportedProjection;
-                const target = self.output(values, &.{}, .value_custody) orelse return error.InvalidInterface;
-                const diagnostic = try recordDiagnostic(allocator, sites, site, DiagnosticSite.cleanup_retirement_step);
-                try operations.append(allocator, .{
-                    .operation = .{ .property = .{ .target = target, .source = custody, .action = .move_linear } },
-                    .diagnostic = diagnostic,
-                });
-                const required = try recordDiagnostic(allocator, sites, site, DiagnosticSite.move_occupancy_step);
+                const move: Transfer = .{
+                    .carrier = carrier,
+                    .source = try recordDiagnostic(allocator, sites, site, DiagnosticSite.move_occupancy_step),
+                    .destination = try recordDiagnostic(allocator, sites, site, DiagnosticSite.cleanup_retirement_step),
+                };
                 if (self.layout) |layout| {
-                    try moveContents(allocator, source, OperandPort.view(layout, self.operand, &.{}), .{ .source = required, .destination = diagnostic }, operations);
+                    try moveValue(allocator, source, OperandPort.view(layout, self.operand, &.{}), move, operations);
                 } else {
-                    try moveContents(allocator, source, Port.view(values, self.binding.?, &.{}), .{ .source = required, .destination = diagnostic }, operations);
+                    try moveValue(allocator, source, Port.view(values, self.binding.?, &.{}), move, operations);
                 }
             }
 
