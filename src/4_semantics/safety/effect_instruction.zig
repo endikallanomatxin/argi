@@ -37,10 +37,6 @@ pub const Property = struct {
         acquisition_receipt,
         acquisition_origin,
         execution_receipt,
-        // The same witness suspends grants for different durations.
-        // A synchronous copy releases its source, never the worker's loans.
-        pending_copy,
-        pending_execution,
         reference_origin,
         custody,
         value_custody,
@@ -70,13 +66,11 @@ pub const Property = struct {
         }
 
         pub fn isReceiptIdentity(self: Kind) bool {
-            return self.isReceipt() or self == .acquisition_origin or self.isSuspension();
+            return self.isReceipt() or self == .acquisition_origin;
         }
 
-        pub const suspensions = [_]Kind{ .pending_copy, .pending_execution };
-
-        pub fn isSuspension(self: Kind) bool {
-            return std.mem.indexOfScalar(Kind, &suspensions, self) != null;
+        pub fn isGrant(self: Kind) bool {
+            return self == .read_authority or self == .authority;
         }
 
         pub fn isBoolean(self: Kind) bool {
@@ -108,7 +102,7 @@ pub const Property = struct {
         /// Dropping an interface result with a linear obligation needs an
         /// explicit transfer or disposal, even for properties of local slots.
         pub fn requiresDisposition(self: Kind) bool {
-            return self.isCustody() or self.isReceipt() or self.isSuspension();
+            return self.isCustody() or self.isReceipt();
         }
 
         pub fn isCustody(self: Kind) bool {
@@ -122,8 +116,7 @@ pub const Property = struct {
         fn canCompareIdentity(self: Kind, other: Kind) bool {
             return (self.isGeneration() and other.isGeneration()) or
                 (self == .reference_origin and other == .reference_origin) or
-                ((self == .execution_receipt or self.isSuspension()) and
-                    (other == .execution_receipt or other.isSuspension())) or
+                (self == .execution_receipt and other == .execution_receipt) or
                 (self == .acquisition_receipt and other == .acquisition_receipt) or
                 (self == .acquisition_origin and other == .acquisition_origin);
         }
@@ -168,6 +161,10 @@ pub const ObservationSource = struct {
 
 pub const DiagnosticId = enum(u32) { _ };
 
+/// One execution can suspend several grants. The packet's bytes are
+/// released after copying, its captures only on refusal or completion.
+pub const LoanEnd = enum { copied, completed };
+
 pub const Action = union(enum) {
     set: bool,
     require: bool,
@@ -183,7 +180,7 @@ pub const Action = union(enum) {
     consume_receipt,
     // Authentication is supplied by the operation issuing the event.
     // The carrier itself is moved or consumed independently.
-    release_loan: enum { copied, completed },
+    release_loan: LoanEnd,
     destroy_custody,
     move_linear,
     issue_receipt_if,
@@ -231,14 +228,12 @@ pub const Instruction = struct {
                 .require_identity => if (!target.canCompareIdentity(source) or !source.canCompareIdentity(self.other.?.kind))
                     return error.InvalidProperty,
                 .fresh => if (target != source or (target != .generation and target != .value_generation and !target.isReceipt())) return error.InvalidProperty,
-                .copy => if (target.isSuspension()) {
-                    if (source != .execution_receipt) return error.InvalidProperty;
-                } else if (target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
+                .copy => if (target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_observation => if (source != target or
                     (target != .reference_origin and target != .generation_snapshot and target != .backing_valid)) return error.InvalidProperty,
                 .name_lexical_storage => if (source != target or target != .reference_origin or !Property.isLexicalRegion(self.target.region)) return error.InvalidProperty,
                 .issue_receipt_if => if (target != .acquisition_receipt or source != .control) return error.InvalidProperty,
-                .move_linear => if (target.isSuspension() or !target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
+                .move_linear => if (!target.requiresDisposition() or !target.canCopyFrom(source)) return error.InvalidProperty,
                 .clear_receipt => if (source != target or !target.isReceiptIdentity()) return error.InvalidProperty,
                 .require_available => if (source != target or !target.requiresDisposition()) return error.InvalidProperty,
                 .destroy_custody => if (target != .custody or self.source != null) return error.InvalidProperty,
@@ -252,34 +247,24 @@ pub const Instruction = struct {
         }
     };
 
-    /// One receipt can cover several places. Issue it once before lending,
-    /// consume it once after all restores at certified completion. The
-    /// caller validates the selected observations before handing them off.
-    /// A read loan suspends only writes. Both modes require a full grant
-    /// on entry and check its exact suspended state before restoration.
+    /// Lend and worker admission check the same selected storage. An
+    /// ordinary completion needs only the receipt. A named restoration
+    /// additionally checks that it is returning this particular loan.
     pub const LoanMode = enum { read, exclusive };
+    pub const Loan = struct {
+        region: u32,
+        receipt: Property,
+        mode: LoanMode,
+        until: LoanEnd,
+        phase: enum { lend, enter_worker, restore },
+    };
 
-    pub fn executionLoan(mode: LoanMode, pending: Property, receipt: Property, phase: enum { lend, enter_worker, restore }, diagnostic: DiagnosticId) ![7]Instruction {
-        if (receipt.kind != .execution_receipt or !pending.kind.isSuspension()) return error.InvalidProperty;
-        const region = pending.region;
-        const read: Property = .{ .region = region, .kind = .read_authority };
-        const write: Property = .{ .region = region, .kind = .authority };
-        if (phase == .enter_worker and pending.kind == .pending_copy) return error.InvalidProperty;
-        const restore = phase != .lend;
+    pub fn executionLoan(mode: LoanMode, region: u32, receipt: Property, until: LoanEnd, phase: @FieldType(Loan, "phase"), diagnostic: DiagnosticId) !Instruction {
+        if (receipt.kind != .execution_receipt or (until == .copied and (phase == .enter_worker or mode != .read)))
+            return error.InvalidProperty;
         return .{
-            .{ .operation = .{ .property = .{ .target = receipt, .action = .{ .require_available = true } } }, .diagnostic = diagnostic },
-            .{ .operation = .{ .property = if (restore)
-                .{ .target = pending, .other = receipt, .action = .{ .require_identity = true } }
-            else
-                .{ .target = pending, .action = .{ .require_available = false } } }, .diagnostic = diagnostic },
-            .{ .operation = .{ .property = .{ .target = read, .action = .{ .require = mode == .read or !restore } } }, .diagnostic = diagnostic },
-            .{ .operation = .{ .property = .{ .target = write, .action = .{ .require = !restore } } }, .diagnostic = diagnostic },
-            .{ .operation = .{ .property = if (restore)
-                .{ .target = pending, .action = .clear_receipt }
-            else
-                .{ .target = pending, .source = receipt, .action = .copy } } },
-            .{ .operation = .{ .property = .{ .target = read, .action = .{ .set = mode == .read or restore } } } },
-            .{ .operation = .{ .property = .{ .target = write, .action = .{ .set = restore and (phase != .enter_worker or mode == .exclusive) } } } },
+            .operation = .{ .loan = .{ .region = region, .mode = mode, .receipt = receipt, .until = until, .phase = phase } },
+            .diagnostic = diagnostic,
         };
     }
 
@@ -341,6 +326,7 @@ pub const Instruction = struct {
 
     operation: union(enum) {
         property: PropertyOperation,
+        loan: Loan,
         require_entry: EntryRequirement,
         stop,
         open_lexical_storage: struct { region: u32, writable: bool },

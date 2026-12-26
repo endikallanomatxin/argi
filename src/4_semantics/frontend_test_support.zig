@@ -7692,7 +7692,6 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                                 mapping[i] = if (field and scenario == .alias) 1 else property.region;
                                 entry[i] = switch (property.kind) {
                                     .execution_receipt => .absent_receipt,
-                                    .pending_execution, .pending_copy => if (scenario == (if (field) Scenario.pending else Scenario.packet_pending)) .{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } } else .absent_receipt,
                                     .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = if (scenario == .expired and field and property.kind == .generation_snapshot) 99 else mapping[i] } },
                                     .custody, .value_custody => .{ .custody = null },
                                     .value_occupied => .{ .boolean = false },
@@ -7700,6 +7699,38 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                                     .authority, .read_authority, .backing_valid => .{ .boolean = !(scenario == (if (field) Scenario.denied else Scenario.packet_denied) and property.kind == .authority) },
                                     else => return error.UnexpectedLoanPort,
                                 };
+                            }
+                            const Instruction = @import("safety/effect_instruction.zig").Instruction;
+                            if (scenario == .pending or scenario == .packet_pending) {
+                                // Suspend the actual place with a different token before
+                                // composing the offer. Keep the new receipt slot vacant.
+                                const Property = @import("safety/effect_instruction.zig").Property;
+                                const region = for (flow.inputs) |port| {
+                                    if (port.property.kind == .authority and
+                                        (port.projections.len != 0) == (scenario == .pending)) break port.property.region;
+                                } else return error.MissingCapture;
+                                const other = Property{ .region = Property.lexicalRegion(777), .kind = .execution_receipt };
+                                const ports = try std.mem.concat(alloc, Property, &.{ effect.ports, &.{other} });
+                                defer alloc.free(ports);
+                                const denied = @as(@import("safety/effect_instruction.zig").DiagnosticId, @enumFromInt(0));
+                                var before: Instruction.Cursor = .{ .remaining = &.{
+                                    try Instruction.executionLoan(.exclusive, region, other, .completed, .lend, denied),
+                                } };
+                                var prior = try Effect.publishInstructions(alloc, ports, &before);
+                                defer prior.deinit(alloc);
+                                const binding = try alloc.alloc(u32, mapping.len);
+                                defer alloc.free(binding);
+                                for (binding, 0..) |*coordinate, i| coordinate.* = @intCast(i);
+                                var conflict = try prior.thenBound(alloc, effect, binding);
+                                defer conflict.deinit(alloc);
+                                const locations = try std.mem.concat(alloc, u32, &.{ mapping, &.{other.region} });
+                                defer alloc.free(locations);
+                                const inputs = try std.mem.concat(alloc, Effect.Value, &.{ entry, &.{.{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } }} });
+                                defer alloc.free(inputs);
+                                const failed = conflict.checkEntry(locations, inputs, 1, null);
+                                try std.testing.expect(failed == .failure);
+                                try std.testing.expectEqual(FunctionEffects.DiagnosticSite.execution_required_step, flow.diagnostic_sites[@intFromEnum(failed.failure)].step);
+                                continue;
                             }
                             const outcome = try effect.executeChecked(alloc, mapping, entry, exit, 1);
                             if (scenario != .valid and !(scenario == .empty and version == 0)) {
@@ -7714,30 +7745,24 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             var suspended: usize = 0;
                             for (flow.inputs, 0..) |port, i| {
                                 switch (port.property.kind) {
-                                    .pending_execution, .pending_copy => {
-                                        if ((port.projections.len == 0) != (port.property.kind == .pending_copy)) {
-                                            try std.testing.expectEqualDeep(entry[i], exit[i]);
-                                            continue;
-                                        }
-                                        try std.testing.expectEqualDeep(exit[receipt], exit[i]);
+                                    .authority => {
+                                        try std.testing.expect(!exit[i].boolean);
                                         suspended += 1;
                                     },
-                                    .authority => try std.testing.expect(!exit[i].boolean),
                                     .read_authority => try std.testing.expectEqual(port.projections.len == 0, exit[i].boolean),
                                     else => try std.testing.expectEqualDeep(entry[i], exit[i]),
                                 }
                             }
                             try std.testing.expectEqual(3, suspended);
                             if (scenario != .valid) continue;
-                            const Instruction = @import("safety/effect_instruction.zig").Instruction;
                             var actions: std.ArrayList(Instruction) = .empty;
                             defer actions.deinit(alloc);
                             const packet = flow.inputs[0].property.region;
                             const token = effect.ports[receipt];
                             const denied = @as(@import("safety/effect_instruction.zig").DiagnosticId, @enumFromInt(0));
                             // Compare with explicit restores at the typed boundary.
-                            const resume_copy = try Instruction.executionLoan(.read, .{ .region = packet, .kind = .pending_copy }, token, .restore, denied);
-                            try actions.appendSlice(alloc, &resume_copy);
+                            const resume_copy = try Instruction.executionLoan(.read, packet, token, .copied, .restore, denied);
+                            try actions.append(alloc, resume_copy);
                             var copied = try effect.thenAccessInstructions(alloc, actions.items);
                             defer copied.deinit(alloc);
                             try std.testing.expect(try copied.executeChecked(alloc, mapping, entry, exit, 1) == .normal);
@@ -7746,7 +7771,6 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                                 if (port.projections.len == 0) {
                                     try std.testing.expectEqualDeep(entry[i], exit[i]);
                                 } else switch (port.property.kind) {
-                                    .pending_execution => try std.testing.expectEqualDeep(exit[receipt], exit[i]),
                                     .authority, .read_authority => try std.testing.expect(!exit[i].boolean),
                                     else => try std.testing.expectEqualDeep(entry[i], exit[i]),
                                 }
@@ -7756,17 +7780,17 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             try std.testing.expect(try repeated.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
                             actions.clearRetainingCapacity();
                             const capture = for (flow.inputs) |port| {
-                                if (port.property.kind == .pending_execution and port.projections.len != 0) break port.property;
+                                if (port.property.kind == .authority and port.projections.len != 0) break port.property;
                             } else return error.MissingCapture;
-                            try actions.appendSlice(alloc, &try Instruction.executionLoan(.read, .{ .region = capture.region, .kind = .pending_copy }, token, .restore, denied));
+                            try actions.append(alloc, try Instruction.executionLoan(.read, capture.region, token, .copied, .restore, denied));
                             var swapped = try effect.thenAccessInstructions(alloc, actions.items);
                             defer swapped.deinit(alloc);
                             try std.testing.expect(try swapped.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
                             actions.clearRetainingCapacity();
-                            try actions.appendSlice(alloc, &resume_copy);
+                            try actions.append(alloc, resume_copy);
                             for (flow.inputs) |port| {
-                                if (port.property.kind != .pending_execution or port.projections.len == 0) continue;
-                                try actions.appendSlice(alloc, &try Instruction.executionLoan(.exclusive, port.property, token, .restore, denied));
+                                if (port.property.kind != .authority or port.projections.len == 0) continue;
+                                try actions.append(alloc, try Instruction.executionLoan(.exclusive, port.property.region, token, .completed, .restore, denied));
                             }
                             try actions.append(alloc, .{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied });
                             var refused = try effect.thenAccessInstructions(alloc, actions.items);

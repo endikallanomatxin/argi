@@ -354,8 +354,14 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.read_backing_step, FunctionEffects.DiagnosticSite.write_backing_step => try self.diagnostics.add(location, .semantic, "reference requires live backing storage", .{}),
                             FunctionEffects.DiagnosticSite.shared_access_step => try self.diagnostics.add(location, .semantic, "ordinary access overlaps concurrently shared storage", .{}),
                             FunctionEffects.DiagnosticSite.recovery_step => try self.diagnostics.add(location, .semantic, "recovery requires concurrently shared storage", .{}),
-                            FunctionEffects.DiagnosticSite.read_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage", .{}),
-                            FunctionEffects.DiagnosticSite.write_authority_step => try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage", .{}),
+                            FunctionEffects.DiagnosticSite.read_authority_step => if (effect.deniedByWorker(check))
+                                try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage because the read access overlaps an active write loan to a pending execution", .{})
+                            else
+                                try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage", .{}),
+                            FunctionEffects.DiagnosticSite.write_authority_step => if (effect.deniedByWorker(check))
+                                try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage during a pending execution", .{})
+                            else
+                                try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage", .{}),
                             FunctionEffects.DiagnosticSite.read_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot read an uninitialized value", .{}),
                             FunctionEffects.DiagnosticSite.write_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot write a field or element of an uninitialized value", .{}),
                             else => try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step}),

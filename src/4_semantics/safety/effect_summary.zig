@@ -37,6 +37,10 @@ pub const EffectSummary = struct {
         /// A known field and its containing place, in that order. Unlike
         /// opaque dependencies, the field has its own version and custody.
         projected: [2]Id,
+        /// A denied grant retains both its previous value and the receipt
+        /// responsible for suspension. Neither a grant nor an identity can
+        /// be reconstructed from the fact that access is currently denied.
+        suspended: struct { until: elementary.LoanEnd, parts: [2]Id },
         fresh: u32,
         fresh_receipt: FreshReceipt,
         fresh_custody: u32,
@@ -58,6 +62,7 @@ pub const EffectSummary = struct {
             return switch (node) {
                 .lifetime_root => |base| .{ base, null },
                 .dependent => |selection| .{ selection.parts[0], selection.parts[1] },
+                .suspended => |selection| .{ selection.parts[0], selection.parts[1] },
                 .restricted, .borrowed, .projected => |pair| .{ pair[0], pair[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
@@ -68,6 +73,7 @@ pub const EffectSummary = struct {
             return switch (node.*) {
                 .lifetime_root => |*base| base,
                 .dependent => |*selection| &selection.parts[operand],
+                .suspended => |*selection| &selection.parts[operand],
                 .restricted, .borrowed, .projected => |*pair| &pair[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
@@ -178,13 +184,18 @@ pub const EffectSummary = struct {
         predicate,
         authorization,
         destroy,
+        // A named return needs the exact holder. End of lifetime needs
+        // absence of any loan, even for an otherwise nonwritable place.
+        unloaned,
+        holds_copy,
+        holds_execution,
         copied,
         completed,
 
-        fn suspension(self: Use) ?Property.Kind {
+        fn suspension(self: Use) ?elementary.LoanEnd {
             return switch (self) {
-                .copied => .pending_copy,
-                .completed => .pending_execution,
+                .copied => .copied,
+                .completed => .completed,
                 else => null,
             };
         }
@@ -542,6 +553,26 @@ pub const EffectSummary = struct {
                 self.returns_grants = true;
                 return true;
             }
+            switch (original.use) {
+                .unloaned, .holds_copy, .holds_execution => {
+                    const grant = self.effect.nodes.items[@intFromEnum(operand)];
+                    if (grant == .input or grant == .select) {
+                        try self.appendCheck(allocator, original);
+                        return true;
+                    }
+                    if (original.use == .unloaned and grant == .constant) return true;
+                    if (grant == .suspended and original.use != .unloaned and
+                        (original.use == .holds_copy) == (grant.suspended.until == .copied))
+                        return self.recordAtomicCheck(allocator, .{
+                            .operand = grant.suspended.parts[1],
+                            .other = original.other.?,
+                            .expected = true,
+                            .origin = original.origin,
+                        });
+                    return self.recordAtomicCheck(allocator, .{ .operand = .no, .expected = true, .origin = original.origin });
+                },
+                else => {},
+            }
             if (!self.unresolved(operand)) return self.recordAtomicCheck(allocator, original);
             const left = self.effect.nodes.items[@intFromEnum(operand)];
             if (left == .dependent or left == .borrowed or left == .restricted) {
@@ -618,6 +649,11 @@ pub const EffectSummary = struct {
             // A boolean selection with known arms constrains its decision
             // on this path. All correlated outputs use that same input.
             const predicate = self.effect.nodes.items[@intFromEnum(check.operand)];
+            if (predicate == .suspended) {
+                if (!check.expected) return true;
+                try self.appendCheck(allocator, check);
+                return false;
+            }
             if (predicate == .select and predicate.select.control) {
                 const edge = predicate.select;
                 if (self.knownValue(edge.value)) |yes| {
@@ -722,6 +758,19 @@ pub const EffectSummary = struct {
                 node.select.value = self.followDecision(node.select.value, key, true);
                 node.select.fallback = self.followDecision(node.select.fallback, key, false);
                 if (node.select.value == node.select.fallback) return node.select.value;
+                // Restoring an aliased writer restores the reader too.
+                // This holds only for storage properties with identical
+                // values on equal places, never mere range overlap.
+                const edge = node.select;
+                if (!edge.control and edge.relation == .identity and edge.read < self.effect.ports.len and edge.write < self.effect.ports.len) {
+                    const kind = self.effect.ports[edge.read].kind;
+                    if (kind.followsStorageAlias() and self.effect.ports[edge.write].kind == kind) {
+                        const hit = self.effect.nodes.items[@intFromEnum(edge.value)];
+                        const miss = self.effect.nodes.items[@intFromEnum(edge.fallback)];
+                        if (hit == .input and hit.input == edge.write and miss == .input and miss.input == edge.read)
+                            return edge.fallback;
+                    }
+                }
             }
             const result = try self.interned.getOrPut(allocator, node);
             if (!result.found_existing) {
@@ -963,7 +1012,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .ambient, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1178,7 +1227,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .ambient, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1282,53 +1331,38 @@ pub const EffectSummary = struct {
             return self.seal(allocator);
         }
 
-        // Return just the grants suspended by this exact producer. A
-        // conditional write through an alias can leave the receipt in
-        // one arm and an unrelated loan in another. Retain the predicate
-        // and the unselected value, including any earlier suspension.
+        // Shared readers can finish in either order. Remove only matching
+        // layers and keep the original grant and any other readers. The
+        // same transformation distributes over conditional aliases.
         const Resume = struct {
-            token: FreshReceipt,
-            restored: Id,
-            otherwise: ?Id,
+            token: Id,
+            until: elementary.LoanEnd,
 
             fn descend(_: @This(), node: Node) bool {
-                return node == .select;
+                return node == .select or node == .suspended;
             }
 
             fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
-                if (node == .fresh_receipt and std.meta.eql(node.fresh_receipt, self.token)) return self.restored;
-                return self.otherwise orelse builder.intern(allocator, node);
+                if (node == .suspended and node.suspended.until == self.until and
+                    node.suspended.parts[1] == self.token) return node.suspended.parts[0];
+                return builder.intern(allocator, node);
             }
         };
 
-        fn releaseGrants(self: *Builder, allocator: std.mem.Allocator, kind: Property.Kind, token: FreshReceipt) !void {
-            var scratch: ?Coordinates = null;
-            defer if (scratch) |*index| index.deinit(allocator);
-            const coordinates = try self.effect.portIndex(allocator, &scratch);
+        fn releaseGrants(self: *Builder, allocator: std.mem.Allocator, until: elementary.LoanEnd, token: Id) !void {
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
-            const empty = try self.intern(allocator, .absent_receipt);
-            for (self.effect.ports, 0..) |property, pending| {
-                if (property.kind != kind) continue;
-                const loan = self.effect.outputs.items[pending];
-                const node = self.effect.nodes.items[@intFromEnum(loan)];
-                if (node != .select and (node != .fresh_receipt or !std.meta.eql(node.fresh_receipt, token))) continue;
-                for ([_]Property.Kind{ kind, .authority, .read_authority }) |what| {
-                    if (kind == .pending_copy and what == .read_authority) continue;
-                    const port = coordinates.get(.{ .region = property.region, .kind = what }) orelse return error.InvalidInterface;
-                    const old = self.effect.outputs.items[port];
-                    resolved.clearRetainingCapacity();
-                    const value = try mapTerms(self, allocator, loan, Resume{
-                        .token = token,
-                        .restored = if (what == kind) empty else .yes,
-                        .otherwise = if (what == kind) null else old,
-                    }, &resolved);
-                    if (value == old) continue;
-                    self.addRoot(value);
-                    self.removeRoot(old);
-                    self.effect.outputs.items[port] = value;
-                    self.effect.checks_only = false;
-                }
+            for (self.effect.ports, self.effect.outputs.items) |property, *output| {
+                if (!property.kind.isGrant()) continue;
+                const old = output.*;
+                const node = self.effect.nodes.items[@intFromEnum(old)];
+                if (node != .select and node != .suspended) continue;
+                const value = try mapTerms(self, allocator, old, Resume{ .token = token, .until = until }, &resolved);
+                if (value == old) continue;
+                self.addRoot(value);
+                self.removeRoot(old);
+                output.* = value;
+                self.effect.checks_only = false;
             }
         }
 
@@ -1338,8 +1372,8 @@ pub const EffectSummary = struct {
                 if (root.use.suspension()) |kind| {
                     const id = self.followKnownDecision(root.operand);
                     const value = self.effect.nodes.items[@intFromEnum(id)];
-                    if (self.effect.has_normal_exit and value == .fresh_receipt)
-                        try self.releaseGrants(allocator, kind, value.fresh_receipt);
+                    if (self.effect.has_normal_exit and value != .absent_receipt)
+                        try self.releaseGrants(allocator, kind, id);
                     if (!self.effect.has_normal_exit or value == .fresh_receipt or value == .absent_receipt) {
                         self.removeRoot(root.operand);
                         continue;
@@ -1946,17 +1980,61 @@ pub const EffectSummary = struct {
                     }
                     continue;
                 },
+                .loan => |loan| {
+                    const receipt = coordinates.get(loan.receipt) orelse return error.InvalidInterface;
+                    const site = instruction.diagnostic orelse return error.InvalidProperty;
+                    if (!try builder.checkAvailable(allocator, receipt, true, site))
+                        return builder.sealTerminal(allocator);
+                    const token = try builder.read(allocator, receipt, ports);
+                    for ([_]Property.Kind{ .read_authority, .authority }) |kind| {
+                        const port = coordinates.get(.{ .region = loan.region, .kind = kind }) orelse return error.InvalidInterface;
+                        const prior = try builder.read(allocator, port, ports);
+                        const shared = loan.mode == .read and kind == .read_authority;
+                        const claim = loan.phase != .lend and !shared;
+                        // A reader only borrows read access. Writes remain
+                        // suspended until the last matching reader returns,
+                        // even if the original grant was already absent.
+                        const restrict_only = loan.phase == .lend and loan.until == .completed and loan.mode == .read and kind == .authority;
+                        if (!restrict_only and !try builder.recordCheck(allocator, .{
+                            .operand = prior,
+                            .other = if (claim) token else null,
+                            .expected = true,
+                            .origin = site,
+                            .use = if (!claim) .predicate else if (loan.until == .copied) .holds_copy else .holds_execution,
+                        })) return builder.sealTerminal(allocator);
+                        if (shared) continue;
+                        switch (loan.phase) {
+                            .lend => try builder.write(allocator, port, kind, try builder.intern(allocator, .{
+                                .suspended = .{ .parts = .{ prior, token }, .until = loan.until },
+                            })),
+                            .enter_worker => try builder.write(allocator, port, kind, if (loan.mode == .exclusive) .yes else .no),
+                            .restore => {},
+                        }
+                    }
+                    if (loan.phase == .restore) {
+                        _ = try builder.recordCheck(allocator, .{
+                            .operand = token,
+                            .expected = true,
+                            .origin = null,
+                            .use = if (loan.until == .copied) .copied else .completed,
+                        });
+                    }
+                    continue;
+                },
                 .end_storage_lifetime, .retire_storage => {
                     const retire = instruction.operation == .retire_storage;
                     const region = if (retire) instruction.operation.retire_storage else instruction.operation.end_storage_lifetime.region;
                     const scope = !retire and instruction.operation.end_storage_lifetime.cause == .scope;
                     // A later synchronization cannot make an earlier
                     // end of storage safe, even on a path that diverges.
-                    for (Property.Kind.suspensions) |kind| {
-                        const loan = coordinates.get(.{ .region = region, .kind = kind }) orelse continue;
-                        const site = instruction.diagnostic orelse return error.InvalidProperty;
-                        if (!try builder.checkAvailable(allocator, loan, false, site))
-                            return builder.sealTerminal(allocator);
+                    if (scope or retire) {
+                        const write = coordinates.get(.{ .region = region, .kind = .authority }) orelse return error.InvalidInterface;
+                        if (!try builder.recordCheck(allocator, .{
+                            .operand = try builder.read(allocator, write, ports),
+                            .use = .unloaned,
+                            .expected = true,
+                            .origin = instruction.diagnostic,
+                        })) return builder.sealTerminal(allocator);
                     }
                     if (scope) {
                         if (!Property.isLexicalRegion(region)) return error.InvalidProperty;
@@ -2643,7 +2721,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .ambient, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
+            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
         };
     }
 
@@ -3500,7 +3578,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .ambient, .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .lifetime_root, .dependent, .restricted, .borrowed, .projected, .select, .fresh, .fresh_receipt, .fresh_custody => false,
+                .lifetime_root, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -3761,8 +3839,9 @@ pub const EffectSummary = struct {
         if (self.has_normal_exit) {
             for (self.ports, binding, self.outputs.items, 0..) |property, to, output, port| {
                 if (to == discarded_result) {
-                    if (port < input_count and property.kind.isCustody() and self.framedBySelection(port, binding)) continue;
+                    if (port < input_count and (property.kind.isCustody() or property.kind.isGrant()) and self.framedBySelection(port, binding)) continue;
                     if (self.outstandingDisposition(port)) |err| return err;
+                    if (property.kind.isGrant() and try self.selectsGrant(allocator, output, null)) return error.OutstandingExecution;
                 } else if (to != absent_input and !(port < framed.len and framed[port])) {
                     try pending.append(allocator, output);
                 }
@@ -3840,7 +3919,7 @@ pub const EffectSummary = struct {
                     try visitor.visit(select.read, dependency);
                     try visitor.visit(select.write, dependency);
                 },
-                .ambient, .lifetime_root, .dependent, .restricted, .borrowed, .projected, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
+                .ambient, .lifetime_root, .dependent, .restricted, .borrowed, .projected, .suspended, .constant, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
             }
         }
         return seen;
@@ -3850,6 +3929,7 @@ pub const EffectSummary = struct {
         const tag = std.meta.activeTag(node);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, tag);
+        if (node == .suspended) std.hash.autoHash(&hash, node.suspended.until);
         switch (node) {
             .constant => |value| std.hash.autoHash(&hash, value),
             .ambient => |permission| std.hash.autoHash(&hash, permission),
@@ -3858,7 +3938,7 @@ pub const EffectSummary = struct {
             // The exact comparison checks the identity relation.
             .fresh_receipt => |receipt| std.hash.autoHash(&hash, receipt.worker),
             .fresh, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
-            .dependent, .restricted, .borrowed, .projected => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
+            .dependent, .restricted, .borrowed, .projected, .suspended => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -4355,6 +4435,7 @@ pub const EffectSummary = struct {
             var left = self.nodes.items[@intFromEnum(pair.left)];
             var right = other.nodes.items[@intFromEnum(pair.right)];
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            if (left == .suspended and left.suspended.until != right.suspended.until) return false;
             if (left.identityName()) |name| {
                 const right_name = right.identityName().?.*;
                 const binding = try fresh_names.getOrPut(allocator, name.*);
@@ -4374,7 +4455,7 @@ pub const EffectSummary = struct {
                 .storage_identity => |port| if (port != right.storage_identity) return false,
                 .fresh, .fresh_custody => {},
                 .fresh_receipt => |receipt| if (receipt.worker != right.fresh_receipt.worker) return false,
-                .dependent, .restricted, .borrowed, .projected => for (left.operands(), right.operands()) |a, b|
+                .dependent, .restricted, .borrowed, .projected, .suspended => for (left.operands(), right.operands()) |a, b|
                     try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
                     const rhs = right.select;
@@ -4401,7 +4482,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .constant, .input, .ambient, .dependent, .restricted, .borrowed, .projected, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
+            .constant, .input, .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
                     if (@TypeOf(input) == @TypeOf(null)) return null;
@@ -4462,6 +4543,7 @@ pub const EffectSummary = struct {
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
             .dependent, .restricted, .borrowed, .projected => .unresolved_position,
+            .suspended => .{ .boolean = false },
             .input => |port| readEntry(input, port, self.ports[port]),
             .lifetime_root => |base| switch (self.resolveLeafWithInput(base, mapping, overlap, input).?) {
                 .storage_identity => |port| .{ .lifetime_root = mapping[port] },
@@ -4604,6 +4686,14 @@ pub const EffectSummary = struct {
         std.debug.assert(mapping.len == self.ports.len);
         for (self.checks.items) |check| {
             if (check.use.suspension() != null) continue;
+            if (check.use == .unloaned or check.use == .holds_copy or check.use == .holds_execution) {
+                const grant = self.resolveLeafWithInput(check.operand, mapping, overlap, input).?;
+                if (check.use == .unloaned and grant != .suspended) continue;
+                if (check.use != .unloaned and grant == .suspended and
+                    (check.use == .holds_copy) == (grant.suspended.until == .copied) and
+                    std.meta.eql(self.valueAt(grant.suspended.parts[1], mapping, input, invocation, overlap), self.valueAt(check.other.?, mapping, input, invocation, overlap))) continue;
+                return if (check.origin) |origin| .{ .failure = origin } else .disabled;
+            }
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
             const passed = if (check.other) |other|
                 std.meta.eql(operand, self.valueAt(other, mapping, input, invocation, overlap)) == check.expected
@@ -4664,7 +4754,7 @@ pub const EffectSummary = struct {
 
     /// Consuming the carrier alone establishes no synchronization. The
     /// return must name the same obligation under this outcome's guard.
-    pub fn exitReturnsGrant(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, input: usize, suspended: Property.Kind) !bool {
+    pub fn exitReturnsGrant(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, input: usize, suspended: elementary.LoanEnd) !bool {
         if (!self.has_normal_exit) return true;
         if (active) |tag| if (self.exitIsBooleanConstant(tag, false)) return true;
         for (self.checks.items) |root| {
@@ -4849,10 +4939,27 @@ pub const EffectSummary = struct {
         return self.entryRequires(port, output == .yes);
     }
 
+    /// A readonly view may withhold the storage grant without exercising
+    /// it. Verify the dependency, including terminal alternatives, before
+    /// binding that input to the caller's actual grant.
+    pub fn onlySuspendsWrite(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize) !bool {
+        for (self.checks.items) |check| {
+            if (try self.selectsGrant(allocator, check.operand, @intCast(port))) return false;
+            if (check.other) |second| if (try self.selectsGrant(allocator, second, @intCast(port))) return false;
+        }
+        if (!self.has_normal_exit) return true;
+        var id = self.outputs.items[port];
+        while (true) switch (self.nodes.items[@intFromEnum(id)]) {
+            .input => |coordinate| return coordinate == port,
+            .suspended => |held| id = held.parts[0],
+            else => return false,
+        };
+    }
+
     fn entryRequires(self: *const EffectSummary, port: usize, value: bool) bool {
         for (self.checks.items) |check| {
             const operand = self.nodes.items[@intFromEnum(check.operand)];
-            if (check.other == null and check.expected == value and operand == .input and operand.input == port)
+            if ((check.use == .predicate or check.use == .authorization) and check.other == null and check.expected == value and operand == .input and operand.input == port)
                 return true;
         }
         return false;
@@ -4910,6 +5017,30 @@ pub const EffectSummary = struct {
         return false;
     }
 
+    /// Only a selected grant can authorize a use. A suspended grant
+    /// keeps its predecessor for recovery, but cannot exercise it.
+    fn selectsGrant(self: *const EffectSummary, allocator: std.mem.Allocator, output: Id, entry: ?u32) !bool {
+        const node = self.nodes.items[@intFromEnum(output)];
+        if (node != .select) return if (entry) |port| node == .input and node.input == port else node == .suspended;
+        var pending: std.ArrayList(Id) = .empty;
+        defer pending.deinit(allocator);
+        try pending.append(allocator, output);
+        var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.nodes.items.len);
+        defer visited.deinit(allocator);
+        while (pending.pop()) |id| {
+            const index = @intFromEnum(id);
+            if (visited.isSet(index)) continue;
+            visited.set(index);
+            switch (self.nodes.items[index]) {
+                .select => |choice| try pending.appendSlice(allocator, &.{ choice.value, choice.fallback }),
+                .suspended => if (entry == null) return true,
+                .input => |port| if (entry == port) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn outstandingDisposition(self: *const EffectSummary, port: usize) ?error{
         OutstandingCustody,
         OutstandingAcquisitionReceipt,
@@ -4920,7 +5051,7 @@ pub const EffectSummary = struct {
                 null
             else
                 error.OutstandingCustody,
-            .execution_receipt, .pending_copy, .pending_execution => if (self.exitHasNoReceipt(port)) null else error.OutstandingExecution,
+            .execution_receipt => if (self.exitHasNoReceipt(port)) null else error.OutstandingExecution,
             .acquisition_receipt => if (self.exitHasNoReceipt(port)) null else error.OutstandingAcquisitionReceipt,
             else => null,
         };
@@ -5159,7 +5290,7 @@ pub const EffectSummary = struct {
                 else => null,
             },
             .storage_identity => |index| .{ .storage_identity = self.ports[index] },
-            .ambient, .dependent, .restricted, .borrowed, .projected => null,
+            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended => null,
             .constant => |value| .{ .boolean = value },
             .fresh => |name| .{ .fresh = name },
             .fresh_receipt => |name| .{ .fresh_receipt = name },
@@ -5261,6 +5392,13 @@ pub const EffectSummary = struct {
 
     pub const EntryRequirement = struct { property: Property, expected: bool };
 
+    pub fn deniedByWorker(self: *const EffectSummary, check: Check) bool {
+        const grant = self.nodes.items[@intFromEnum(check.operand)];
+        if (grant != .suspended) return false;
+        const receipt = self.nodes.items[@intFromEnum(grant.suspended.parts[1])];
+        return receipt == .fresh_receipt and receipt.fresh_receipt.worker != null;
+    }
+
     pub fn entryRequirement(self: *const EffectSummary, check: Check) ?EntryRequirement {
         if (check.origin == null or check.other != null or check.use != .predicate) return null;
         const operand = self.nodes.items[@intFromEnum(check.operand)];
@@ -5281,21 +5419,21 @@ pub const EffectSummary = struct {
 
     /// Read one normal exit after checking the same entry and bindings.
     pub fn readExit(self: *const EffectSummary, port: usize, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
-        const result = self.valueAt(self.outputs.items[port], mapping, input, invocation, overlap);
-        const property = self.ports[port];
-        for (self.checks.items) |root| {
-            const kind = root.use.suspension() orelse continue;
-            const grant = property.kind == .authority or (property.kind == .read_authority and kind == .pending_execution);
-            if (!grant and property.kind != kind) continue;
-            const token = self.valueAt(root.operand, mapping, input, invocation, overlap);
-            if (token == .absent_receipt) continue;
-            for (self.ports, self.outputs.items) |slot, output| {
-                if (slot.kind != kind or slot.region != property.region) continue;
-                if (std.meta.eql(token, self.valueAt(output, mapping, input, invocation, overlap)))
-                    return if (grant) .{ .boolean = true } else .absent_receipt;
+        var term = self.outputs.items[port];
+        if (self.ports[port].kind.isGrant()) grants: while (true) {
+            const grant = self.resolveLeafWithInput(term, mapping, overlap, input).?;
+            if (grant != .suspended) break;
+            const token = self.valueAt(grant.suspended.parts[1], mapping, input, invocation, overlap);
+            for (self.checks.items) |root| {
+                if (root.use.suspension() != grant.suspended.until) continue;
+                if (std.meta.eql(token, self.valueAt(root.operand, mapping, input, invocation, overlap))) {
+                    term = grant.suspended.parts[0];
+                    continue :grants;
+                }
             }
-        }
-        return result;
+            break;
+        };
+        return self.valueAt(term, mapping, input, invocation, overlap);
     }
 
     fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
@@ -11433,44 +11571,46 @@ test "compositional execution loan restores only the matching mode and receipt a
     const task: Property = .{ .region = 1, .kind = .execution_receipt };
     const other: Property = .{ .region = 2, .kind = .execution_receipt };
     const ports = [_]Property{
-        task,                                 other,                                     .{ .region = 0, .kind = .pending_execution },
-        .{ .region = 0, .kind = .authority }, .{ .region = 0, .kind = .read_authority }, .{ .region = 0, .kind = .generation },
-        .{ .region = 0, .kind = .occupancy },
+        task,                                  other,
+        .{ .region = 0, .kind = .authority },  .{ .region = 0, .kind = .read_authority },
+        .{ .region = 0, .kind = .generation }, .{ .region = 0, .kind = .occupancy },
     };
     const denied: DiagnosticId = @enumFromInt(0);
     for (std.enums.values(I.LoanMode)) |mode| {
         const start = [_]I{
             .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
             .{ .operation = .{ .property = .{ .target = other, .action = .fresh } }, .diagnostic = denied },
-        } ++ try I.executionLoan(mode, ports[2], task, .lend, denied);
+            try I.executionLoan(mode, 0, task, .completed, .lend, denied),
+        };
         var begin: I.Cursor = .{ .remaining = &start };
         var lent = try EffectSummary.publishInstructions(a, &ports, &begin);
         defer lent.deinit(a);
         const V = EffectSummary.Value;
-        const mapping = [_]u32{ 1, 2, 0, 0, 0, 0, 0 };
-        var input = [_]V{ .absent_receipt, .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
+        const mapping = [_]u32{ 1, 2, 0, 0, 0, 0 };
+        var input = [_]V{ .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
         var output: [ports.len]V = undefined;
         try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try lent.executeChecked(a, &mapping, &input, &output, 1));
-        try std.testing.expect(!output[3].boolean and output[4].boolean == (mode == .read));
-        try std.testing.expectEqualDeep(output[0], output[2]);
-        const enter = try I.executionLoan(mode, ports[2], task, .enter_worker, denied);
-        var worker = try lent.thenAccessInstructions(a, &enter);
+        try std.testing.expect(!output[2].boolean and output[3].boolean == (mode == .read));
+        const held = lent.nodes.items[@intFromEnum(lent.outputs.items[2])].suspended;
+        try std.testing.expectEqual(lent.outputs.items[0], held.parts[1]);
+        const enter = try I.executionLoan(mode, 0, task, .completed, .enter_worker, denied);
+        var worker = try lent.thenAccessInstructions(a, &.{enter});
         defer worker.deinit(a);
         try std.testing.expect(try worker.executeChecked(a, &mapping, &input, &output, 1) == .normal);
-        try std.testing.expect(output[4].boolean);
-        try std.testing.expectEqual(mode == .exclusive, output[3].boolean);
+        try std.testing.expect(output[3].boolean);
+        try std.testing.expectEqual(mode == .exclusive, output[2].boolean);
         for (std.enums.values(I.LoanMode)) |restore_mode| {
             for ([_]Property{ task, other }, 0..) |token, index| {
-                const finish = try I.executionLoan(restore_mode, ports[2], token, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied }};
+                const finish = [_]I{ try I.executionLoan(restore_mode, 0, token, .completed, .restore, denied), .{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied } };
                 var end: I.Cursor = .{ .remaining = &finish };
                 var restore = try EffectSummary.publishInstructions(a, &ports, &end);
                 defer restore.deinit(a);
                 var joined = try lent.then(a, &restore);
                 defer joined.deinit(a);
                 for (0..4) |flags| {
-                    input[3].boolean = flags & 1 != 0;
-                    input[4].boolean = flags & 2 != 0;
-                    const allowed = mode == restore_mode and index == 0 and flags == 3;
+                    input[2].boolean = flags & 1 != 0;
+                    input[3].boolean = flags & 2 != 0;
+                    const allowed = mode == restore_mode and index == 0 and (flags == 3 or (mode == .read and flags == 2));
                     const expected: EffectSummary.Outcome = if (allowed) .normal else .{ .failure = denied };
                     try std.testing.expectEqualDeep(expected, try joined.executeChecked(a, &mapping, &input, &output, 1));
                     if (allowed) {
@@ -11492,23 +11632,24 @@ test "compositional exclusive loan cannot escape a retired frame through its rec
     const task: Property = .{ .region = 0, .kind = .execution_receipt };
     const place = Property.lexicalRegion(0);
     const ports = [_]Property{
-        task,                                     .{ .region = place, .kind = .pending_execution },
-        .{ .region = place, .kind = .authority }, .{ .region = place, .kind = .read_authority },
+        task,
+        .{ .region = place, .kind = .authority },
+        .{ .region = place, .kind = .read_authority },
     };
     const denied: DiagnosticId = @enumFromInt(0);
-    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, ports[1], .{ .region = 0, .kind = .acquisition_receipt }, .restore, denied));
+    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, place, .{ .region = 0, .kind = .acquisition_receipt }, .completed, .restore, denied));
     const start = [_]I{
-        .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_receipt } } },
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .set = true } } } },
         .{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = true } } } },
-        .{ .operation = .{ .property = .{ .target = ports[3], .action = .{ .set = true } } } },
-    } ++ try I.executionLoan(.exclusive, ports[1], task, .lend, denied);
+        try I.executionLoan(.exclusive, place, task, .completed, .lend, denied),
+    };
     var flow: EffectSummary.Closure = .{};
     defer flow.deinit(a);
     try flow.effects.ensureUnusedCapacity(a, 1);
     var begin: I.Cursor = .{ .remaining = &start };
     flow.effects.appendAssumeCapacity(try EffectSummary.publishInstructions(a, &ports, &begin));
     try std.testing.expectError(error.OutstandingExecution, flow.projectBoundary(a, ports[0..1], 1, &.{}));
-    const end = try I.executionLoan(.exclusive, ports[1], task, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied }};
+    const end = [_]I{ try I.executionLoan(.exclusive, place, task, .completed, .restore, denied), .{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied } };
     var finish: I.Cursor = .{ .remaining = &end };
     var complete = try EffectSummary.publishInstructions(a, &ports, &finish);
     defer complete.deinit(a);
@@ -11726,17 +11867,18 @@ test "compositional release resolves only the matching suspension on the lender 
     const source = Property.lexicalRegion(0);
     const capture = Property.lexicalRegion(1);
     const ports = [_]Property{
-        task,                                           .{ .region = 1, .kind = .execution_receipt },
-        .{ .region = source, .kind = .pending_copy },   .{ .region = source, .kind = .authority },
-        .{ .region = source, .kind = .read_authority }, .{ .region = capture, .kind = .pending_execution },
-        .{ .region = capture, .kind = .authority },     .{ .region = capture, .kind = .read_authority },
-        .{ .region = capture, .kind = .generation },    .{ .region = capture, .kind = .occupancy },
+        task,                                        .{ .region = 1, .kind = .execution_receipt },
+        .{ .region = source, .kind = .authority },   .{ .region = source, .kind = .read_authority },
+        .{ .region = capture, .kind = .authority },  .{ .region = capture, .kind = .read_authority },
+        .{ .region = capture, .kind = .generation }, .{ .region = capture, .kind = .occupancy },
     };
     const denied: DiagnosticId = @enumFromInt(0);
     const start = [_]I{
         .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
         .{ .operation = .{ .property = .{ .target = ports[1], .action = .fresh } }, .diagnostic = denied },
-    } ++ try I.executionLoan(.read, ports[2], task, .lend, denied) ++ try I.executionLoan(.exclusive, ports[5], task, .lend, denied);
+        try I.executionLoan(.read, source, task, .copied, .lend, denied),
+        try I.executionLoan(.exclusive, capture, task, .completed, .lend, denied),
+    };
     var stream: I.Cursor = .{ .remaining = &start };
     var lent = try EffectSummary.publishInstructions(a, &ports, &stream);
     defer lent.deinit(a);
@@ -11761,22 +11903,72 @@ test "compositional release resolves only the matching suspension on the lender 
     defer refused.deinit(a);
     var direct = try lent.thenBound(a, &refused, &.{0});
     defer direct.deinit(a);
-    const mapping = [_]u32{ 0, 1, 2, 2, 2, 3, 3, 3, 3, 3 };
-    var input = [_]V{ .absent_receipt, .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
+    const mapping = [_]u32{ 0, 1, 2, 2, 3, 3, 3, 3 };
+    var input = [_]V{ .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
     var output: [ports.len]V = undefined;
     for ([_]bool{ false, true }) |occupied| {
-        input[9].boolean = occupied;
+        input[7].boolean = occupied;
         for ([_]*const EffectSummary{ &accepted, &wrong, &ended, &direct }, 0..) |after, index| {
             try std.testing.expect(try after.executeChecked(a, &mapping, &input, &output, 1) == .normal);
-            try std.testing.expectEqualDeep(input[2..5], output[2..5]);
+            try std.testing.expectEqualDeep(input[2..4], output[2..4]);
             if (index >= 2) {
-                try std.testing.expectEqualDeep(input[5..], output[5..]);
+                try std.testing.expectEqualDeep(input[4..], output[4..]);
                 try std.testing.expect(output[0] == .absent_receipt);
             } else {
-                try std.testing.expectEqualDeep(output[0], output[5]);
-                try std.testing.expect(!output[6].boolean and !output[7].boolean);
+                const held = after.nodes.items[@intFromEnum(after.outputs.items[4])].suspended;
+                try std.testing.expectEqual(after.outputs.items[0], held.parts[1]);
+                try std.testing.expect(!output[4].boolean and !output[5].boolean);
             }
             for (after.checks.items) |root| try std.testing.expect(root.use.suspension() == null);
         }
+    }
+}
+
+test "compositional release removes exactly one reader and never creates authority" {
+    const a = std.testing.allocator;
+    const I = elementary.Instruction;
+    const V = EffectSummary.Value;
+    const ports = [_]Property{
+        .{ .kind = .execution_receipt, .region = 1 },
+        .{ .kind = .execution_receipt, .region = 2 },
+        .{ .kind = .authority, .region = 0 },
+        .{ .kind = .read_authority, .region = 0 },
+    };
+    const denied: DiagnosticId = @enumFromInt(0);
+    var loans: I.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .fresh } }, .diagnostic = denied },
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .fresh } }, .diagnostic = denied },
+        try I.executionLoan(.read, 0, ports[0], .completed, .lend, denied),
+        try I.executionLoan(.read, 0, ports[1], .completed, .lend, denied),
+    } };
+    var both = try EffectSummary.publishInstructions(a, &ports, &loans);
+    defer both.deinit(a);
+    try std.testing.expect(try both.onlySuspendsWrite(a, 2));
+    var finish: I.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .{ .release_loan = .completed } } } },
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .consume_receipt } }, .diagnostic = denied },
+    } };
+    var complete = try EffectSummary.publishInstructions(a, ports[0..1], &finish);
+    defer complete.deinit(a);
+    for ([_]u32{ 0, 1 }) |first| {
+        var one = try both.thenBound(a, &complete, &.{first});
+        defer one.deinit(a);
+        var none = try one.thenBound(a, &complete, &.{1 - first});
+        defer none.deinit(a);
+        // An independent revocation cannot be undone by completion.
+        var revoked = try one.thenAccessInstructions(a, &.{.{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = false } } } }});
+        defer revoked.deinit(a);
+        var finished = try revoked.thenBound(a, &complete, &.{1 - first});
+        defer finished.deinit(a);
+        for ([_]bool{ false, true }) |writable| {
+            const entry = [_]V{ .absent_receipt, .absent_receipt, .{ .boolean = writable }, .{ .boolean = true } };
+            var exit: [ports.len]V = undefined;
+            for ([_]*const EffectSummary{ &both, &one, &none, &finished }, 0..) |effect, index| {
+                try std.testing.expect(try effect.executeChecked(a, &.{ 1, 2, 0, 0 }, &entry, &exit, 1) == .normal);
+                try std.testing.expectEqual(index == 2 and writable, exit[2].boolean);
+                try std.testing.expect(exit[3].boolean);
+            }
+        }
+        for (none.nodes.items) |node| try std.testing.expect(node != .suspended and node != .fresh_receipt);
     }
 }

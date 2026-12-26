@@ -14,9 +14,10 @@ the migration. The compositional checker verifies typed
 worker ingress and [submission through a provider](safety_consolidation.md#submission-and-recovery)
 with a known receiver layout. Controls 473 to 476X use public APIs
 without System. They cover rejection, cleanup, two independent submissions
-and early access. Keep explicit join, forwarding, shared captures and
-heterogeneous dispatch separate from that result. Verification of owned
-worker payloads and receipts retained in opaque storage remains open.
+and early access. Controls 01, 03, 06X through 08X, 10X and 11X
+exercise explicit join, shared readers and access before completion.
+General forwarding under erasure, owned worker payloads and receipts
+retained in opaque storage remain open.
 
 ## Principles to preserve
 

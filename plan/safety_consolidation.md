@@ -377,11 +377,11 @@ The [lend and worker checks](../src/4_semantics/safety/function_effects.zig)
 establish the following parts of the protocol independently.
 
 1. **Lend.** Read the packet for its synchronous copy. Bind captures
-   using exact entry paths and saved observations. Check both grants,
-   separation between the packet and loans and separation among exclusive
-   loans. Suspend writes to the packet and both grants on each exclusive
-   capture with the same fresh receipt. A full initial grant is required
-   even for the packet so restoration cannot manufacture write authority.
+   using exact entry paths and saved observations. Check separation
+   between the packet and loans and between captures of a single offer.
+   Check both grants for the mutable packet and exclusive captures.
+   A readonly capture requires read access alone. Suspend writes to
+   the packet and both grants on each exclusive capture.
    The worker receives a private copy and never restores the source.
    Composing the copy event with an inferred wrapper releases the source
    alone. Refusal restores all grants and consumes the provisional token.
@@ -390,12 +390,15 @@ establish the following parts of the protocol independently.
    the sealed obligation during ordinary cleanup. The caller cannot
    choose a different packet during recovery. A callback or layout
    cannot be replaced after preparation.
-   Suspension duration belongs to the loan, separate from the mode of
-   access and the identity of the worker. `pending_copy` and
-   `pending_execution` name the same receipt. Check both obligations
-   before ending a storage lifetime, including lexical expiry before
-   divergence. Readonly captures still need to suspend other writers
-   without acquiring a write grant through a readonly reference.
+   Each suspended grant contains its previous value, the receipt and
+   the event that ends the loan. The checker no longer allocates pending
+   receipt coordinates on every candidate region. Readonly captures
+   suspend writes through other aliases without gaining write authority.
+   Distinct readers can finish in either order. Removing a matching
+   suspension preserves the others, including a pre-existing denial.
+   End of storage checks for remaining loans, even before divergence.
+   The lifetime of the sealed carrier and that of the packet remain
+   separate obligations.
 2. **Bind.** The checker verifies the typed worker input and output,
    including unused inputs and same-width signedness substitutions.
    The receipt names the selected worker independently of its signature.
