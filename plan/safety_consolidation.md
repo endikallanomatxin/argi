@@ -730,6 +730,16 @@ through nested restrictions and copies. An independently selected address
 has its own event identity. The library must invalidate the shared bound
 before changing an occupied position through any such selection.
 
+The establishing parent can expire while the selection and occupancy
+anchors remain live. The frontend control `compositional slot observations`
+uses two independent anchors. An unused loan may expire. Reading it
+locally or through a helper must fail before an unconditional abort.
+Checking only on retirement misses that violation. The graph control
+`compositional backing follows` compares 256 combinations of branch,
+snapshot and availability against direct selection. A common outer
+restriction applies after joining the two bounded views. This removed
+the mutable parent observation ports on acquired regions.
+
 The `array_view_live` and `array_view_stale` programs exercise the success
 payload of `get_reference` without System. The frontend test also reuses
 a position after pop with spare capacity and compares successful and failed

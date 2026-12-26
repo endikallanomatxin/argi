@@ -1141,18 +1141,18 @@ pub const FunctionEffects = struct {
                             staging = Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + graph.nodes.items.len) orelse return error.GraphTooLarge);
                         if (first) {
                             first = false;
-                            try appendBacking(allocator, &ports, try privateBacking(graph, site.*));
+                            try appendStoragePorts(allocator, &ports, try privateBacking(graph, site.*), .acquired);
                         } else {
-                            try appendBacking(allocator, &ports, Property.lexicalRegion(std.math.cast(u31, next_private) orelse return error.GraphTooLarge));
+                            try appendStoragePorts(allocator, &ports, Property.lexicalRegion(std.math.cast(u31, next_private) orelse return error.GraphTooLarge), .acquired);
                             next_private += 1;
                         }
                     }
                     continue;
                 }
                 const region = try privateBacking(graph, site.*);
-                try appendBacking(allocator, &ports, region);
+                try appendStoragePorts(allocator, &ports, region, .acquired);
             }
-            if (staging) |region| try appendBacking(allocator, &ports, region);
+            if (staging) |region| try appendStoragePorts(allocator, &ports, region, .acquired);
 
             const backing_end = ports.items.len;
             // A by-value parameter starts in an initialized local slot.
@@ -1172,7 +1172,7 @@ pub const FunctionEffects = struct {
                 if ((uses.get(binding) orelse Uses{}).address == .none or value_shape.describe(graph, graph.binding(binding).ty) != .virtual) continue;
                 const region = Property.lexicalRegion(std.math.cast(u31, @intFromEnum(binding)) orelse return error.GraphTooLarge);
                 try snapshots.coordinates.put(allocator, binding, .{ .region = region });
-                try appendStoragePorts(allocator, &ports, region);
+                try appendStoragePorts(allocator, &ports, region, .lexical);
                 try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
             }
 
@@ -1259,7 +1259,7 @@ pub const FunctionEffects = struct {
                         const slot = try snapshots.coordinates.getOrPutValue(allocator, local, .{ .region = region });
                         slot.value_ptr.region = region;
                         slot.value_ptr.shareable = use.shared;
-                        try appendStoragePorts(allocator, &ports, region);
+                        try appendStoragePorts(allocator, &ports, region, .lexical);
                         if (use.shared) try ports.append(allocator, .{ .region = region, .kind = .shared });
                         try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
                         if (borrowed_record or addressed_handle) {
@@ -1450,7 +1450,7 @@ pub const FunctionEffects = struct {
             }
             for (boundary.items) |formal| {
                 if (formal.property.kind != .value_occupied or formal.projections.len != 0) continue;
-                try appendStoragePorts(allocator, &ports, try lexicalOwner(formal.binding));
+                try appendStoragePorts(allocator, &ports, try lexicalOwner(formal.binding), .lexical);
             }
             for (flow.blocks) |block| {
                 if (block.action == .destination and block.action.destination.phase == .capture) {
@@ -1465,7 +1465,7 @@ pub const FunctionEffects = struct {
                 if (cleanup.target == .explicit or block.cleanup == .field) {
                     // A consumed child needs a receiver distinct from its live parent.
                     field_receiver = Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + graph.nodes.items.len + 1) orelse return error.GraphTooLarge);
-                    try appendStoragePorts(allocator, &ports, field_receiver.?);
+                    try appendStoragePorts(allocator, &ports, field_receiver.?, .lexical);
                 }
             }
 
@@ -2466,10 +2466,13 @@ pub const FunctionEffects = struct {
                                     continue;
                                 }
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
-                                const fresh = transfer.value == .fresh_storage;
+                                const acquisition = if (transfer.value == .fresh_storage)
+                                    try privateBacking(graph, if (write) |update| callProjection(graph, update.operand).site else statement)
+                                else
+                                    null;
                                 const derived = transfer.value == .selected_storage;
                                 const view = transfer.value == .reference_view and !registry.preservesReferenceStorage(graph, function_info);
-                                const attach = (fresh or derived or view or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
+                                const attach = (acquisition != null or derived or view or transfer.value == .inherited_storage or transfer.value == .inherited_reference) and function_info.output.len == 1;
                                 const retire = transfer.value == .retire_storage;
                                 if (attach and write == null and node != .function_call) return error.UnsupportedStorageEstablishment;
                                 const movement = registry.opaqueTransfer(primitive);
@@ -2528,9 +2531,7 @@ pub const FunctionEffects = struct {
                                         const demand = try primitiveArgument(graph, formals, arguments, ordinal);
                                         const source: ValueSource = .{ .site = demand, .path = &.{} };
                                         const receipt = try source.property(allocator, graph, boundary.items, &snapshots, .acquisition_receipt);
-                                        if (fresh) {
-                                            const site = if (write) |update| callProjection(graph, update.operand).site else statement;
-                                            const region = try privateBacking(graph, site);
+                                        if (acquisition) |region| {
                                             try reads.append(allocator, .{
                                                 .operation = .{ .establish_storage = .{
                                                     .receipt = receipt,
@@ -2539,8 +2540,6 @@ pub const FunctionEffects = struct {
                                                 } },
                                                 .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.receipt_required_step),
                                             });
-                                            try transportObservation(allocator, region, dependency orelse return error.InvalidInterface, statement, &sites, &reads);
-                                            dependency = .{ .region = region, .observation = .{ .region = region, .kind = .generation } };
                                         } else try appendAccessCheck(allocator, &sites, &reads, statement, DiagnosticSite.receipt_required_step, .{
                                             .target = receipt,
                                             .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_available = true },
@@ -2584,9 +2583,15 @@ pub const FunctionEffects = struct {
                                         if (if (derived or view or transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
                                             return error.UnsupportedStorageEstablishment;
                                         const source = dependency orelse return error.InvalidInterface;
-                                        if (fresh or derived) {
+                                        if (acquisition) |region| {
+                                            try transportObservation(allocator, target.region, .current(region), statement, &sites, &reads);
+                                            try reads.append(allocator, .{
+                                                .operation = .{ .observe = .{ .source = source, .destination = target.region, .mode = .restrict } },
+                                                .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
+                                            });
+                                        } else if (derived) {
                                             try transportObservation(allocator, target.region, source, statement, &sites, &reads);
-                                            if (derived) try reads.append(allocator, .{ .operation = .{ .derive_storage = .{
+                                            try reads.append(allocator, .{ .operation = .{ .derive_storage = .{
                                                 .target = target.region,
                                                 .backing = backing orelse return error.UnsupportedStorageEstablishment,
                                             } } });
@@ -3115,7 +3120,6 @@ pub const FunctionEffects = struct {
                 if (coordinate >= backing_start and coordinate < backing_end) {
                     const action: effect_instruction.Action = switch (property.kind) {
                         .generation => .fresh,
-                        .reference_origin, .generation_snapshot => .clear_observation,
                         .acquisition_origin => .clear_receipt,
                         .custody => .clear_custody,
                         .authority, .read_authority, .occupancy, .backing_valid => .{ .set = false },
@@ -3503,7 +3507,7 @@ pub const FunctionEffects = struct {
 
             var ports: std.ArrayList(Property) = .empty;
             defer ports.deinit(allocator);
-            try appendStoragePorts(allocator, &ports, 0);
+            try appendStoragePorts(allocator, &ports, 0, .lexical);
             const inputs = try allocator.alloc(Port, ports.items.len);
             errdefer allocator.free(inputs);
             for (inputs, ports.items) |*port, property|
@@ -3669,17 +3673,15 @@ pub const FunctionEffects = struct {
             return Property.lexicalRegion(std.math.cast(u31, graph.bindings.items.len + @as(usize, @intFromEnum(site))) orelse return error.GraphTooLarge);
         }
 
-        fn appendBacking(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32) !void {
-            try appendStoragePorts(allocator, ports, region);
-            try ports.appendSlice(allocator, &.{
-                .{ .region = region, .kind = .acquisition_origin },
-                .{ .region = region, .kind = .reference_origin },
-            });
-        }
-
-        fn appendStoragePorts(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32) !void {
+        // A region owns the storage state. The establishing parent is a
+        // bound of its observation, never a second reference slot on it.
+        fn appendStoragePorts(allocator: std.mem.Allocator, ports: *std.ArrayList(Property), region: u32, storage: enum { lexical, acquired }) !void {
+            const extra: Property.Kind = switch (storage) {
+                .lexical => .generation_snapshot,
+                .acquired => .acquisition_origin,
+            };
             try ports.appendSlice(allocator, &semantics.regionPorts(region));
-            for ([_]Property.Kind{ .generation_snapshot, .read_authority, .backing_valid }) |kind|
+            for ([_]Property.Kind{ extra, .read_authority, .backing_valid }) |kind|
                 try ports.append(allocator, .{ .region = region, .kind = kind });
         }
 
@@ -4866,7 +4868,7 @@ pub const FunctionEffects = struct {
                 const region = Property.lexicalRegion(std.math.cast(u31, ordinal) orelse return error.GraphTooLarge);
                 const property: Property = .{ .region = region, .kind = if (exposed) .generation else .occupancy };
                 if (exposed) {
-                    try appendStoragePorts(self.allocator, self.ports, region);
+                    try appendStoragePorts(self.allocator, self.ports, region, .lexical);
                     if (self.local) try self.ports.append(self.allocator, .{ .region = region, .kind = .shared });
                 } else try self.ports.append(self.allocator, property);
                 try self.values.append(self.allocator, .{

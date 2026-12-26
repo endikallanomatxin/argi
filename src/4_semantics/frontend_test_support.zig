@@ -5676,6 +5676,54 @@ test "compositional opaque extraction binds an unknown decision once" {
     }
 }
 
+test "compositional slot observations retain the establishing bound through use and calls" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\read := (.source: &UInt32) -> (.value: UInt32) { value = source& }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    release ::= Virtual#(Deallocator)($&ffi)
+        \\    anchor ::= erase_reference#(ForeignFunctionInterface)(.base = $&ffi).reference
+        \\    parent :: UInt8 = 0
+        \\    other :: UInt8
+        \\    key ::= erase_reference#(UInt8)(.base = &parent).reference
+        \\    attempt ::= acquire_heap_storage(.size = 32, .alignment = 8, .ffi = $&ffi)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~item {
+        \\            range ::= establish_allocation(.storage = ~item, .size = 16, .alignment = 8, .deallocator = release, .anchor = key).allocation
+        \\            word: UInt32 = 41
+        \\            raw ::= raw_pointer#(UInt32)(.address = range.data.address).raw
+        \\            slot ::= trusted_establish_allocation_slot#(UInt32)(.allocation = &range, .slot = raw, .anchor = anchor).reference
+        \\            trusted_opaque_move_in#(UInt32, Allocation)(.storage = $&range, .destination = slot, .source = word)
+        \\            again ::= trusted_establish_allocation_slot#(UInt32)(.allocation = &range, .slot = raw, .anchor = anchor).reference
+        \\            saved ::= trusted_opaque_borrow#(UInt32)(.slot = again, .on = anchor).reference
+    ;
+    const end = "\n        }\n    }\n}";
+    const local = "\n            if saved& != 41 { abort }";
+    const indirect = "\n            if read(.source = saved).value != 41 { abort }";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "live_bounds",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ local ++ indirect ++ "\n            deinit(.self = $&range)" ++ end }},
+    }, .{}));
+    // Suppress normal cleanup. A use must check both generations even
+    // when no later access to the owner could reveal the expired bound.
+    const expired = prefix ++ "\n            relocate($&parent, $&other)";
+    const stop = "\n            abort" ++ end;
+    _ = try environment.check(.{
+        .name = "unused_after_expiry",
+        .files = &.{.{ .path = "main.rg", .code = expired ++ stop }},
+    });
+    inline for (.{ local, indirect }, .{ "saved& != 41", "& }" }, .{ "expired_local", "expired_callee" }) |use, marker, name| {
+        _ = try environment.check(.{
+            .name = name,
+            .files = &.{.{ .path = "main.rg", .code = expired ++ use ++ stop }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = marker },
+        });
+    }
+}
+
 test "compositional opaque transfer checks both lifetimes and consumes its selected handle" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

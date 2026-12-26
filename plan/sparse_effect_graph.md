@@ -412,6 +412,17 @@ expose the reaching state, including vacancy. Ending a borrow ends the
 grant. It cannot reset the contents or manufacture a new generation of
 the referent. End storage when its actual lifetime ends.
 
+An established address is an observation of a fresh region restricted
+by the saved parent observation. The anchor can be different from the
+one used later to select a slot or borrow a value. Carry the restriction
+in the origin and snapshot so any later use checks the full chain, even
+on a path with no cleanup or normal return. A region can be the unique
+physical target of several differently bounded views. Strip bounds only
+to compare locations or route a write. Keep each argument's own view
+on entry and never install it as an unchanged physical postcondition.
+For a conditional observation, project both halves under the same
+decisions and check every reaching constructor before using its parts.
+
 Field observations depend on both the enclosing generation and the
 selected owner's version. Destroying a field ends the value in that
 position and advances its version. The operand used to destroy it may

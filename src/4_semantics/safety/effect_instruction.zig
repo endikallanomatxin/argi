@@ -284,8 +284,9 @@ pub const Instruction = struct {
 
     pub const ObservationAccess = struct {
         origin: Property,
-        /// Validate the selected backing's parent as well. Formal inputs
-        /// in this set carry the parent obligation to their callers.
+        /// Require an acquired target. Formal inputs in this set carry
+        /// the provenance obligation to their callers. Lifetime bounds
+        /// belong to the observation and are checked on every use.
         checked_inputs: ?[]const u32 = null,
         use: union(enum) {
             /// Establishes only temporal validity. Forming a dependency
