@@ -2456,10 +2456,12 @@ pub const FunctionEffects = struct {
                                         return error.UnsupportedOpaquePayload;
                                     const original = try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, source, &.{}, .unavailable) orelse return error.UnsupportedProjection;
                                     const bound = try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, anchor, &.{}, .unavailable) orelse return error.UnsupportedProjection;
-                                    if (bound.bundle_region == target.region) return error.UnsupportedBody;
-                                    try transportObservation(allocator, target.region, original, statement, &sites, &ops);
                                     try ops.append(allocator, .{
-                                        .operation = .{ .observe = .{ .destination = target.region, .source = bound, .mode = if (borrow) .borrow else .restrict } },
+                                        .operation = .{ .observe = .{
+                                            .source = original,
+                                            .destination = target.region,
+                                            .mode = if (borrow) .{ .borrow = bound } else .{ .restrict = bound },
+                                        } },
                                         .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                     });
                                     try appendInstructions(allocator, edge_arena.allocator(), &identity, ops.items, edge.destination, &row.transitions);
@@ -2545,7 +2547,7 @@ pub const FunctionEffects = struct {
                                             .action = if (transfer.consumes_storage_input != null) .consume_receipt else .{ .require_available = true },
                                         });
                                     }
-                                    var backing: ?u32 = null;
+                                    var backing: ?ReferenceOperand = if (acquisition) |region| .current(region) else null;
                                     if (transfer.observed_storage_input) |path| {
                                         if (path.storage_domain != null) return error.UnsupportedBody;
                                         const operand = try primitiveArgument(graph, formals, arguments, path.input_index);
@@ -2553,7 +2555,7 @@ pub const FunctionEffects = struct {
                                             try resolveReadReference(graph, allocator, boundary.items, &snapshots, operand, &sites, &reads)
                                         else
                                             try resolveReference(graph, allocator, boundary.items, &snapshots, operand, path.projections);
-                                        backing = address.bundle_region;
+                                        backing = address;
                                         if (address.originProperty() == null) {
                                             // Only a formal backing can defer its provenance proof to the caller.
                                             try requireFormalBacking(snapshots.checked_inputs.items, address);
@@ -2583,18 +2585,15 @@ pub const FunctionEffects = struct {
                                         if (if (derived or view or transfer.value == .inherited_reference) result.shape != .reference else !result.carries_address)
                                             return error.UnsupportedStorageEstablishment;
                                         const source = dependency orelse return error.InvalidInterface;
-                                        if (acquisition) |region| {
-                                            try transportObservation(allocator, target.region, .current(region), statement, &sites, &reads);
+                                        if (acquisition != null or derived) {
                                             try reads.append(allocator, .{
-                                                .operation = .{ .observe = .{ .source = source, .destination = target.region, .mode = .restrict } },
+                                                .operation = .{ .observe = .{
+                                                    .source = backing orelse return error.UnsupportedStorageEstablishment,
+                                                    .destination = target.region,
+                                                    .mode = if (derived) .{ .select_slot = source } else .{ .restrict = source },
+                                                } },
                                                 .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                             });
-                                        } else if (derived) {
-                                            try transportObservation(allocator, target.region, source, statement, &sites, &reads);
-                                            try reads.append(allocator, .{ .operation = .{ .derive_storage = .{
-                                                .target = target.region,
-                                                .backing = backing orelse return error.UnsupportedStorageEstablishment,
-                                            } } });
                                         } else {
                                             try reads.append(allocator, .{
                                                 .operation = .{ .observe = .{ .source = source, .destination = target.region, .mode = .lifetime } },

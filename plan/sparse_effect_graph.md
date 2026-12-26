@@ -646,6 +646,13 @@ outputs. Prior obligations keep their original operands. Two selections
 can share both dependencies without being copies. Their names prove
 neither physical separation nor independent ownership.
 
+Selection, borrowing and restriction read the same two operands in
+`observe`. Load the target and bound before installing either result.
+An argument with a known place still carries its caller's snapshot.
+Providing it directly or through a saved value must publish equivalent
+effects. No intermediate slot is needed to recover an address, and an
+overlapping destination cannot overwrite the other operand mid-operation.
+
 **Audit the invariant's writers.** A method that changes a private length
 or capacity can invalidate a trusted read elsewhere. Include every writer,
 including helpers in other bundled core modules with private access. The

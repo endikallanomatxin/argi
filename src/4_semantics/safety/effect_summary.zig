@@ -1891,72 +1891,56 @@ pub const EffectSummary = struct {
                 .observe => |transfer| {
                     const source = transfer.source;
                     const destination = transfer.destination;
-                    const capture = source.observation.kind == .generation;
-                    if (capture) {
-                        if (source.bundle_region != null or source.observation.region != source.region) return error.InvalidProperty;
-                    } else if (source.observation.kind != .generation_snapshot) return error.InvalidProperty;
                     const moving = transfer.mode == .move;
                     if (moving and (!std.meta.eql(source, elementary.ObservationSource.stored(source.region)) or
                         source.region == destination or instruction.parallel_copy)) return error.InvalidProperty;
-                    const bound = transfer.mode == .restrict or transfer.mode == .borrow;
-                    // A stored reference consists of its origin and snapshot.
-                    // A backing port alongside a generation belongs to the
-                    // referent. Only detached bundles carry a validity bit.
+                    const bound: ?elementary.ObservationSource = switch (transfer.mode) {
+                        .restrict, .borrow, .select_slot => |anchor| anchor,
+                        else => null,
+                    };
+                    if (bound != null and instruction.parallel_copy) return error.InvalidProperty;
+                    // A region owns its own backing validity. Only a detached
+                    // observation carries the target's backing bit with it.
                     const detached = !coordinates.contains(.{ .region = destination, .kind = .generation }) and
                         coordinates.contains(.{ .region = destination, .kind = .backing_valid });
-                    const live = if (capture or bound or detached) live: {
-                        const backing = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
-                        break :live try builder.read(allocator, backing, ports);
-                    } else Id.no;
-                    if (bound and instruction.parallel_copy) return error.InvalidProperty;
-                    if ((capture or bound) and !try builder.recordCheck(allocator, .{
+                    const capture = source.observation.kind == .generation;
+                    const live = if (capture or detached) try Observation.backing(&builder, allocator, coordinates, source) else Id.no;
+                    if (capture and !try builder.recordCheck(allocator, .{
                         .operand = live,
                         .expected = true,
                         .origin = instruction.diagnostic,
                     })) return builder.sealTerminal(allocator);
 
-                    // Read the complete source before replacing any destination
-                    // component. Even self-assignment preserves an old version.
-                    var saved: Observation = .{
-                        .origin = if (source.originProperty()) |property|
-                            try builder.read(allocator, coordinates.get(property) orelse return error.InvalidInterface, ports)
-                        else
-                            try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .generation }) orelse return error.InvalidInterface }),
-                        .snapshot = try builder.read(allocator, coordinates.get(source.observation) orelse return error.InvalidInterface, ports),
-                    };
-                    // A stored projection has exactly the same shape as
-                    // one passed to a call or returned inside a value.
-                    if (source.projection) |projection| {
-                        if (projection.kind != .value_generation or source.originProperty() != null) return error.InvalidProperty;
-                        const field = coordinates.get(projection) orelse return error.InvalidInterface;
-                        saved = .{
-                            .origin = try builder.intern(allocator, .{ .projected = .{ try builder.intern(allocator, .{ .storage_identity = field }), saved.origin } }),
-                            .snapshot = try builder.intern(allocator, .{ .projected = .{ try builder.read(allocator, field, ports), saved.snapshot } }),
-                        };
+                    // Read both complete terms before committing any component.
+                    // Neither operand needs a separate slot to name its origin.
+                    var saved = try Observation.load(&builder, allocator, coordinates, source);
+                    if (bound) |anchor| {
+                        if (!try builder.recordCheck(allocator, .{
+                            .operand = try Observation.backing(&builder, allocator, coordinates, anchor),
+                            .expected = true,
+                            .origin = instruction.diagnostic,
+                        })) return builder.sealTerminal(allocator);
+                        const other = try Observation.load(&builder, allocator, coordinates, anchor);
+                        const name = if (transfer.mode == .select_slot) try builder.freshName() else null;
+                        for ([_]*Id{ &saved.origin, &saved.snapshot }, [_]Id{ other.origin, other.snapshot }) |target, dependency| {
+                            const pair = [2]Id{ target.*, dependency };
+                            target.* = try builder.intern(allocator, switch (transfer.mode) {
+                                .restrict => .{ .restricted = pair },
+                                .borrow => .{ .borrowed = pair },
+                                .select_slot => .{ .dependent = .{ .name = name.?, .parts = pair } },
+                                else => unreachable,
+                            });
+                        }
+                    } else if (transfer.mode == .share) {
+                        if (!capture or source.projection != null) return error.InvalidProperty;
+                        saved.origin = try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .shared }) orelse return error.InvalidInterface });
+                    } else if (transfer.mode == .lifetime) {
+                        saved.origin = try builder.intern(allocator, .{ .lifetime_root = saved.origin });
                     }
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ saved.origin, saved.snapshot, if (capture) .yes else live }) |kind, value| {
-                        // A storage boundary owns its own backing validity.
-                        // Retargeting the observation never changes that storage.
                         if (kind == .backing_valid and !detached) continue;
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
-                        const result = switch (transfer.mode) {
-                            .copy, .move => value,
-                            .share => if (!capture or source.projection != null) return error.InvalidProperty else if (kind == .reference_origin)
-                                try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .shared }) orelse return error.InvalidInterface })
-                            else
-                                value,
-                            .lifetime => if (kind == .reference_origin)
-                                try builder.intern(allocator, .{ .lifetime_root = value })
-                            else
-                                value,
-                            .borrow => if (kind == .backing_valid) continue else try builder.intern(allocator, .{ .borrowed = .{
-                                try builder.read(allocator, target, ports), value,
-                            } }),
-                            .restrict => if (kind == .backing_valid) continue else try builder.intern(allocator, .{ .restricted = .{
-                                try builder.read(allocator, target, ports), value,
-                            } }),
-                        };
-                        try copies.write(allocator, &builder, instruction.parallel_copy, target, kind, result);
+                        try copies.write(allocator, &builder, instruction.parallel_copy, target, kind, value);
                     }
                     if (moving) {
                         const absent = try builder.intern(allocator, .absent_observation);
@@ -1964,19 +1948,6 @@ pub const EffectSummary = struct {
                             const port = coordinates.get(.{ .region = source.region, .kind = kind }) orelse return error.InvalidInterface;
                             try builder.write(allocator, port, kind, absent);
                         }
-                    }
-                    continue;
-                },
-                .derive_storage => |derive| {
-                    const name = try builder.freshName();
-                    for ([_]Property.Kind{ .reference_origin, .generation_snapshot }) |kind| {
-                        const target = coordinates.get(.{ .region = derive.target, .kind = kind }) orelse return error.InvalidInterface;
-                        const backing = coordinates.get(.{ .region = derive.backing, .kind = kind }) orelse return error.InvalidInterface;
-                        const pair = try builder.intern(allocator, .{ .dependent = .{ .name = name, .parts = .{
-                            try builder.read(allocator, backing, ports),
-                            try builder.read(allocator, target, ports),
-                        } } });
-                        try builder.write(allocator, target, kind, pair);
                     }
                     continue;
                 },
@@ -3086,6 +3057,36 @@ pub const EffectSummary = struct {
     const Observation = struct {
         origin: Id,
         snapshot: Id,
+
+        fn backing(builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, source: elementary.ObservationSource) !Id {
+            const port = coordinates.get(.{ .region = source.bundle_region orelse source.region, .kind = .backing_valid }) orelse return error.InvalidInterface;
+            return builder.read(allocator, port, builder.effect.ports);
+        }
+
+        fn load(builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, source: elementary.ObservationSource) !Observation {
+            const ports = builder.effect.ports;
+            if (source.observation.kind == .generation) {
+                if (source.bundle_region != null or source.observation.region != source.region) return error.InvalidProperty;
+            } else if (source.observation.kind != .generation_snapshot) return error.InvalidProperty;
+            var saved: Observation = .{
+                .origin = if (source.originProperty()) |property|
+                    try builder.read(allocator, coordinates.get(property) orelse return error.InvalidInterface, ports)
+                else
+                    try builder.intern(allocator, .{ .storage_identity = coordinates.get(.{ .region = source.region, .kind = .generation }) orelse return error.InvalidInterface }),
+                .snapshot = try builder.read(allocator, coordinates.get(source.observation) orelse return error.InvalidInterface, ports),
+            };
+            // A stored projection has exactly the same shape as
+            // one passed to a call or returned inside a value.
+            if (source.projection) |projection| {
+                if (projection.kind != .value_generation or source.originProperty() != null) return error.InvalidProperty;
+                const field = coordinates.get(projection) orelse return error.InvalidInterface;
+                saved = .{
+                    .origin = try builder.intern(allocator, .{ .projected = .{ try builder.intern(allocator, .{ .storage_identity = field }), saved.origin } }),
+                    .snapshot = try builder.intern(allocator, .{ .projected = .{ try builder.read(allocator, field, ports), saved.snapshot } }),
+                };
+            }
+            return saved;
+        }
 
         // Presence is independent of temporal validity and authority. Keep
         // the decision on which a copy disappeared as an ordered obligation.
@@ -10639,9 +10640,10 @@ test "compositional subplace dependencies survive rebinding but prove no element
     const ports = [_]Property{
         .{ .region = 0, .kind = .reference_origin }, .{ .region = 0, .kind = .generation_snapshot },
         .{ .region = 1, .kind = .reference_origin }, .{ .region = 1, .kind = .generation_snapshot },
+        .{ .region = 0, .kind = .backing_valid },    .{ .region = 1, .kind = .backing_valid },
     };
     var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
-        .{ .operation = .{ .derive_storage = .{ .target = 1, .backing = 0 } } },
+        .{ .operation = .{ .observe = .{ .source = .stored(0), .destination = 1, .mode = .{ .select_slot = .stored(1) } } }, .diagnostic = @enumFromInt(0) },
     } };
     var derived = try EffectSummary.publishInstructions(a, &ports, &stream);
     defer derived.deinit(a);
@@ -10652,7 +10654,7 @@ test "compositional subplace dependencies survive rebinding but prove no element
         try std.testing.expect(try derived.exportsAnyInput(a, &widened));
         widened.unset(index);
     }
-    var rebound = try derived.rebind(a, &ports, &.{ 2, 3, 0, 1 });
+    var rebound = try derived.rebind(a, &ports, &.{ 2, 3, 0, 1, 5, 4 });
     defer rebound.deinit(a);
     for (0..2) |i| {
         const node = rebound.nodes.items[@intFromEnum(rebound.outputs.items[i])];
@@ -10708,13 +10710,25 @@ test "compositional opaque slot access retains independent snapshots and backing
         .{ .region = 5, .kind = .generation_snapshot }, .{ .region = 5, .kind = .backing_valid },
         .{ .region = 6, .kind = .control },
     };
-    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+    const instructions = [_]elementary.Instruction{
         .{ .operation = .{ .observe = .{ .source = .{ .region = 0, .observation = ports[1] }, .destination = 2 } } },
-        .{ .operation = .{ .observe = .{ .source = .{ .region = 1, .observation = ports[6] }, .destination = 3 } } },
-        .{ .operation = .{ .derive_storage = .{ .target = 3, .backing = 2 } } },
-    } };
+        .{ .operation = .{ .observe = .{
+            .source = .stored(2),
+            .destination = 3,
+            .mode = .{ .select_slot = .{ .region = 1, .observation = ports[6] } },
+        } }, .diagnostic = @enumFromInt(1) },
+    };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &instructions };
     var selected = try EffectSummary.publishInstructions(a, &ports, &stream);
     defer selected.deinit(a);
+    // Both forms must keep the formal's saved version, even if it is
+    // already stale. Selecting directly cannot take a fresh snapshot.
+    var direct = instructions;
+    direct[1].operation.observe.source = direct[0].operation.observe.source;
+    stream.remaining = &direct;
+    var equivalent = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer equivalent.deinit(a);
+    try std.testing.expect(try equivalent.sameEffect(a, &selected));
     const stale: DiagnosticId = @enumFromInt(0);
     const dead: DiagnosticId = @enumFromInt(1);
     const denied: DiagnosticId = @enumFromInt(2);
@@ -10747,12 +10761,12 @@ test "compositional opaque slot access retains independent snapshots and backing
     // Restricting a copy adds a lifetime bound. It cannot shield
     // either operand from consumption through a different alias.
     const restrict: elementary.Instruction = .{ .operation = .{ .observe = .{
-        .source = .{ .region = 1, .observation = ports[6] },
+        .source = .stored(4),
         .destination = 4,
-        .mode = .restrict,
+        .mode = .{ .restrict = .{ .region = 1, .observation = ports[6] } },
     } }, .diagnostic = dead };
     var extra = restrict;
-    extra.operation.observe.source = .{ .region = 5, .observation = ports[18] };
+    extra.operation.observe.mode.restrict = .{ .region = 5, .observation = ports[18] };
     var bounded = try aliased.thenAccessInstructions(a, &.{ extra, restrict });
     defer bounded.deinit(a);
     var exhausted = try bounded.thenAccessInstructions(a, &.{consume});
@@ -10761,7 +10775,7 @@ test "compositional opaque slot access retains independent snapshots and backing
     for (exhausted.nodes.items) |node| try std.testing.expect(node != .dependent and node != .restricted);
 
     var borrow = restrict;
-    borrow.operation.observe.mode = .borrow;
+    borrow.operation.observe.mode = .{ .borrow = restrict.operation.observe.mode.restrict };
     var loan = try aliased.thenAccessInstructions(a, &.{borrow});
     defer loan.deinit(a);
     var read = consume;

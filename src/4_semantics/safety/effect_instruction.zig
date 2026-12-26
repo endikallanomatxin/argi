@@ -336,11 +336,21 @@ pub const Instruction = struct {
             region: u32,
             vacant: DiagnosticId,
         },
-        /// Transfer all observation components without moving custody.
-        observe: struct { source: ObservationSource, destination: u32, mode: enum { copy, share, move, restrict, borrow, lifetime } = .copy },
-        /// Constrain a derived observation by a second, independent lifetime.
-        /// Both operands are snapshots, never permissions to access a parent.
-        derive_storage: struct { target: u32, backing: u32 },
+        /// Read both inputs before installing the result. A bound adds
+        /// a lifetime without contributing its identity or authority.
+        observe: struct {
+            source: ObservationSource,
+            destination: u32,
+            mode: union(enum) {
+                copy,
+                share,
+                move,
+                lifetime,
+                restrict: ObservationSource,
+                borrow: ObservationSource,
+                select_slot: ObservationSource,
+            } = .copy,
+        },
         /// End temporal access. A frame can close its own lexical storage;
         /// explicit termination requires authority over the region.
         /// Values and custody remain until explicitly disposed.
