@@ -441,6 +441,27 @@ live contents. Older copies retain their previous version, and unrelated
 siblings retain their own custody and version. Destruction of the parent
 ends all such observations, even if a field version still compares equal.
 
+[Value ports](../src/4_semantics/safety/value_ports.zig) describe the
+layout once. An address into a record projects relative to the arriving
+origin. Every containing owner contributes a version to the snapshot.
+At use, ask the selected place for its current version and custody.
+An interior footprint supports access through its container. It cannot
+identify a whole-place destination. A lifetime bound is weaker still
+and cannot supply access. Forwarding either view cannot strengthen it.
+
+The same relative query binds a borrowed member of a callee. Resolve a
+known location before checking collisions. Conditional reads distribute
+over the origin's decisions. Keep destructive updates unsupported when
+a collision between independent structural tokens remains unresolved.
+A saved argument's own version and the version in a replaceable pointer
+field are different operands. Only the former needs renewal together
+with the selected place. The latter follows the installed value.
+
+Only the builder needs these paths. A connected instruction stream reads
+the incoming definitions beneath its own pending writes. The reduced
+result keeps terms and checks, without retaining the caller's layout,
+the instructions or the chain of reference initializers.
+
 A callee publishes changes to its symbolic inputs. Connect evaluated
 arguments before deciding which caller slots change. For two moves,
 the second destination may alias the first source. The first source's

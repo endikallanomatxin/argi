@@ -119,8 +119,15 @@ is lent. This distinction matters at all three boundaries.
    checks ordered and stage only copyable installations. The structural
    RHS test swaps two observations around a third read that needs live
    custody. It independently expires each target and the source owner.
-   Stored values still require path resolution. Do not recover a current
-   target by reopening a literal.
+   Local and aggregate references use the same ports and installation.
+   The separate namespace and copy edges for local snapshots are gone.
+   The [place query](sparse_effect_graph.md#one-current-state-per-place)
+   resolves field versions and custody from the selected storage in both
+   a local access and a call. A container's occupancy alone used to allow
+   reading a destroyed field through a returned reference or record slot.
+   The regression reads both siblings and checks for failure even before
+   an abort. An older view expires, while a fresh view of the same empty
+   position still lacks an initialized value.
 2. Keep the receiver's saved observation separate from method selection.
    Remove `handleSource` and reference copy chains only when current
    contents can be selected through the captured place with all traversal

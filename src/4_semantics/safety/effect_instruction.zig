@@ -1,5 +1,6 @@
 //! Transient elementary effects consumed by the symbolic effect builder.
 const std = @import("std");
+const Member = @import("value_ports.zig").Member;
 
 pub const Property = struct {
     region: u32,
@@ -137,7 +138,13 @@ pub const ObservationSource = struct {
     observation: Property,
     bundle_region: ?u32 = null,
     /// Only for a new selection. Copies inherit both identity and version.
-    projection: ?Property = null,
+    /// From the outermost owned field to the innermost. A plain
+    /// descendant needs their lifetimes but owns none of their tokens.
+    projection: ?struct { member: ?*const Member, exact: bool = true } = null,
+
+    fn selectsContents(self: ObservationSource) bool {
+        return self.originProperty() != null and self.projection != null and self.projection.?.member != null;
+    }
 
     pub fn originProperty(self: ObservationSource) ?Property {
         return .{ .region = self.bundle_region orelse return null, .kind = .reference_origin };
@@ -293,7 +300,12 @@ pub const Instruction = struct {
             /// does not read the referent or initialize its storage.
             observe: Validation,
             /// Query a linear obligation without acquiring or consuming it.
-            available: struct { kind: Property.Kind, expected: bool, diagnostic: DiagnosticId },
+            available: struct {
+                kind: Property.Kind,
+                expected: bool,
+                diagnostic: DiagnosticId,
+                member: ?*const Member = null,
+            },
             /// Follow the version committed by this writer. After cleanup
             /// the position remains vacant. An optional prepared value
             /// occupies it and gives the position another generation.
@@ -379,4 +391,17 @@ pub const Instruction = struct {
     /// Consecutive structural copies take their sources from one pre-state.
     parallel_copy: bool = false,
     diagnostic: ?DiagnosticId = null,
+
+    /// Snapshot copying alone is independent of the caller. A new
+    /// projection of a saved pointer needs its reaching memory version.
+    pub fn needsStorage(self: Instruction) bool {
+        return switch (self.operation) {
+            .access_observation => true,
+            .observe => |transfer| transfer.source.selectsContents() or switch (transfer.mode) {
+                .restrict, .borrow, .select_slot => |bound| bound.selectsContents(),
+                else => false,
+            },
+            else => false,
+        };
+    }
 };

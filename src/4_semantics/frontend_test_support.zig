@@ -642,24 +642,46 @@ test "production compositional safety distinguishes projected reads from escapin
         \\}
         }},
     }, .{}));
-    // Until the field has its own storage identity, substituting the
-    // enclosing region for an escaping reference would be unsound.
-    _ = try environment.check(.{
-        .name = "projected_reference_escape",
-        .files = &.{.{ .path = "main.rg", .code =
+    // Forwarding a read-only footprint is valid. It can neither outlive
+    // the containing place nor stand in for its exact identity on a move.
+    const forward =
         \\Part := (.index: UIntNative)
         \\Box := (.part: Part, .other: UIntNative)
         \\forward := (.p: &Part) -> (.r: &Part) { r = p }
-        \\read := (.box: &Box) -> (.result: UIntNative) {
+        \\select := (.box: &Box) -> (.result: &Part) {
         \\    selected ::= forward(.p = &box&.part)
-        \\    result = selected&.index
+        \\    result = selected
         \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    box :: Box = (.part = (.index = 42), .other = 3)
+        \\    selected ::= select(.box = &box)
+    ;
+    const read = "\n    if selected&.index != 42 { abort }\n}";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "projected_reference_forward",
+        .files = &.{.{ .path = "main.rg", .code = forward ++ read }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "projected_reference_escape",
+        .files = &.{.{ .path = "main.rg", .code = forward ++ "\n    spare :: Box\n    relocate($&box, $&spare)" ++ read }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "index != 42" },
+    });
+    _ = try environment.check(.{
+        .name = "projected_reference_cannot_consume_container",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Part := (.index: UIntNative)
+        \\Box := (.part: Part, .other: UIntNative)
+        \\forward := (.p: $&Part) -> (.r: $&Part) { r = p }
+        \\select := (.box: $&Box) -> (.result: $&Part) { result = forward(.p = $&box&.part) }
         \\main := () -> () {
-        \\    box: Box = (.part = (.index = 42), .other = 3)
-        \\    value ::= read(.box = &box)
+        \\    box :: Box = (.part = (.index = 42), .other = 3)
+        \\    part :: Part
+        \\    selected ::= select(.box = $&box)
+        \\    relocate(selected, $&part)
+        \\    if box.part.index != 42 { abort }
         \\}
         }},
-        .diagnostic = .{ .message = "does not yet support the effects in this function body" },
+        .diagnostic = .{ .message = "without a distinct storage target" },
     });
 }
 
@@ -5029,7 +5051,7 @@ test "production compositional safety rejects a retargeted lexical reference slo
         \\    status_code = read_value(alias)
         \\}
         }},
-        .diagnostic = .{ .message = "does not yet support the effects in this function body", .marker = "alias :: &Int32" },
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "& }" },
     });
 }
 
@@ -7180,7 +7202,7 @@ test "compositional choice retains its destructor when the payload only borrows"
     }, .{}));
 }
 
-test "compositional reference copies retain the target before field reassignment" {
+test "compositional reference copies retain the target before local or field reassignment" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
     const prefix =
@@ -7188,21 +7210,77 @@ test "compositional reference copies retain the target before field reassignment
         \\main := () -> (.status_code: Int32 = 0) {
         \\    a :: Int32 = 42
         \\    b :: Int32 = 7
+        \\    vacant :: Int32
+    ;
+    inline for (.{
+        .{ "field", "record :: Record = (.ref = &a)", "record.ref" },
+        .{ "local", "current :: &Int32 = &a", "current" },
+    }) |case| {
+        const expression = case[2];
+        const retarget = prefix ++ "\n    " ++ case[1] ++ "\n    saved ::= " ++ expression ++ "\n    " ++ expression ++ " = &b\n";
+        const read = "\n    status_code = saved&\n}";
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = "saved_before_retarget_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = retarget ++ "    relocate($&b, $&vacant)" ++ read }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = "expired_before_retarget_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = retarget ++ "    relocate($&a, $&vacant)" ++ read }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+        _ = try environment.check(.{
+            .name = "expired_after_retarget_" ++ case[0],
+            .files = &.{.{ .path = "main.rg", .code = retarget ++ "    relocate($&b, $&vacant)\n    status_code = " ++ expression ++ "&\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+}
+
+test "compositional custody is relative to the selected value at the time of access" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Pair := (.left: Item, .right: Item)
+        \\Record := (.ref: &Pair)
+        \\read := (.p: &Pair) -> (.n: Int32) { n = p&.left.digit }
+        \\choose := (.a: &Pair, .b: &Pair, .branch: Bool) -> (.p: &Pair) {
+        \\    if branch { p = a } else { p = b }
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    a :: Pair = (.left = (.digit = 42), .right = (.digit = 10))
+        \\    b :: Pair = (.left = (.digit = 7), .right = (.digit = 14))
         \\    record :: Record = (.ref = &a)
         \\    saved ::= record.ref
         \\    record.ref = &b
-        \\    vacant :: Int32
+        \\    selected ::= choose(.a = saved, .b = record.ref, .branch = false).p
     ;
-    const read = "\n    status_code = saved&\n}";
+    const drop = "\n    deinit(.self = $&b.left)";
     try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
-        .name = "saved_before_retarget",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    relocate($&b, $&vacant)" ++ read }},
+        .name = "selected_sibling",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ drop ++ "\n    if selected&.right.digit != 14 { abort }\n    status_code = read(.p = saved).n\n}" }},
     }, .{}));
+    const observe = "\n    field ::= &selected&.left";
+    const use = "\n    status_code = field&.digit\n}";
     _ = try environment.check(.{
-        .name = "expired_before_retarget",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    relocate($&a, $&vacant)" ++ read }},
-        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        .name = "selected_old_member",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ observe ++ drop ++ use }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "digit\n}" },
     });
+    _ = try environment.check(.{
+        .name = "selected_empty_member",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ drop ++ observe ++ use }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "digit\n}" },
+    });
+    // A check only on the container would accept all four reads.
+    inline for (.{ "record.ref&.left.digit", "selected&.left.digit", "read(.p = record.ref).n", "read(.p = selected).n" }, 0..) |read, n| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("selected_empty_child_{d}", .{n}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ drop ++ "\n    status_code = " ++ read ++ "\n    abort\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
 }
 
 test "compositional relocation transports the stored observation without recapturing it" {

@@ -1,0 +1,171 @@
+//! A typed path names a component of a value. Its place may be
+//! resolved only after a caller has selected a storage identity.
+const std = @import("std");
+const Property = @import("effect_instruction.zig").Property;
+const Projection = @import("place.zig").Projection;
+const GlobalBindingId = @import("../global/graph.zig").GlobalBindingId;
+
+pub fn sameProjectionPath(left: []const Projection, right: []const Projection) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |a, b| if (!a.eql(b)) return false;
+    return true;
+}
+
+// A payload shares custody with its choice. A field within that
+// payload has its own obligation and keeps the variant in its path.
+pub fn custodyPath(path: []const Projection) []const Projection {
+    var end = path.len;
+    while (end != 0 and path[end - 1] == .variant) end -= 1;
+    return path[0..end];
+}
+
+// A name and an expression have the same value layout. Neither key
+// identifies the observed resource. That identity lives in the graph.
+pub fn ValuePort(comptime Key: type) type {
+    return struct {
+        binding: Key,
+        property: Property,
+        projections: []const Projection = &.{},
+        stored_observation: bool = false,
+
+        // A structural view borrows the existing layout. A named place
+        // and an evaluated expression differ only in their local key.
+        const Leaf = @This();
+        pub const View = struct {
+            layout: []const Leaf,
+            key: Key,
+            prefix: []const Projection,
+
+            pub fn member(self: View, port: Leaf) ?[]const Projection {
+                if (port.binding != self.key) return null;
+                return port.relativeTo(self.prefix);
+            }
+
+            // Project without allocating a second copy of the path.
+            // A plain field may have no ports at all.
+            pub fn child(self: View, step: Projection) ?View {
+                for (self.layout) |port| {
+                    const path = self.member(port) orelse continue;
+                    if (path.len != 0 and path[0].eql(step))
+                        return Leaf.view(self.layout, self.key, port.projections[0 .. self.prefix.len + 1]);
+                }
+                return null;
+            }
+
+            pub fn custody(self: View) !Property {
+                // A payload and its choice share one token. Interior
+                // fields of that payload keep their complete paths.
+                if (self.prefix.len == 1 and self.prefix[0] == .dereference) {
+                    const root = Leaf.view(self.layout, self.key, &.{});
+                    return (root.get(&.{}, .custody) orelse return error.UnsupportedProjection).property;
+                }
+                const root = Leaf.view(self.layout, self.key, custodyPath(self.prefix));
+                return (root.get(&.{}, .value_custody) orelse return error.UnsupportedProjection).property;
+            }
+
+            /// A move carries custody. The version belongs to the field's
+            /// place, even when it is private to the current function.
+            pub fn property(self: View, suffix: []const Projection, kind: Property.Kind) ?Property {
+                const key = if (kind == .value_generation) .value_custody else kind.valueKind();
+                const leaf = self.get(suffix, key) orelse return null;
+                if (kind == .value_generation) return .{ .kind = kind, .region = leaf.property.region };
+                return leaf.property;
+            }
+
+            pub fn get(self: View, suffix: []const Projection, kind: Property.Kind) ?Leaf {
+                for (self.layout) |port| {
+                    const path = self.member(port) orelse continue;
+                    if (!sameProjectionPath(path, suffix)) continue;
+                    if (port.property.kind == kind) return port;
+                    // A lexical owner uses its storage ports at the root.
+                    if (port.projections.len == 0 and Property.isLexicalRegion(port.property.region) and port.property.kind.valueKind() == kind) return port;
+                }
+                return null;
+            }
+        };
+
+        pub fn view(layout: []const Leaf, key: Key, prefix: []const Projection) View {
+            return .{ .layout = layout, .key = key, .prefix = prefix };
+        }
+
+        pub fn privatePosition(self: @This()) bool {
+            return self.projections.len != 0 and Property.isLexicalRegion(self.property.region) and
+                (self.property.kind == .generation or self.property.kind == .occupancy);
+        }
+
+        pub fn placeRoot(layout: []const @This(), region: u32) ?@This() {
+            const kind: Property.Kind = if (Property.isLexicalRegion(region)) .occupancy else .generation;
+            for (layout) |port| {
+                if (port.property.region == region and port.property.kind == kind and port.projections.len == 0) return port;
+            }
+            return null;
+        }
+
+        // Express a field relative to the selected place, skipping
+        // the pointer slot when a parameter denotes its referent.
+        pub fn relativeTo(self: @This(), prefix: []const Projection) ?[]const Projection {
+            if (self.projections.len < prefix.len or !sameProjectionPath(self.projections[0..prefix.len], prefix)) return null;
+            return self.projections[prefix.len..];
+        }
+
+        pub fn memberPath(self: @This(), binding: Key, indirect: bool) ?[]const Projection {
+            if (self.binding != binding) return null;
+            return if (indirect) self.relativeTo(&.{.dereference}) else self.projections;
+        }
+
+        pub fn ownedPath(self: @This(), binding: Key, indirect: bool) ?[]const Projection {
+            if (self.property.kind != .value_custody) return null;
+            const member = self.memberPath(binding, indirect) orelse return null;
+            return if (member.len != 0) member else null;
+        }
+    };
+}
+
+/// A transient query borrows the two layouts already built for a
+/// function. Publication retains only the selected property terms.
+pub const Member = struct {
+    const Port = ValuePort(GlobalBindingId);
+    inputs: []const Port,
+    values: []const Port,
+    path: []const Projection,
+
+    pub fn create(arena: std.mem.Allocator, inputs: []const Port, values: []const Port, path: []const Projection) !*const Member {
+        if (path.len == 0) return error.UnsupportedProjection;
+        const member = try arena.create(Member);
+        member.* = .{ .inputs = inputs, .values = values, .path = try arena.dupe(Projection, path) };
+        return member;
+    }
+
+    pub fn resolve(self: Member, location: Property, kind: Property.Kind) ?Property {
+        switch (location.kind) {
+            .generation => {
+                const lexical = Property.isLexicalRegion(location.region);
+                const layout = if (lexical) self.values else self.inputs;
+                const root = Port.placeRoot(layout, location.region) orelse return null;
+                const contents = Port.view(layout, root.binding, if (lexical) &.{} else &.{.dereference});
+                return contents.property(self.path, kind);
+            },
+            .value_generation => {
+                for ([_][]const Port{ self.inputs, self.values }) |layout| {
+                    for (layout) |port| {
+                        if (port.property.kind != .value_custody or port.property.region != location.region) continue;
+                        const contents = Port.view(layout, port.binding, port.projections);
+                        return contents.property(self.path, kind);
+                    }
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+};
+
+/// The caller supplies one evaluated origin. An optional relative path
+/// selects a component of that place at the same memory version.
+pub const Selection = struct {
+    origin: Property,
+    member: ?*const Member = null,
+    /// The callee's own saved version, if this binding can renew it.
+    /// A snapshot held in a replaceable field travels with its contents.
+    snapshot: ?u32 = null,
+};
