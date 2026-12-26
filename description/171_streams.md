@@ -81,9 +81,18 @@ File streams retain their read/write access mode. Reads from write-only files
 and writes to read-only files report `stream_read_failed` and
 `stream_write_failed` before calling native stdio. Standard input is readable;
 standard output and error are writable. `File()` creates a closed handle.
-Adopting a native stream with `file_from_stream` requires explicit `readable`
-and `writable` arguments matching that stream's mode; these declarations do not
-grant additional native access.
+Each `File` owns its cleanup responsibility and moves as a unit. Closing
+an endpoint releases its native stream only if the endpoint owns that stream.
+Scope exit performs best-effort close. Use explicit `close` to observe errors.
+Replacing a stream closes the previous one and keeps the File's FFI loan.
+
+The low-level `trusted_file_from_stream` boundary requires a valid native
+stream and explicit `readable` and `writable` arguments matching its mode.
+Native buffers and hooks, including those invoked on flush and close, must
+be independent of Argi storage. With `should_close = true`, the caller
+transfers the sole right to close the stream. Otherwise the caller keeps
+it valid through the lifetime of the borrowed endpoint. The address and
+close policy remain private to the implementation.
 
 For File streams, a native stdio read error, including an interruption reported
 by stdio, becomes `stream_read_failed`, not EOF or a successful zero-byte read.

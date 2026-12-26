@@ -270,7 +270,7 @@ seek := (.self: $&File, .offset: Int64, .origin: SeekOrigin) -> (
 
     if [
         _fs_seek(
-            .stream   = self&.stream_address
+            .stream   = self&._stream_address
             .offset   = offset
             .origin   = selected
             .position = $&position
@@ -295,7 +295,7 @@ truncate := (.self: $&File, .size: UInt64) -> (
 
     assume ffi := self&._ffi
 
-    if _fs_truncate(.stream = self&.stream_address, .size = size).status != 0 {
+    if _fs_truncate(.stream = self&._stream_address, .size = size).status != 0 {
         result = ..error(.reason = ..stream_truncate_failed)
         return
     }

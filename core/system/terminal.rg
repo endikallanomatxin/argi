@@ -12,7 +12,7 @@ _acquire_terminal := once _TerminalInitArgs -> (.result: Terminal) {
     input ::= _standard_file(.ffi = ffi, .descriptor = 0).file
     output ::= _standard_file(.ffi = ffi, .descriptor = 1).file
     errors ::= _standard_file(.ffi = ffi, .descriptor = 2).file
-    result = (.stdin = input, .stdout = output, .stderr = errors)
+    result = (.stdin = ~input, .stdout = ~output, .stderr = ~errors)
 }
 
 TerminalInitArgs: Type = _TerminalInitArgs
@@ -21,15 +21,6 @@ implement Init#(Terminal, TerminalInitArgs) (
     .Result : Type = Terminal
 
     .init = _acquire_terminal
-)
-
-implement Deinit#(Terminal) (
-    .deinit = (.self: $&Terminal) -> () {
-
-        close($&self&.stdin)
-        close($&self&.stdout)
-        close($&self&.stderr)
-    }
 )
 
 read_line_into_buffer := #(

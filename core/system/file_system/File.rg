@@ -11,15 +11,15 @@ implement ImplicitlyCopyable#(FileOpenMode) ()
 ..file_open_failed
 
 File := (
-    ._ffi           : $&ForeignFunctionInterface
-    .stream_address : UIntNative                 = 0
-    .should_close   : Bool                       = 0 == 1
-    ._readable      : Bool                       = false
-    ._writable      : Bool                       = false
+    ._ffi            : $&ForeignFunctionInterface
+    ._stream_address : UIntNative                 = 0
+    ._should_close   : Bool                       = false
+    ._readable       : Bool                       = false
+    ._writable       : Bool                       = false
 )
 
 _init_file := _FileInitArgs -> (.result: File) {
-    result = (._ffi = ffi, .stream_address = 0, .should_close = false)
+    result = (._ffi = ffi, ._stream_address = 0, ._should_close = false)
 }
 
 FileInitArgs: Type = _FileInitArgs
@@ -30,28 +30,27 @@ implement Init#(File, FileInitArgs) (
     .init = _init_file
 )
 
-file_from_stream := (
+-- The caller vouches for the stream's lifetime and access mode. Buffers
+-- and hooks (including flush on close) may not access Argi storage.
+-- Passing should_close transfers the sole right to close this stream.
+trusted_file_from_stream := (
     .ffi            : $&ForeignFunctionInterface,
     .stream_address : UIntNative,
     .should_close   : Bool,
     .readable       : Bool,
     .writable       : Bool
 ) -> (.result: File) {
-    _init_ffi ::= ffi
-    _init_stream_address ::= stream_address
-    _init_should_close ::= should_close
-
     result = (
-        ._ffi           = _init_ffi
-        .stream_address = _init_stream_address
-        .should_close   = _init_should_close
-        ._readable      = descriptor == 0
-        ._writable      = descriptor != 0
+        ._ffi            = ffi
+        ._stream_address = stream_address
+        ._should_close   = should_close
+        ._readable       = readable
+        ._writable       = writable
     )
 }
 
 _is_open_File := (.self: &File) -> (.ok: Bool) {
-    ok = self&.stream_address != 0
+    ok = self&._stream_address != 0
 }
 
 file_open_mode_c_string := (.mode: FileOpenMode) -> (.text: &CChar) {
@@ -68,8 +67,8 @@ file_open_mode_c_string := (.mode: FileOpenMode) -> (.text: &CChar) {
     text = "ab"
 }
 
-file_stream_pointer := (.self: &File) -> (.stream: &Any) {
-    raw ::= raw_pointer#(.t: Any)(.address = self&.stream_address)
+_file_stream_pointer := (.self: &File) -> (.stream: &Any) {
+    raw ::= raw_pointer#(.t: Any)(.address = self&._stream_address)
     mutable_stream ::= trusted_establish_inherited_reference#(.t: Any)(
         .raw = raw, .root = erase_reference#(.t: File)(.base = self).reference
     )
@@ -82,20 +81,19 @@ open := (.p: $&File, .ffi: $&ForeignFunctionInterface, .path: &CChar, .mode: Fil
 
     mode_text ::= file_open_mode_c_string(.mode = mode)
     opened: &Any = fopen(.path = path, .mode = mode_text, .ffi = ffi)
-    p&= (
-        ._ffi           = ffi
-        .stream_address = opened | convert#(.to: UIntNative)(_)
-        .should_close   = 1 == 1
-        ._readable      = is(.value = mode, .variant = ..read)
-        ._writable      = is(.value = mode, .variant = ..read) == false
-    )
+    -- The File retains its original FFI loan across native replacements.
+    _ = _close_File(.self = p)
+    p&._stream_address = opened | convert#(.to: UIntNative)(_)
+    p&._should_close = p&._stream_address != 0
+    p&._readable = is(.value = mode, .variant = ..read)
+    p&._writable = is(.value = mode, .variant = ..read) == false
 
-    if p&.stream_address == 0 {
+    if p&._stream_address == 0 {
         result = ..error(.reason = ..file_open_failed)
         return
     }
 
-    result = ..ok 1 == 1
+    result = ..ok true
 }
 
 -- The descriptor selects a CRT stream without accessing Argi storage.
@@ -112,58 +110,62 @@ _file_flush(.stream: UIntNative) -> (.status: Int32): CFunction(
     .symbol = "_argi_file_flush"
 )
 
+-- Only an owned native FILE reaches fclose. Its I/O and release
+-- require FFI permission but cannot touch an Argi buffer or callback.
 _file_close(.stream: UIntNative) -> (.status: Int32): CFunction(
     .symbol = "_argi_file_close"
-)
+) where { no_access() }
 
 -- Acquire the native handle before publishing any part of the File.
 _standard_file := (.ffi: $&ForeignFunctionInterface, .descriptor: Int32) -> (.file: File) {
     stream ::= _standard_stream(.descriptor = descriptor, .ffi = ffi)
-    file = (
-        ._ffi           = ffi
-        .stream_address = stream
-        .should_close   = false
-        ._readable      = descriptor == 0
-        ._writable      = descriptor != 0
+    file = trusted_file_from_stream(
+        .ffi = ffi, .stream_address = stream, .should_close = false,
+        .readable = descriptor == 0, .writable = descriptor != 0
     )
 }
 
+_init_standard_file := (.p: $&File, .ffi: $&ForeignFunctionInterface, .descriptor: Int32) -> () {
+    stream ::= _standard_stream(.descriptor = descriptor, .ffi = ffi)
+    _ = _close_File(.self = p)
+    p&._stream_address = stream
+    p&._should_close = false
+    p&._readable = descriptor == 0
+    p&._writable = descriptor != 0
+}
+
 init_stdin := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    endpoint ::= _standard_file(.ffi = ffi, .descriptor = 0).file
-    p&= endpoint
+    _init_standard_file(.p = p, .ffi = ffi, .descriptor = 0)
 }
 
 init_stdout := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    endpoint ::= _standard_file(.ffi = ffi, .descriptor = 1).file
-    p&= endpoint
+    _init_standard_file(.p = p, .ffi = ffi, .descriptor = 1)
 }
 
 init_stderr := (.p: $&File, .ffi: $&ForeignFunctionInterface) -> () {
-    endpoint ::= _standard_file(.ffi = ffi, .descriptor = 2).file
-    p&= endpoint
+    _init_standard_file(.p = p, .ffi = ffi, .descriptor = 2)
 }
 
 _close_File := (.self: $&File) -> (.result: Errable#(Void, (..stream_close_failed))) {
 
     assume ffi := self&._ffi
 
-    if self&.stream_address == 0 {
+    if self&._stream_address == 0 {
         result = ..ok Void()
         return
     }
 
     close_failed ::= false
 
-    if self&.should_close {
-        close_status ::= _file_close(.stream = self&.stream_address).status
+    if self&._should_close {
+        close_status ::= _file_close(.stream = self&._stream_address).status
         close_failed = close_status != 0
     }
 
-    self&= (
-        ._ffi           = self&._ffi
-        .stream_address = 0
-        .should_close   = 0 == 1
-    )
+    self&._stream_address = 0
+    self&._should_close = false
+    self&._readable = false
+    self&._writable = false
 
     if close_failed {
         result = ..error(.reason = ..stream_close_failed)
@@ -173,12 +175,16 @@ _close_File := (.self: $&File) -> (.result: Errable#(Void, (..stream_close_faile
     result = ..ok Void()
 }
 
+implement Deinit#(File) (
+    .deinit = (.self: $&File) -> () { _ = _close_File(.self = self) }
+)
+
 implement Reader#(File) (
     .read_byte = (.self: $&File) -> (.result: Errable#(ReadByte, (..stream_read_failed))) {
 
         assume ffi := self&._ffi
 
-        if self&.stream_address == 0 or self&._readable == false {
+        if self&._stream_address == 0 or self&._readable == false {
             result = ..error(.reason = ..stream_read_failed)
             return
         }
@@ -186,11 +192,11 @@ implement Reader#(File) (
         byte :: UInt8 = 0
         byte_view ::= single_mutable_array_view#(.t: UInt8)(.data = $&byte)
         read_count ::= fread_into(
-            .buffer = byte_view, .stream = file_stream_pointer(self).stream
+            .buffer = byte_view, .stream = _file_stream_pointer(self).stream
         ).count
 
         if read_count == 0 {
-            stream ::= file_stream_pointer(self).stream
+            stream ::= _file_stream_pointer(self).stream
             if ferror(.stream = stream).status != 0 {
                 result = ..error(.reason = ..stream_read_failed)
                 return
@@ -215,12 +221,12 @@ _read_file := (.self: $&File, .buffer: MutableArrayView#(.t: UInt8)) -> (
 
     assume ffi := self&._ffi
 
-    if self&.stream_address == 0 or self&._readable == false {
+    if self&._stream_address == 0 or self&._readable == false {
         result = ..error(.reason = ..stream_read_failed)
         return
     }
 
-    stream ::= file_stream_pointer(self).stream
+    stream ::= _file_stream_pointer(self).stream
     read_count ::= fread_into(.buffer = buffer, .stream = stream).count
 
     if read_count < length(&buffer).count {
@@ -239,12 +245,12 @@ _file_write_block := (.self: $&File, .buffer: ArrayView#(.t: UInt8)) -> (
 
     assume ffi := self&._ffi
 
-    if self&.stream_address == 0 or self&._writable == false {
+    if self&._stream_address == 0 or self&._writable == false {
         result = ..error(.reason = ..stream_write_failed)
         return
     }
 
-    stream ::= file_stream_pointer(self).stream
+    stream ::= _file_stream_pointer(self).stream
     wrote ::= fwrite_from(.buffer = buffer, .stream = stream).count
 
     if wrote < length(&buffer).count {
@@ -280,12 +286,12 @@ implement Writer#(File) (
 
         assume ffi := self&._ffi
 
-        if self&.stream_address == 0 {
+        if self&._stream_address == 0 {
             result = ..error(.reason = ..stream_flush_failed)
             return
         }
 
-        if _file_flush(.stream = self&.stream_address).status != 0 {
+        if _file_flush(.stream = self&._stream_address).status != 0 {
             result = ..error(.reason = ..stream_flush_failed)
             return
         }
@@ -299,12 +305,12 @@ implement Writer#(File) (
 
         assume ffi := self&._ffi
 
-        if self&.stream_address == 0 or self&._writable == false {
+        if self&._stream_address == 0 or self&._writable == false {
             result = ..error(.reason = ..stream_write_failed)
             return
         }
 
-        if _file_write_byte(.stream = self&.stream_address, .byte = byte).status != 0 {
+        if _file_write_byte(.stream = self&._stream_address, .byte = byte).status != 0 {
             result = ..error(.reason = ..stream_write_failed)
             return
         }
