@@ -628,7 +628,7 @@ caller's permission to invoke it and the evidence consumed separately.
 | Boundary | Current evidence | Required behavior |
 | --- | --- | --- |
 | Declaration | The [registry](../src/4_semantics/primitives/registry.zig) identifies canonical operations | An identical external declaration cannot issue a grant or assert an effect by name |
-| Fresh storage | Types 432 transports an acquisition through a loop and consumes it via the core allocation API | An external owner can consume a genuine grant once, choose its own representation and retain its own release operation |
+| Fresh storage | Types 432 transports an acquisition through a loop. Types 434–437 exercise a private external owner with a checked prefix and its own release operation | Preserve the exact grant on success, its absence on failure and the inherited parent's lifetime |
 | Opaque contents | Public operations accept a user-defined storage type. The active transfer still requires plain payloads | An extracted owner and the remainder retain their obligations and dependencies. A local occupancy premise cannot discharge a known token |
 | Encapsulation | Collections 54X protects a private helper. Concurrency 386X protects another module's representation | Keep both rejections. Apply the same defining-module rule to a third-party type |
 
@@ -650,16 +650,36 @@ recognizes its fields in a backend or bypasses a check based on the
 caller's module. No runtime descriptor is required solely to identify
 an implementation to the checker.
 
-**Proposed surface for independent libraries.** Reuse the operations in
-the registry. Expose less than the runtime layout.
+**Independent range owner.** The [external pair](../tests/feature_tests/_support/range_owner/pair.rg)
+uses the [public range](../core/memory/heap_allocation/StorageRange.rg)
+without constructing `Allocation`. It grants two UInt32 positions from
+32 bytes, inserts both values, lends them under a zero-sized view marker
+and retires that marker before extraction. It selects a deallocator for
+the original reservation and ends the range separately. The client of
+[434](../tests/feature_tests/types/434_external_storage_range/main.rg)
+only constructs, reads and observes the cleanup total. Native and VM
+execution both recover 42. A third position fits physically but aborts
+in the common range check. Editing the private count and reading after
+retirement fail at compile time. No registry entry, backend layout test
+or runtime table was added.
+
+This proves the plain path. The provider is trusted to release the
+original reservation. The owner is trusted to maintain occupancy and
+withdraw loans before mutation. The test does not establish a general
+hidden ownership domain. Keep the existing wrapped-slot controls. With
+and without the range API, types 400X and 429X stop at Virtual, 428X
+at unsupported lowering and 430 at inherited access. Their intended
+checks remain unverified.
+
+**Surface and limits.** Reuse the operations in the registry. Expose
+less than the runtime layout.
 
 * Consume an `AcquiredStorage` to establish a checked range under an
   anchor. Only the acquisition adapter authenticates success. An inherited
   range instead depends on its parent. Keep the release strategy with
   the owner. Ending a child generation must never free its parent.
-* Select within that range. The existing private `_StorageWindow` and
-  `_select_storage` already separate the checked operands from the
-  allocator. Offer bounded selection without requiring an `Allocation`.
+* Select within that range. Both public paths use `_checked_storage_slot`
+  with a private `_StorageWindow`. The unprepared range has no companions.
   Preserve logical indices for zero-sized elements. Reject stale or
   forged windows. Do not expose mutable bounds or companion addresses.
 * Use the existing opaque operations at actual insertion, extraction,
@@ -670,8 +690,8 @@ the registry. Expose less than the runtime layout.
   views before displacing values. No primitive for publishing a length,
   promising a whole function safe or synthesizing a payload is needed.
 
-This is a proposal for a library interface. Availability of the underlying
-operations does not establish parity. Keep the current
+Recheck parity with owned elements and inherited storage before extending
+the public surface. Keep the current
 [hidden-dependency rule](../description/34_safety_model.md#opaque-storage)
 until precise removal of a dependency can be justified without guessing
 which other members share it. A more permissive rule for clients would

@@ -143,7 +143,26 @@ arrange trusted physical cleanup. Read-only
 `acquired_storage_alignment` borrow `&AcquiredStorage` and expose metadata without certifying
 another region.
 
-The caller of either establishment operation arranges physical cleanup with
+An independent owner can use `establish_storage_range#(T)(storage, count, root)`
+to consume the same receipt without choosing a deallocator at establishment.
+It checks the size product, containment and alignment. The result is a
+move-only `StorageRange#(T)` with a private base and logical count.
+`trusted_storage_slot#(T)(range, index, anchor)` selects a checked
+position within that prefix, including for zero-sized elements. The
+selection retains both the original root and the supplied anchor. It
+establishes neither occupancy nor access permission. The library must
+justify the [opaque operations](34_safety_model.md#opaque-storage)
+on the selected member. This interface prepares no cleanup flags or
+reference companions. The checker currently supports plain opaque
+payloads through it.
+
+`storage_range_base#(T)(range)` borrows the range for a release address.
+The enclosing owner keeps the physical bounds and release capability.
+It must end any outstanding loans before withdrawing values, account
+for every element, arrange physical release once and retire the range.
+Destroying the range only retires the temporal region.
+
+The caller of an establishment operation arranges physical cleanup with
 the matching deallocator or temporal domain. A receipt does not certify an
 arbitrary deallocator's behavior. Raw FFI release and low-level reference
 construction remain trusted operations. An integer inspected before consumption

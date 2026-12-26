@@ -52,8 +52,18 @@ trusted_establish_allocation_slot := #(.t: Type) (
     .index      : ?UIntNative         = ..none
 ) -> (.reference: $&t) {
     window ::= _storage_window(.allocation = allocation).window
+    reference = _checked_storage_slot#(t)(
+        .window = &window, .slot = slot, .anchor = anchor, .index = index
+    ).reference
+}
+
+-- All ordinary range owners use the same checked gate. Read the
+-- selected window once. Its authentic base supplies the provenance.
+_checked_storage_slot := #(.t: Type) (
+    .window: &_StorageWindow, .slot: RawPointer#(t), .anchor: &Any, .index: ?UIntNative
+) -> (.reference: $&t) {
     _require_window_range(
-        .window     = &window
+        .window     = window
         .address    = slot.address
         .size       = size_of(.type = t)
         .alignment  = alignment_of(.type = t)
@@ -61,10 +71,10 @@ trusted_establish_allocation_slot := #(.t: Type) (
     match index {
         ..some selection {
             _require_window_index#(.t: t)(
-                .window = &window, .index = selection.value
+                .window = window, .index = selection.value
             )
             expected ::= _reference_offset_address(
-                .address      = window.start
+                .address      = window&.start
                 .elements     = selection.value
                 .element_size = size_of(.type = t)
             ).result
@@ -73,7 +83,7 @@ trusted_establish_allocation_slot := #(.t: Type) (
         ..none {}
     }
     reference = _select_storage#(.t: t)(
-        .window = window
+        .window = window&
         .slot = slot
         .anchor = anchor
         .index = index
