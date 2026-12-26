@@ -291,9 +291,6 @@ pub const FunctionEffects = struct {
         const Slot = struct {
             region: u32,
             selection: ?*Selection = null,
-            // A stable handle may expose fields of its original receiver.
-            // This identifies a projection path, never an access grant.
-            handle_source: ?Site = null,
             // Demand for a sharing transition. Its state lives in the graph.
             shareable: bool = false,
 
@@ -981,30 +978,7 @@ pub const FunctionEffects = struct {
             for (flow.blocks) |block| {
                 const write = block.bindingWrite(graph) orelse continue;
                 const binding = write.binding;
-                const value = write.value;
-                const statement = graph.node(block.action.statement).content;
-                // Resolve stable dispatch before sizing the result boundary.
-                // Only the descriptor is static. The receiver is read at the call.
-                if (statement == .binding_declaration) {
-                    const slot = graph.binding(binding);
-                    if (@intFromEnum(slot.ty) >= graph.types.items.len) return error.UnsupportedBody;
-                    if (!slot.deferred_initialization and value_shape.describe(graph, slot.ty) == .virtual) {
-                        const use = uses.get(binding) orelse Uses{};
-                        if (use.mutated()) continue;
-                        const source = try self.handleSource(slot.ty, value);
-                        const region = if (use.address != .none)
-                            try lexicalOwner(binding)
-                        else region: {
-                            const start = value_ports.items.len;
-                            try locals.put(allocator, binding, @intCast(ports.items.len));
-                            try appendValuePorts(graph, allocator, snapshots.arena, binding, slot.ty, &next_region, &ports, &value_ports, .{ .local = .stable });
-                            break :region value_ports.items[start].property.region;
-                        };
-                        try snapshots.coordinates.put(allocator, binding, .{ .region = region, .handle_source = source });
-                        continue;
-                    }
-                }
-                const producer = nativeAcquisition(graph, value) orelse continue;
+                const producer = nativeAcquisition(graph, write.value) orelse continue;
                 const entry = try acquisitions.getOrPut(allocator, binding);
                 if (entry.found_existing) {
                     if (entry.value_ptr.failure != producer.failure) return error.UnsupportedAcquisition;
@@ -1031,7 +1005,7 @@ pub const FunctionEffects = struct {
             var staging: ?u32 = null;
             var storage_sites = body_nodes.keyIterator();
             while (storage_sites.next()) |site| {
-                const target_fn = try self.discoverTarget(&snapshots, site.*) orelse continue;
+                const target_fn = try self.discoverTarget(site.*) orelse continue;
                 const function_info = graph.function(target_fn);
                 if (function_info.safety_primitive != .establish_storage) {
                     if (function_info.safety_primitive != .none) continue;
@@ -1554,68 +1528,45 @@ pub const FunctionEffects = struct {
                             }
                         };
                         const call_node = graph.node(call_site).content;
-                        const resolved = try self.resolveCall(graph, call_site, boundary.items, &snapshots, allocator);
-                        if (resolved == null and call_node == .virtual_call) {
-                            const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
-                            const parameters, const contract, const transferred = try self.erasedInterface(dispatch);
-                            const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
-                            var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
-                            defer reads.deinit(allocator);
-                            // Checking an implementation does not execute it.
-                            // Propagate the demand through the same reachable
-                            // paths as the dispatch and its argument accesses.
-                            try reads.append(allocator, .{
-                                .operation = .{ .require_entry = .{ .erased_dispatch = call_node.virtual_call } },
-                                .diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.erased_dispatch_step),
-                            });
-                            const receiver = try resolveReference(graph, allocator, boundary.items, &snapshots, dispatch.handle, &.{.dereference});
-                            try readHandle(allocator, graph, boundary.items, &snapshots, dispatch.handle, receiver, call_site, &sites, &reads);
-                            if (!contract.bounded_access)
-                                try requireObservationAccess(allocator, receiver, call_site, .{ .value = dispatch.self_permission == .read_write }, &sites, &reads);
-                            for (arguments, 0..) |argument, ordinal| {
-                                if (ordinal == dispatch.self_input_index or ordinal == transferred) continue;
-                                const ty = graph.fields.items[parameters.start + ordinal].ty;
-                                if (!contract.bounded_access and value_shape.describe(graph, ty) == .reference) {
-                                    const permission = value_shape.describe(graph, ty).reference.mutability;
-                                    try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument.value, call_site, if (permission == .read_write) .write else .read, &sites, &reads);
-                                } else if (value_shape.Value.fromType(graph, ty).carries_address) {
-                                    if (write != null) return error.UnsupportedVirtual;
-                                    try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
-                                } else {
-                                    try evaluate.readArgument(argument.value, &reads);
-                                }
-                            }
-                            try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, dispatch, contract, &.{}, arguments, receiver, call_site, &sites, &reads);
-                            if (transferred) |ordinal| {
-                                if (result_index != 0) return error.UnsupportedVirtual;
-                                const update = write orelse return error.UnsupportedVirtual;
-                                const operand = arguments[ordinal].value;
-                                const actual = snapshots.evaluated(operand) orelse return error.UnsupportedVirtual;
-                                try update.moveFrom(allocator, value_ports.items, OperandPort.view(actual.layout, operand, &.{}), .value, operand, &sites, &reads);
-                            } else if (write) |update| {
-                                const target = ports.items[update.target];
-                                if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
-                                try reads.append(allocator, booleanWrite(target, true));
-                            }
-                            try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
-                            continue;
-                        }
-                        if (resolved) |invocation| {
-                            const callee = try self.inferFlow(invocation.callee);
-                            if (callee.worker != null) return error.UnsupportedExecution;
-                            const arguments = try selectedCallArguments(graph, invocation.input, graph.function(invocation.callee).input);
+                        if (try self.resolveCall(call_site, boundary.items, &snapshots)) |invocation| {
+                            const implementation = if (invocation.callee) |id| try self.inferFlow(id) else null;
+                            if (implementation) |publication| if (publication.worker != null) return error.UnsupportedExecution;
+                            const arguments = try selectedCallArguments(graph, invocation.input, invocation.parameters);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
                             var owners: EntryOwners = .empty;
                             defer owners.deinit(allocator);
                             var close_borrows: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer close_borrows.deinit(allocator);
+                            // Dispatch selects an effect. It never changes evaluation
+                            // of the handle, its captured lifetime or the arguments.
                             if (invocation.capture) |capture| {
-                                try readHandle(allocator, graph, boundary.items, &snapshots, capture.handle, capture.reference, call_site, &sites, &reads);
+                                const dispatch = capture.call;
+                                if (implementation == null) try reads.append(allocator, .{
+                                    .operation = .{ .require_entry = .{ .erased_dispatch = call_node.virtual_call } },
+                                    .diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.erased_dispatch_step),
+                                });
+                                try readHandle(allocator, graph, boundary.items, &snapshots, dispatch.handle, capture.reference, call_site, &sites, &reads);
+                                if (implementation == null and !capture.contract.bounded_access)
+                                    try requireObservationAccess(allocator, capture.reference, call_site, .{ .value = dispatch.self_permission == .read_write }, &sites, &reads);
                             }
                             for (arguments, 0..) |argument, argument_index| {
                                 if (invocation.capture) |capture| {
-                                    if (argument_index == capture.position) continue;
+                                    if (argument_index == capture.call.self_input_index or argument_index == invocation.transferred) continue;
+                                    const ty = graph.fields.items[invocation.parameters.start + argument_index].ty;
+                                    const value = value_shape.Value.fromType(graph, ty);
+                                    if (value.carries_address) {
+                                        if (implementation == null and write != null) return error.UnsupportedVirtual;
+                                        try requireAddressUse(allocator, graph, boundary.items, &snapshots, argument.value, &sites, &reads);
+                                        continue;
+                                    }
+                                    if (implementation == null) {
+                                        if (!capture.contract.bounded_access and value.shape == .reference) {
+                                            const permission = value.shape.reference.mutability;
+                                            try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument.value, call_site, if (permission == .read_write) .write else .read, &sites, &reads);
+                                        } else try evaluate.readArgument(argument.value, &reads);
+                                        continue;
+                                    }
                                 }
                                 const borrowed_place = try ownerBorrow(graph, &snapshots, boundary.items, argument.value);
                                 if (borrowed_place == null and snapshots.evaluated(argument.value) != null) continue;
@@ -1637,7 +1588,7 @@ pub const FunctionEffects = struct {
                                         continue;
                                     }
                                     const base = try borrowFootprint(graph, argument.value, pointer.reference.mutability);
-                                    if (base == argument.value or !try callee.permitsEnclosingFootprint(allocator, graph, argument.name)) return error.UnsupportedBody;
+                                    if (base == argument.value or !try implementation.?.permitsEnclosingFootprint(allocator, graph, argument.name)) return error.UnsupportedBody;
                                     // A mutable borrow checks authority without
                                     // overwriting the field's linear contents.
                                     try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, if (pointer.reference.mutability == .read_write) .borrow_mut else .read, &sites, &reads);
@@ -1676,6 +1627,24 @@ pub const FunctionEffects = struct {
                                 }
                                 try evaluate.readArgument(argument.value, &reads);
                             }
+                            if (invocation.capture) |capture|
+                                try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, capture.call, capture.contract, capture.domains, arguments, capture.reference, call_site, &sites, &reads);
+
+                            const callee = implementation orelse {
+                                if (invocation.transferred) |ordinal| {
+                                    if (result_index != 0) return error.UnsupportedVirtual;
+                                    const update = write orelse return error.UnsupportedVirtual;
+                                    const operand = arguments[ordinal].value;
+                                    const actual = snapshots.evaluated(operand) orelse return error.UnsupportedVirtual;
+                                    try update.moveFrom(allocator, value_ports.items, OperandPort.view(actual.layout, operand, &.{}), .value, operand, &sites, &reads);
+                                } else if (write) |update| {
+                                    const target = ports.items[update.target];
+                                    if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
+                                    try reads.append(allocator, booleanWrite(target, true));
+                                }
+                                try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                continue;
+                            };
                             const selected_result = if (write != null) blk: {
                                 // A call with no output ports still initializes
                                 // its Void destination on a normal return.
@@ -1694,7 +1663,7 @@ pub const FunctionEffects = struct {
                             var requirements: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer requirements.deinit(allocator);
                             var worker_id: ?Graph.GlobalFunctionId = null;
-                            if (graph.function(invocation.callee).safety_primitive == .execution_lend) {
+                            if (graph.function(invocation.callee.?).safety_primitive == .execution_lend) {
                                 if (arguments.len != 2) return error.InvalidInterface;
                                 worker_id = try workerTarget(graph, arguments[1].value);
                                 const worker = try self.inferFlow(worker_id.?);
@@ -1709,17 +1678,13 @@ pub const FunctionEffects = struct {
                                 for (contracted.items) |*effect| effect.deinit(allocator);
                                 contracted.deinit(allocator);
                             }
-                            if (call_node == .virtual_call) {
-                                const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
-                                const method = graph.virtual_registries.items[@intFromEnum(dispatch.safety_methods)];
-                                const contract = method.safety_contract orelse return error.UnsupportedVirtual;
-                                const bindings = graph.function(invocation.callee).input_bindings;
+                            if (invocation.capture) |capture| {
+                                const dispatch = capture.call;
+                                const contract = capture.contract;
+                                const bindings = graph.function(invocation.callee.?).input_bindings;
                                 var updates: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer updates.deinit(allocator);
-                                // Validate every argument at entry, before an alias can
-                                // expire it. Publish the contract on normal exits only.
-                                const capture = invocation.capture orelse return error.UnsupportedVirtual;
-                                try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, dispatch, contract, capture.domains, arguments, capture.reference, call_site, &sites, &reads);
+                                // Publish the contract on normal exits only.
                                 for (contract.invalidates) |ordinal| {
                                     if (ordinal >= bindings.len or ordinal >= arguments.len or ordinal == dispatch.self_input_index) return error.UnsupportedVirtual;
                                     const binding = graph.binding_refs.items[bindings.start + ordinal];
@@ -1741,26 +1706,16 @@ pub const FunctionEffects = struct {
                             defer allocator.free(mapping);
                             var selected_origins: std.ArrayList(?layout_ports.Selection) = .empty;
                             defer selected_origins.deinit(allocator);
+                            const receiver_binding = if (invocation.capture) |capture| receiver: {
+                                const bindings = graph.function(invocation.callee.?).input_bindings;
+                                if (capture.call.self_input_index >= bindings.len) return error.InvalidInterface;
+                                break :receiver graph.binding_refs.items[bindings.start + capture.call.self_input_index];
+                            } else null;
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
-                                const formal_name = graph.binding(formal.binding).name;
-                                var selection = formal;
-                                const argument = argument: {
-                                    if (invocation.capture) |capture| {
-                                        const field = graph.fields.items[graph.function(invocation.callee).input.start + capture.position];
-                                        if (std.mem.eql(u8, graph.text(formal_name), graph.text(field.name))) {
-                                            if (formal.projections.len != 0) {
-                                                const path = try edge_arena.allocator().alloc(Projection, formal.projections.len + 1);
-                                                path[0] = .dereference;
-                                                @memcpy(path[1..], formal.projections);
-                                                selection.projections = path;
-                                                break :argument capture.handle;
-                                            }
-                                            slot.* = try bindReference(graph, allocator, ports.items, callee, port_index, capture.reference, &selected_origins);
-                                            continue;
-                                        }
-                                    }
-                                    break :argument try namedArgument(graph, arguments, formal_name);
-                                };
+                                // Substitute the saved receiver exactly like a borrowed
+                                // argument. Every child path starts at that same place.
+                                const saved_receiver = if (formal.binding == receiver_binding) invocation.capture.?.reference else null;
+                                const argument = if (saved_receiver != null) invocation.capture.?.call.handle else try namedArgument(graph, arguments, graph.binding(formal.binding).name);
                                 errdefer if (self.failure == null) {
                                     self.failure = .{ .function = function, .site = argument };
                                 };
@@ -1798,7 +1753,7 @@ pub const FunctionEffects = struct {
                                     const indirect = formal.projections.len != 0 and formal.projections[0] == .dereference;
                                     if (!kind.isReceipt() and !indirect and argument_node != .move_value and snapshots.evaluated(argument) == null) return error.UnsupportedBody;
                                     const actual = if (indirect) actual: {
-                                        const receiver = try ownerBorrow(graph, &snapshots, boundary.items, argument) orelse
+                                        const receiver = saved_receiver orelse try ownerBorrow(graph, &snapshots, boundary.items, argument) orelse
                                             try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, argument, &.{}, .checked) orelse return error.UnsupportedProjection;
                                         const member = try relativeMember(&snapshots, boundary.items, receiver, formal.projections[1..]);
                                         if (receiver.originProperty()) |origin| {
@@ -1830,8 +1785,8 @@ pub const FunctionEffects = struct {
                                     continue;
                                 }
                                 if (formal.property.kind != .control) {
-                                    const borrow = try ownerBorrow(graph, &snapshots, boundary.items, argument);
-                                    const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, selection, borrow);
+                                    const borrow = saved_receiver orelse try ownerBorrow(graph, &snapshots, boundary.items, argument);
+                                    const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal, borrow);
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(graph, allocator, ports.items, callee, port_index, reference, &selected_origins);
@@ -4894,20 +4849,22 @@ pub const FunctionEffects = struct {
         // A path through an evaluated reference reads the reaching field
         // of its target. It never follows the initializer of the pointer.
         fn throughMember(snapshots: *const Snapshots, boundary: []const Port, root: ReferenceOperand, path: []const Projection) !ReferenceOperand {
-            if (root.through != null) return error.UnsupportedProjection;
             const member = try relativeMember(snapshots, boundary, root, path);
             if (root.originProperty() == null) {
                 // Use the same exact place as the disposition proof. The
                 // identity of the field's own referent is still symbolic.
                 const slot = member.resolve(root.selection(), .reference_origin) orelse return error.UnsupportedProjection;
-                if (slot.kind != .reference_origin) return error.UnsupportedProjection;
-                var loaded = ReferenceOperand.stored(slot.region);
+                var loaded: ReferenceOperand = switch (slot.kind) {
+                    .reference_origin => .stored(slot.region),
+                    .generation => .{ .region = slot.region, .observation = .{ .region = slot.region, .kind = .generation_snapshot } },
+                    else => return error.UnsupportedProjection,
+                };
                 loaded.through = member.next;
                 return loaded;
             }
             var result = root;
             result.projection = null;
-            result.through = member;
+            result.through = if (root.through) |prefix| try prefix.followedBy(snapshots.arena, member) else member;
             return result;
         }
 
@@ -5754,9 +5711,16 @@ pub const FunctionEffects = struct {
         }
 
         const ResolvedCall = struct {
-            callee: Graph.GlobalFunctionId,
+            callee: ?Graph.GlobalFunctionId,
             input: Site,
-            capture: ?struct { position: u32, reference: ReferenceOperand, handle: Site, domains: []const Domain } = null,
+            parameters: Graph.FieldRange,
+            transferred: ?usize = null,
+            capture: ?struct {
+                call: Graph.VirtualCall,
+                reference: ReferenceOperand,
+                contract: MethodContract,
+                domains: []const Domain,
+            } = null,
         };
 
         // Dispatch reads a handle even for an empty access bound. The
@@ -6198,40 +6162,6 @@ pub const FunctionEffects = struct {
             }
         }
 
-        // A forwarding call links to an operand only when every normal
-        // return preserves its origin, snapshot and backing. Projecting
-        // stored fields and selecting a method follow that same link.
-        fn handleSource(self: *Publisher, ty: Graph.GlobalTypeId, value: Site) !?Site {
-            const graph = self.graph;
-            const expression = graph.node(value).content;
-            if (expression == .binding_use or expression == .virtualize) return value;
-            const projection = callProjection(graph, value);
-            const node = graph.node(projection.site).content;
-            if (node != .function_call or node.function_call.callee_value != null) return null;
-            const call = node.function_call;
-            const callee = try self.discoverFlow(call.callee) orelse return null;
-            if (projection.index >= callee.results.len) return error.InvalidInterface;
-            const source = callee.exactReferenceSource(callee.results[projection.index]) orelse return null;
-            const formal = graph.binding(source.binding);
-            if (source.projections.len != 0 or !@import("../global/types.zig").equal(graph, formal.ty, ty)) return null;
-            const arguments = try selectedCallArguments(graph, call.input, graph.function(call.callee).input);
-            const argument = try namedArgument(graph, arguments, formal.name);
-            return if (graph.node(argument).content == .binding_use) argument else null;
-        }
-
-        fn virtualDescriptor(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, binding: Graph.GlobalBindingId) ?Graph.Virtualize {
-            var current = binding;
-            for (0..snapshots.coordinates.count()) |_| {
-                const slot = snapshots.coordinates.get(current) orelse return null;
-                switch (graph.node(slot.handle_source orelse return null).content) {
-                    .binding_use => |input| current = input,
-                    .virtualize => |id| return graph.virtualizes.items[@intFromEnum(id)],
-                    else => unreachable,
-                }
-            }
-            return null;
-        }
-
         fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, traversed: *std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
             if (target) |id| {
                 const function = graph.function(id);
@@ -6329,16 +6259,14 @@ pub const FunctionEffects = struct {
             domains: []const Domain,
         };
 
-        // Discovery is speculative. Reachable calls repeat selection against
-        // the cached descriptor and report unsupported dispatch at the use.
-        fn discoverTarget(self: *Publisher, snapshots: *Snapshots, site: Site) !?Graph.GlobalFunctionId {
+        // Storage sizing may query a target before reaching its call.
+        // Leave an unsupported invocation for the call site to diagnose.
+        fn discoverTarget(self: *Publisher, site: Site) !?Graph.GlobalFunctionId {
             const graph = self.graph;
             const node = graph.node(site).content;
             if (node == .function_call and node.function_call.callee_value == null) return node.function_call.callee;
             if (node != .virtual_call) return null;
-            const previous = self.failure;
-            defer self.failure = previous;
-            const dispatch = self.selectDispatch(snapshots, graph.virtual_calls.items[@intFromEnum(node.virtual_call)]) catch |err| {
+            const dispatch = selectDispatch(graph, graph.virtual_calls.items[@intFromEnum(node.virtual_call)]) catch |err| {
                 if (unsupportedFlow(err) != null) return null;
                 return err;
             };
@@ -6371,24 +6299,13 @@ pub const FunctionEffects = struct {
             return selected;
         }
 
-        fn selectDispatch(self: *Publisher, snapshots: *Snapshots, call: Graph.VirtualCall) !?Dispatch {
-            const graph = self.graph;
-            const address = graph.node(call.handle).content;
-            const descriptor = switch (address) {
-                .address_of => |target| known: {
-                    const handle = graph.node(target).content;
-                    if (handle == .struct_field_access) return null;
-                    if (handle != .binding_use) return error.UnsupportedVirtual;
-                    break :known virtualDescriptor(graph, snapshots, handle.binding_use) orelse
-                        uniqueDescriptor(graph, graph.binding(handle.binding_use).ty) orelse return null;
-                },
-                .binding_use => |binding| indirect: {
-                    const pointer = value_shape.describe(graph, graph.binding(binding).ty);
-                    if (pointer != .reference) return error.UnsupportedVirtual;
-                    break :indirect uniqueDescriptor(graph, pointer.reference.child) orelse return null;
-                },
-                else => return error.UnsupportedVirtual,
-            };
+        // Specialize only when the program fixes one implementation for
+        // this handle type. Equal observations never prove equal methods.
+        fn selectDispatch(graph: *const Graph.GlobalSemanticGraph, call: Graph.VirtualCall) !?Dispatch {
+            const ty = graph.node(call.handle).ty orelse return error.UnsupportedVirtual;
+            const pointer = value_shape.describe(graph, ty);
+            if (pointer != .reference) return error.UnsupportedVirtual;
+            const descriptor = uniqueDescriptor(graph, pointer.reference.child) orelse return null;
             if (call.method_index >= descriptor.methods.len or call.method_index >= descriptor.safety_methods.len)
                 return error.InvalidInterface;
             const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + call.method_index];
@@ -6407,7 +6324,8 @@ pub const FunctionEffects = struct {
             return .{ .callee = callee, .domains = descriptor.domains };
         }
 
-        fn resolveCall(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, site: Site, boundary: []const Port, snapshots: *Snapshots, allocator: std.mem.Allocator) !?ResolvedCall {
+        fn resolveCall(self: *Publisher, site: Site, boundary: []const Port, snapshots: *Snapshots) !?ResolvedCall {
+            const graph = self.graph;
             const node = graph.node(site).content;
             if (node == .function_call) {
                 const call = node.function_call;
@@ -6419,22 +6337,26 @@ pub const FunctionEffects = struct {
                     else => {},
                 }
                 if (!primitive.checksBody() and primitive != .relocate and !primitive.isExecutionLoan()) return null;
-                return .{ .callee = call.callee, .input = call.input };
+                return .{ .callee = call.callee, .input = call.input, .parameters = graph.function(call.callee).input };
             }
             if (node != .virtual_call) return null;
             const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
-            const dispatch = try self.selectDispatch(snapshots, call) orelse return null;
-            // The descriptor selects code. Only the handle carries the receiver
-            // origin and generation captured when the value was constructed.
-            const reference = try resolveReference(graph, allocator, boundary, snapshots, call.handle, &.{.dereference});
+            const target = try selectDispatch(graph, call);
+            const parameters, const contract, const transferred = if (target) |dispatch| .{
+                graph.function(dispatch.callee).input,
+                graph.virtual_registries.items[@intFromEnum(call.safety_methods)].safety_contract orelse return error.UnsupportedVirtual,
+                @as(?usize, null),
+            } else try self.erasedInterface(call);
             return .{
-                .callee = dispatch.callee,
+                .callee = if (target) |dispatch| dispatch.callee else null,
                 .input = call.input,
+                .parameters = parameters,
+                .transferred = transferred,
                 .capture = .{
-                    .position = call.self_input_index,
-                    .reference = reference,
-                    .handle = call.handle,
-                    .domains = dispatch.domains,
+                    .call = call,
+                    .reference = try resolveReference(graph, self.allocator, boundary, snapshots, call.handle, &.{.dereference}),
+                    .contract = contract,
+                    .domains = if (target) |dispatch| dispatch.domains else &.{},
                 },
             };
         }

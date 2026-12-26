@@ -134,9 +134,12 @@ is lent. This distinction matters at all three boundaries.
    The member-load controls change the field after copying it, then end
    the target or its former container independently. A Virtual method
    sees the current field of its saved receiver through a forwarded
-   handle. Following the initializer to load a field is gone. Static
-   method selection still follows a handle copy chain. Remove that
-   path when the type or verified contract suffices for dispatch.
+   handle. Dispatch no longer walks initializer or forwarding chains.
+   A unique implementation can fix code and layout. Its receiver and
+   the custody of its children come from the evaluated handle. Otherwise
+   the call requires the contract proof for all reachable candidates.
+   Both modes check a transient address and its bound on entry, even
+   under an empty method footprint.
    Remove sentinel comparison recognition only if the producer returns
    an authenticated outcome bound to the same receipt. An arbitrary
    integer or a Boolean supplied by a caller cannot issue one.

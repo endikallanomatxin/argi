@@ -147,6 +147,22 @@ pub const Member = struct {
         }
     }
 
+    // Existing paths can have other consumers. Extend the spine,
+    // reusing its immutable projections and the complete suffix.
+    pub fn followedBy(self: *const Member, arena: std.mem.Allocator, suffix: *const Member) !*const Member {
+        var head: ?*const Member = null;
+        var tail = &head;
+        var cursor: ?*const Member = self;
+        while (cursor) |input| : (cursor = input.next) {
+            const node = try arena.create(Member);
+            node.* = input.*;
+            tail.* = node;
+            tail = &node.next;
+        }
+        tail.* = suffix;
+        return head.?;
+    }
+
     fn formal(self: Member, view: Port.View, kind: Property.Kind) ?Property {
         if (view.property(self.path, kind)) |field| return field;
         // An immutable input may name its target directly. The port's
@@ -169,8 +185,14 @@ pub const Member = struct {
                     if (Port.view(self.values, key, &.{}).property(self.path, kind)) |field| return field;
                     return self.formal(Port.view(self.inputs, key, &.{}), kind);
                 }
-                const root = Port.placeRoot(self.inputs, location.region) orelse return null;
-                return self.formal(Port.view(self.inputs, root.binding, &.{.dereference}), kind);
+                // A reference can itself be a component of a formal.
+                // Its storage identity selects the prefix, not its binding.
+                for (self.inputs) |port| {
+                    if (!std.meta.eql(port.property, location)) continue;
+                    const slot = Port.view(self.inputs, port.binding, port.projections);
+                    return self.formal(slot.child(.dereference) orelse return null, kind);
+                }
+                return null;
             },
             .value_generation => {
                 for ([_][]const Port{ self.inputs, self.values }) |layout| {

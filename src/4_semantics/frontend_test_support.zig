@@ -7291,6 +7291,66 @@ test "compositional member loads validate traversal without rebinding the captur
     }
 }
 
+test "compositional Virtual checks address operands independently of method selection" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Sink#(.T: Type): Contract = (
+        \\    .put: (.self: &T, .data: RawPointer#(UInt8)) -> () where { no_access() }
+        \\)
+        \\Cell := (.value: Int32)
+        \\Other := (.tag: Bool, .value: Int32)
+        \\implement Sink#(Cell) (.put = (.self: &Cell, .data: RawPointer#(UInt8)) -> () {})
+        \\implement Sink#(Other) (.put = (.self: &Other, .data: RawPointer#(UInt8)) -> () {})
+        \\Holder := (.sink: Virtual#(Sink))
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    release ::= Virtual#(Deallocator)($&ffi)
+        \\    anchor ::= erase_reference#(ForeignFunctionInterface)(.base = $&ffi).reference
+        \\    cell ::= Cell(1)
+        \\    first ::= Virtual#(Sink)(&cell)
+    ;
+    const another =
+        \\
+        \\    other ::= Other(false, 2)
+        \\    second ::= Virtual#(Sink)(&other)
+    ;
+    const storage =
+        \\
+        \\    holder ::= Holder(first)
+        \\    key :: UInt8 = 7
+        \\    vacant :: UInt8
+        \\    bound ::= erase_reference#(UInt8)(.base = &key).reference
+        \\    attempt ::= acquire_heap_storage(.size = 32, .alignment = 8, .ffi = $&ffi)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~item {
+        \\            range ::= establish_allocation(.storage = ~item, .size = 16, .alignment = 8, .deallocator = release, .anchor = anchor).allocation
+        \\            data ::= range.data
+    ;
+    const expire = "\n            relocate($&key, $&vacant)";
+    const end = "\n        }\n    }\n}";
+    const stop = "\n            abort" ++ end;
+    inline for (.{ "", another }, .{ "first", "holder.sink" }, .{ "known", "erased" }) |provider, receiver, mode| {
+        const ready = prefix ++ provider ++ storage;
+        const call = "\n            Sink#().put(&" ++ receiver ++ ", depend_on#(RawPointer#(UInt8))(.value = data, .on = bound).result)";
+        try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+            .name = mode ++ "_address",
+            .files = &.{.{ .path = "main.rg", .code = ready ++ call ++ expire ++ end }},
+        }, .{}));
+        _ = try environment.check(.{
+            .name = mode ++ "_anchor_expired",
+            .files = &.{.{ .path = "main.rg", .code = ready ++ expire ++ call ++ stop }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "depend_on#" },
+        });
+        _ = try environment.check(.{
+            .name = mode ++ "_backing_retired",
+            .files = &.{.{ .path = "main.rg", .code = ready ++ "\n            deinit(.self = $&range)" ++ call ++ stop }},
+            .diagnostic = .{ .message = "reference requires live backing storage", .marker = "data, .on" },
+        });
+    }
+}
+
 test "compositional Virtual reads current fields through a captured receiver" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
@@ -7372,6 +7432,23 @@ test "compositional custody is relative to the selected value at the time of acc
         .name = "selected_empty_member",
         .files = &.{.{ .path = "main.rg", .code = prefix ++ drop ++ observe ++ use }},
         .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "digit\n}" },
+    });
+    const view =
+        \\View#(.T: Type): Contract = (.get: (.self: &T) -> (.n: Int32) where {})
+        \\implement View#(Pair) (.get = (.self: &Pair) -> (.n: Int32) { n = self&.left.digit })
+        \\Holder := (.handle: Virtual#(View))
+        \\
+    ;
+    const held = view ++ prefix ++ "\n    handle ::= Virtual#(View)(selected)\n    holder ::= Holder(handle)";
+    const invoke = "\n    status_code = View#().get(&holder.handle).n\n}";
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "live_receiver_field",
+        .files = &.{.{ .path = "main.rg", .code = held ++ "\n    deinit(.self = $&b.right)" ++ invoke }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "vacant_receiver_field",
+        .files = &.{.{ .path = "main.rg", .code = held ++ drop ++ invoke }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value" },
     });
     // A check only on the container would accept all four reads.
     inline for (.{ "record.ref&.left.digit", "selected&.left.digit", "read(.p = record.ref).n", "read(.p = selected).n" }, 0..) |read, n| {
