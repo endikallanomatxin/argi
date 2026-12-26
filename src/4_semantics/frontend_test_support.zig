@@ -1304,7 +1304,7 @@ test "compositional safety checks deferred native acquisition outcomes" {
         \\    test_duplicate_pack(.ffi = $&ffi)
         \\}
         }},
-        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "(._receipt = (.address = address), ._size = 8, ._alignment = 8) -- Duplicate pack." },
+        .diagnostic = .{ .origin = .bundled_core, .message = "operation requires an available storage acquisition receipt", .marker = "address), ._size = 8, ._alignment = 8) -- Duplicate pack." },
     });
     _ = try environment.check(.{
         .name = "overwrite_live_receipt",
@@ -7992,7 +7992,7 @@ test "compositional standard streams retain the foreign capability through recor
             \\    init_stdin(.p = $&file, .ffi = $&missing)
             \\}
         }},
-        .diagnostic = .{ .origin = .bundled_core, .marker = "_standard_stream(.descriptor = descriptor", .message = "cannot read an uninitialized value" },
+        .diagnostic = .{ .origin = .bundled_core, .marker = "_standard_stream(.descriptor = descriptor, .ffi = ffi)\n    _ = _close_File(.self = p)", .message = "cannot read an uninitialized value" },
     });
 }
 
