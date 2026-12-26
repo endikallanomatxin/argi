@@ -5171,6 +5171,42 @@ test "compositional Virtual transfers preserve the owner and its cleanup observa
     });
 }
 
+test "compositional Virtual exact transport grants no access to the captured referent" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.counter: $&Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () { self&.counter& = 1 })
+        \\Relay#(.T: Type): Contract = (
+        \\    .relay: (.self: &T, .item: Item) -> (.result: Item) where {
+        \\        transfers(result, item)
+        \\        no_access()
+        \\    }
+        \\)
+        \\Cell := (.number: Int32)
+        \\implement Relay#(Cell) (
+        \\    .relay = (.self: &Cell, .item: Item) -> (.result: Item) {
+        \\        hidden ::= item.counter&
+    ;
+    const suffix =
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    cell ::= Cell(1)
+        \\    rejected ::= Virtual#(Relay)(&cell)
+        \\}
+    ;
+    for ([_][]const u8{ "result = ~item", "abort" }) |exit| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "\n        ", exit, "\n", suffix });
+        defer std.testing.allocator.free(source);
+        _ = try environment.check(.{
+            .name = "hidden_transfer_read",
+            .files = &.{.{ .path = "main.rg", .code = source }},
+            .diagnostic = .{ .message = "cannot prove its declared access bounds", .marker = "rejected ::= " },
+        });
+    }
+}
+
 test "production compositional safety bounds Virtual observations by the active outcome" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

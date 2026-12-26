@@ -5374,6 +5374,10 @@ pub const EffectSummary = struct {
                 }
             };
             if (!check.expected) return false;
+            // Erasure cannot silently discharge a liveness check on a
+            // capture. Only an access made by the caller checks its saved
+            // generation and backing. A direct call keeps its own checks.
+            if (!bounds.retains_checks and !bounds.readableAt(term.input)) return false;
             if (check.other) |id| {
                 const other = self.nodes.items[@intFromEnum(id)];
                 if (other != .input) return false;
@@ -11385,6 +11389,43 @@ test "compositional access bounds never confuse entitlement with the actual writ
     var both = try authorization.then(a, &write);
     defer both.deinit(a);
     try std.testing.expect(!both.requiresOnlyAccess(retained));
+}
+
+test "compositional access bounds cannot erase a capture validation with its owner" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .value_occupied },
+        .{ .region = 1, .kind = .backing_valid },
+        .{ .region = 1, .kind = .generation },
+        .{ .region = 1, .kind = .generation_snapshot },
+    };
+    var granted = try std.DynamicBitSetUnmanaged.initEmpty(a, ports.len);
+    defer granted.deinit(a);
+    var moved = try std.DynamicBitSetUnmanaged.initEmpty(a, ports.len);
+    defer moved.deinit(a);
+    moved.set(0);
+    var bounds: EffectSummary.AccessBounds = .{ .writable = &granted, .readable = &granted, .linear = &moved };
+    var code: InstructionList = .{};
+    defer code.deinit(a);
+    try code.emit(a, ports[0], .{ .require = true });
+    var transported = try EffectSummary.publish(a, &code, &ports);
+    defer transported.deinit(a);
+    try std.testing.expect(transported.requiresOnlyAccess(bounds));
+    const checks = [_]elementary.Instruction.PropertyOperation{
+        .{ .target = ports[1], .action = .{ .require = true } },
+        .{ .target = ports[2], .other = ports[3], .action = .{ .require_identity = true } },
+    };
+    for (checks) |check| {
+        var checked = try transported.thenAccessInstructions(a, &.{.{
+            .operation = .{ .property = check },
+            .diagnostic = @enumFromInt(1),
+        }});
+        defer checked.deinit(a);
+        bounds.retains_checks = false;
+        try std.testing.expect(!checked.requiresOnlyAccess(bounds));
+        bounds.retains_checks = true;
+        try std.testing.expect(checked.requiresOnlyAccess(bounds));
+    }
 }
 
 test "compositional access bounds cover a guarded permission only when the grant is sufficient" {

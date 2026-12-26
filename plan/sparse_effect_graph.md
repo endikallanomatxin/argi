@@ -87,10 +87,22 @@ the access mode but cannot discharge an empty footprint.
 For an erased receiver, first read the handle slot, then validate the
 saved observation and apply the same bound as at a resolved call.
 The pointer to the handle is readonly even for a concurrent receiver.
-Match the receiver permission against the method signature. Multiple
-implementations can use different layouts while discharging the same
-entry requirements. This covers direct access-only methods. It does
-not prove output dependencies, execution transfer or named domains.
+Only the receiver can change layout. Its permission must match. A reached
+erased call checks each candidate against the public method. Construction
+and dispatch use the same proof of preservation, disposition and results.
+An erased method cannot keep a hidden backing or generation obligation
+that the caller never checks.
+
+An unconditional `transfers(output, input)` can move a complete owner.
+Match the root token, optional child tokens, saved origins, generations,
+backing evidence and tags at the same relative paths. Check every normal
+return for both exact forwarding and a vacant source. Check access on
+all paths. A local move is compatible with `no_access()` even when its
+eventual destructor uses a stored reference. An implementation reading
+that reference must declare the access. The caller operates on the
+already evaluated operand. Replaying a move to recover its origin would
+consume it twice. This rule does not describe a fresh owner, conditional
+ownership of a result, a hidden execution or a mapped domain.
 
 A plain local record can keep a single initialization fact while exposing
 selected fields as addressable positions. The same layout walk partitions

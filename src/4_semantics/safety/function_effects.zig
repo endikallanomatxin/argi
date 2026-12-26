@@ -26,6 +26,35 @@ pub const FunctionEffects = struct {
             projections: []const Projection = &.{},
             stored_observation: bool = false,
 
+            // A structural view borrows the existing layout. A named place
+            // and an evaluated expression differ only in their local key.
+            const Leaf = @This();
+            const View = struct {
+                layout: []const Leaf,
+                key: Key,
+                prefix: []const Projection,
+
+                fn member(self: View, port: Leaf) ?[]const Projection {
+                    if (port.binding != self.key) return null;
+                    return port.relativeTo(self.prefix);
+                }
+
+                fn get(self: View, suffix: []const Projection, kind: Property.Kind) ?Leaf {
+                    for (self.layout) |port| {
+                        const path = self.member(port) orelse continue;
+                        if (!sameProjectionPath(path, suffix)) continue;
+                        if (port.property.kind == kind) return port;
+                        // A lexical owner uses its storage ports at the root.
+                        if (port.projections.len == 0 and Property.isLexicalRegion(port.property.region) and port.property.kind.valueKind() == kind) return port;
+                    }
+                    return null;
+                }
+            };
+
+            fn view(layout: []const Leaf, key: Key, prefix: []const Projection) View {
+                return .{ .layout = layout, .key = key, .prefix = prefix };
+            }
+
             fn privatePosition(self: @This()) bool {
                 return self.projections.len != 0 and Property.isLexicalRegion(self.property.region) and
                     (self.property.kind == .generation or self.property.kind == .occupancy);
@@ -1570,7 +1599,7 @@ pub const FunctionEffects = struct {
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 } },
                             } } });
-                            try moveContents(allocator, value_ports.items, place, boundary.items, destination.binding, destination.projections, .{
+                            try moveContents(allocator, place.contents(value_ports.items), Port.view(boundary.items, destination.binding, destination.projections), .{
                                 .source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 .destination = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
                             }, &operations);
@@ -1624,7 +1653,7 @@ pub const FunctionEffects = struct {
                         const resolved = try self.resolveCall(graph, call_site, boundary.items, &snapshots, allocator);
                         if (resolved == null and call_node == .virtual_call) {
                             const dispatch = graph.virtual_calls.items[@intFromEnum(call_node.virtual_call)];
-                            const parameters, const contract = try self.requireErasedAccess(dispatch);
+                            const parameters, const contract, const transferred = try self.erasedInterface(dispatch);
                             const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
@@ -1640,7 +1669,7 @@ pub const FunctionEffects = struct {
                             if (!contract.bounded_access)
                                 try requireObservationAccess(allocator, receiver, call_site, .{ .value = dispatch.self_permission == .read_write }, &sites, &reads);
                             for (arguments, 0..) |argument, ordinal| {
-                                if (ordinal == dispatch.self_input_index) continue;
+                                if (ordinal == dispatch.self_input_index or ordinal == transferred) continue;
                                 const ty = graph.fields.items[parameters.start + ordinal].ty;
                                 if (!contract.bounded_access and value_shape.describe(graph, ty) == .reference) {
                                     const permission = value_shape.describe(graph, ty).reference.mutability;
@@ -1653,7 +1682,13 @@ pub const FunctionEffects = struct {
                                 }
                             }
                             try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, dispatch, contract, &.{}, arguments, receiver, call_site, &sites, &reads);
-                            if (write) |update| {
+                            if (transferred) |ordinal| {
+                                if (result_index != 0) return error.UnsupportedVirtual;
+                                const update = write orelse return error.UnsupportedVirtual;
+                                const operand = arguments[ordinal].value;
+                                const actual = snapshots.evaluated(operand) orelse return error.UnsupportedVirtual;
+                                try update.install(allocator, value_ports.items, actual, operand, &sites, &reads);
+                            } else if (write) |update| {
                                 const target = ports.items[update.target];
                                 if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
                                 try reads.append(allocator, booleanWrite(target, true));
@@ -3764,10 +3799,15 @@ pub const FunctionEffects = struct {
             const child = value_shape.projectedType(graph, graph.binding(source).ty, .dereference) orelse return error.UnsupportedProjection;
             const recipe = semantics.observedRelocation(regions, observations, value_shape.containsCustody(graph, child));
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
-            try moveContents(allocator, layout, .{ .binding = source, .path = &.{.dereference} }, layout, destination, &.{.dereference}, .{
+            try moveContents(allocator, Port.view(layout, source, &.{.dereference}), Port.view(layout, destination, &.{.dereference}), .{
                 .source = @enumFromInt(semantics.source_occupancy_step),
                 .destination = @enumFromInt(semantics.destination_occupancy_step),
             }, operations);
+        }
+
+        fn conditionalMember(path: []const Projection) bool {
+            for (path) |step| if (step == .variant) return true;
+            return false;
         }
 
         // A transfer transports exactly the descendants of the selected
@@ -3775,20 +3815,13 @@ pub const FunctionEffects = struct {
         // operation accounts for its root. Only positions have versions.
         fn moveContents(
             allocator: std.mem.Allocator,
-            inputs: []const Port,
-            source: Place,
-            outputs: anytype,
-            destination: @TypeOf(outputs[0].binding),
-            prefix: []const Projection,
+            source: anytype,
+            destination: anytype,
             diagnostics: struct { source: DiagnosticId, destination: DiagnosticId },
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            var path: std.ArrayList(Projection) = .empty;
-            defer path.deinit(allocator);
-            try path.appendSlice(allocator, prefix);
-            for (inputs) |port| {
-                if (port.binding != source.binding) continue;
-                const suffix = port.relativeTo(source.path) orelse continue;
+            for (source.layout) |port| {
+                const suffix = source.member(port) orelse continue;
                 const property = port.property;
                 const kind = property.kind;
                 // Only custody belongs to the enclosing move. A receipt can
@@ -3800,11 +3833,9 @@ pub const FunctionEffects = struct {
                     // referent. Moving an observation never moves its target.
                     else => continue,
                 }
-                path.shrinkRetainingCapacity(prefix.len);
-                try path.appendSlice(allocator, suffix);
                 if (kind == .generation_snapshot) {
-                    const target = findValuePort(outputs, destination, path.items, .reference_origin) orelse return error.UnsupportedProjection;
-                    const stored = findValuePort(inputs, source.binding, port.projections, .reference_origin) != null;
+                    const target = destination.get(suffix, .reference_origin) orelse return error.UnsupportedProjection;
+                    const stored = source.get(suffix, .reference_origin) != null;
                     const observation: ReferenceOperand = if (stored) .stored(property.region) else .{ .region = property.region, .observation = property };
                     try operations.append(allocator, .{ .operation = .{ .observe = .{
                         .source = observation,
@@ -3813,7 +3844,7 @@ pub const FunctionEffects = struct {
                     } } });
                     continue;
                 }
-                const target = findValuePort(outputs, destination, path.items, kind) orelse return error.UnsupportedProjection;
+                const target = destination.get(suffix, kind) orelse return error.UnsupportedProjection;
                 if (kind == .variant_tag) {
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .source = property, .action = .copy } } });
                     continue;
@@ -3821,14 +3852,12 @@ pub const FunctionEffects = struct {
                 if (kind == .value_custody) {
                     // Inactive alternatives transfer an absent token. A
                     // projected child outside a choice must be present.
-                    for (suffix) |step| {
-                        if (step == .variant) break;
-                    } else try operations.append(allocator, .{
+                    if (!conditionalMember(suffix)) try operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } },
                         .diagnostic = diagnostics.source,
                     });
-                    try operations.append(allocator, renewField(property.region));
-                    if (findValuePort(outputs, destination, path.items, .value_generation) != null)
+                    if (@TypeOf(source) == Port.View) try operations.append(allocator, renewField(property.region));
+                    if (destination.get(suffix, .value_generation) != null)
                         try operations.append(allocator, renewField(target.property.region));
                 }
                 try operations.append(allocator, .{ .operation = .{ .property = .{
@@ -3957,6 +3986,10 @@ pub const FunctionEffects = struct {
                 };
                 std.mem.reverse(Projection, projection.reverse.items);
                 return .{ .binding = try forwardedBinding(graph, root), .path = projection.reverse.items };
+            }
+
+            fn contents(self: Place, layout: []const Port) Port.View {
+                return Port.view(layout, self.binding, self.path);
             }
 
             fn requireIndependent(self: Place, graph: *const Graph.GlobalSemanticGraph) !void {
@@ -4255,19 +4288,7 @@ pub const FunctionEffects = struct {
                     try operations.append(allocator, renewField(field.property.region));
                     break :field field.property;
                 };
-                const target = update.output(snapshots.aggregate_ports, &.{}, .value_custody) orelse return error.InvalidInterface;
-                const diagnostic = try recordDiagnostic(allocator, sites, root, DiagnosticSite.cleanup_retirement_step);
-                try operations.append(allocator, .{
-                    .operation = .{ .property = .{ .target = target, .source = custody, .action = .move_linear } },
-                    .diagnostic = diagnostic,
-                });
-                const required = try recordDiagnostic(allocator, sites, root, DiagnosticSite.move_occupancy_step);
-                if (update.layout) |layout| {
-                    try moveContents(allocator, contents, place, layout, root, &.{}, .{ .source = required, .destination = diagnostic }, operations);
-                } else {
-                    try moveContents(allocator, contents, place, snapshots.aggregate_ports, update.binding.?, &.{}, .{ .source = required, .destination = diagnostic }, operations);
-                }
-                return;
+                return update.moveFrom(allocator, snapshots.aggregate_ports, place.contents(contents), custody, root, sites, operations);
             }
 
             // Nested moves and calls have already captured their values in
@@ -4400,14 +4421,7 @@ pub const FunctionEffects = struct {
         }
 
         fn findValuePort(values: anytype, binding: @TypeOf(values[0].binding), path: []const Projection, kind: Property.Kind) ?@TypeOf(values[0]) {
-            for (values) |port| {
-                if (port.binding != binding or !sameProjectionPath(port.projections, path)) continue;
-                if (port.property.kind == kind) return port;
-                // Only a lexical owner carries its value in the root storage
-                // ports. A projected place has its own independent occupancy.
-                if (path.len == 0 and Property.isLexicalRegion(port.property.region) and port.property.kind.valueKind() == kind) return port;
-            }
-            return null;
+            return @TypeOf(values[0]).view(values, binding, &.{}).get(path, kind);
         }
 
         fn lexicalOwner(binding: Graph.GlobalBindingId) !u32 {
@@ -5400,7 +5414,7 @@ pub const FunctionEffects = struct {
             const ty = graph.binding(binding).ty;
             const indirect = value_shape.describe(graph, ty) == .reference;
             const child = if (indirect) value_shape.projectedType(graph, ty, .dereference) orelse return error.UnsupportedBody else ty;
-            fields: for (boundary) |leaf| {
+            for (boundary) |leaf| {
                 if (scope == .overwrite and leaf.property.kind.isReceipt()) {
                     const field = leaf.memberPath(binding, indirect) orelse continue;
                     if (try pathsMayOverlap(graph, child, path, field))
@@ -5416,9 +5430,7 @@ pub const FunctionEffects = struct {
                 if (scope == .place and member.len > path.len) continue;
                 // An unselected variant carries no positive custody obligation.
                 // Its fields are checked on the extracted owner instead.
-                if (!indirect) for (member) |projection| {
-                    if (projection == .variant) continue :fields;
-                };
+                if (!indirect and conditionalMember(member)) continue;
                 if (!try pathsMayOverlap(graph, child, path, member)) continue;
                 try requireCustody(allocator, selected, leaf.property, true, site, step, sites, operations);
             }
@@ -5866,42 +5878,42 @@ pub const FunctionEffects = struct {
             }
         }
 
-        fn requireErasedAccess(self: *Publisher, call: Graph.VirtualCall) !struct { Graph.FieldRange, MethodContract } {
+        // A transfer is a relation between full values, independent of
+        // access to the observations they carry. A hidden implementation
+        // must prove the same relation as a statically selected one.
+        fn erasedInterface(self: *Publisher, call: Graph.VirtualCall) !struct { Graph.FieldRange, MethodContract, ?usize } {
             const graph = self.graph;
+            const types = @import("../global/types.zig");
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
             const contract = method.safety_contract orelse return error.UnsupportedVirtual;
-            const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
-            const inputs = @import("../global/types.zig").fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
+            const inputs = types.fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
+            const outputs = types.fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
             if ((call.self_permission == .concurrent and !contract.bounded_access) or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
-                outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
+                outputs.len > 1 or contract.transfers.len > outputs.len or
                 contract.completed_executions.len != 0 or contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
-            if (outputs.len != 0) for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
-                if (value_shape.Value.fromType(graph, field.ty).carries_address) return error.UnsupportedVirtual;
-            };
-            const receiver = value_shape.describe(graph, graph.fields.items[inputs.start + call.self_input_index].ty);
-            if (receiver != .reference or receiver.reference.mutability != call.self_permission) return error.UnsupportedVirtual;
-            if (!accessSignature(graph, inputs, inputs)) return error.UnsupportedVirtual;
-            return .{ inputs, contract };
-        }
-
-        // A concrete receiver may change type at erasure. Its permissions
-        // and those of the other arguments must still match the caller.
-        fn accessSignature(graph: *const Graph.GlobalSemanticGraph, contract: Graph.FieldRange, concrete: Graph.FieldRange) bool {
-            if (contract.len != concrete.len) return false;
-            for (0..contract.len) |ordinal| {
-                const expected = value_shape.describe(graph, graph.fields.items[contract.start + ordinal].ty);
-                const ty = graph.fields.items[concrete.start + ordinal].ty;
-                const actual = value_shape.describe(graph, ty);
-                if (expected == .reference) {
-                    if (actual != .reference or expected.reference.mutability != actual.reference.mutability) return false;
-                } else if (value_shape.Value.fromType(graph, graph.fields.items[contract.start + ordinal].ty).carries_address) {
-                    if (!value_shape.Value.fromType(graph, ty).carries_address) return false;
-                } else if (valueFact(graph, ty) != .initialization) return false;
+            var transferred: ?usize = null;
+            if (outputs.len == 1) {
+                const result = graph.fields.items[outputs.start].ty;
+                if (contract.transfers.len == 1) {
+                    const transfer = contract.transfers[0];
+                    if (transfer.output_index != 0 or transfer.input_index >= inputs.len) return error.InvalidInterface;
+                    const source = graph.fields.items[inputs.start + transfer.input_index].ty;
+                    if (!value_shape.transport(graph, result).movesOwner() or !types.equal(graph, source, result)) return error.UnsupportedVirtual;
+                    transferred = transfer.input_index;
+                } else if (valueFact(graph, result) != .initialization) return error.UnsupportedVirtual;
             }
-            return true;
+            for (graph.fields.items[inputs.start..][0..inputs.len], 0..) |field, ordinal| {
+                const shape = value_shape.describe(graph, field.ty);
+                if (ordinal == call.self_input_index) {
+                    if (shape != .reference or shape.reference.mutability != call.self_permission) return error.UnsupportedVirtual;
+                } else if (ordinal != transferred and shape != .reference and valueFact(graph, field.ty) != .initialization) {
+                    if (outputs.len != 0 or !value_shape.Value.fromType(graph, field.ty).carries_address) return error.UnsupportedVirtual;
+                }
+            }
+            return .{ inputs, contract, transferred };
         }
 
         /// A reached erased call must cover every candidate in the unit.
@@ -5910,7 +5922,7 @@ pub const FunctionEffects = struct {
             const graph = self.graph;
             const call = graph.virtual_calls.items[@intFromEnum(call_id)];
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
-            const contract = @import("../global/types.zig").fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
+            const parameters, const contract, _ = try self.erasedInterface(call);
             const index = operation.index;
             var found = false;
             var descriptors = unit.virtualizes.keyIterator();
@@ -5923,11 +5935,16 @@ pub const FunctionEffects = struct {
                 if (entry != .published or descriptor.domains.len != 0) return error.UnsupportedVirtual;
                 const publication = entry.published;
                 const signature = graph.function(implementation);
-                if (!accessSignature(graph, contract, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
-                const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + index];
-                const method = graph.virtual_registries.items[@intFromEnum(registry)];
-                const declared = method.safety_contract orelse return error.UnsupportedVirtual;
-                try self.verifyAccess(publication, signature, if (declared.bounded_access) declared.access_bounds else null, &.{}, true);
+                // Only the erased receiver may change type.
+                if (parameters.len != signature.input.len) return error.UnsupportedVirtual;
+                for (0..parameters.len) |ordinal| {
+                    const actual = graph.fields.items[signature.input.start + ordinal].ty;
+                    if (ordinal == call.self_input_index) {
+                        const receiver = value_shape.describe(graph, actual);
+                        if (receiver != .reference or receiver.reference.mutability != call.self_permission) return error.UnsupportedVirtual;
+                    } else if (!@import("../global/types.zig").equal(graph, graph.fields.items[parameters.start + ordinal].ty, actual)) return error.UnsupportedVirtual;
+                }
+                try self.verifyMethod(publication, signature, contract, &.{}, true);
                 found = true;
             }
             if (!found) return error.UnsupportedVirtual;
@@ -5983,7 +6000,7 @@ pub const FunctionEffects = struct {
             return true;
         }
 
-        fn verifyAccess(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, bounds: ?[]const AccessBound, domains: []const Domain, erased: bool) !void {
+        fn verifyAccess(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, erased: bool) !void {
             const graph = self.graph;
             const bindings = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             var readable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
@@ -5995,11 +6012,16 @@ pub const FunctionEffects = struct {
             for (publication.inputs, 0..) |port, ordinal| {
                 const ty = graph.binding(port.binding).ty;
                 const shape = value_shape.describe(graph, ty);
-                if (erased and (port.projections.len != 0 or shape != .reference)) return error.UnsupportedVirtual;
-                if (shape != .reference and @import("../global/types.zig").receiptKind(graph, ty) == .execution)
-                    transferred.set(ordinal);
-                if (bounds) |declared| {
-                    for (declared) |bound| {
+                if (shape != .reference) {
+                    // Local consumption gives no rights over the referent.
+                    // Only unconditional leaves can require a live token.
+                    if (port.property.kind == .value_occupied or
+                        (port.property.kind == .value_custody and !conditionalMember(port.projections)) or
+                        port.property.kind == .execution_receipt and @import("../global/types.zig").receiptKind(graph, ty) == .execution)
+                        transferred.set(ordinal);
+                } else if (erased and port.projections.len != 0) return error.UnsupportedVirtual;
+                if (contract.bounded_access) {
+                    for (contract.access_bounds) |bound| {
                         if (bound.input_index >= bindings.len) return error.InvalidInterface;
                         if (bindings[bound.input_index] != port.binding) continue;
                         if (reservedSource(graph, ty, bound)) {
@@ -6016,20 +6038,17 @@ pub const FunctionEffects = struct {
                             },
                         };
                     }
-                } else {
+                } else if (shape == .reference) {
                     readable.set(ordinal);
                     if (shape.reference.mutability == .read_write) writable.set(ordinal);
                 }
             }
             for (publication.effects.effects.items) |*effect| {
                 if (!effect.requiresOnlyAccess(.{ .readable = &readable, .writable = &writable, .linear = &transferred, .retains_checks = !erased }))
-                    return if (bounds != null) error.VirtualAccessNotProven else error.UnsupportedVirtual;
-                if (!erased or !effect.has_normal_exit) continue;
-                for (publication.inputs, 0..) |_, port| {
-                    if (!effect.exitPreservesEntry(port)) return error.UnsupportedVirtual;
-                }
-                if (publication.outputs.len != 0 and
-                    !effect.exitIsBooleanConstant(publication.inputs.len, true)) return error.UnsupportedVirtual;
+                    return if (contract.bounded_access) error.VirtualAccessNotProven else error.UnsupportedVirtual;
+                if (!erased or !effect.has_normal_exit or contract.transfers.len != 0) continue;
+                if (publication.outputs.len != signature.output.len or (publication.outputs.len != 0 and
+                    !effect.exitIsBooleanConstant(publication.inputs.len, true))) return error.UnsupportedVirtual;
             }
         }
 
@@ -6064,111 +6083,117 @@ pub const FunctionEffects = struct {
             for (methods, implementations) |registry, implementation| {
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
-                if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
-                inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
-                    if (comptime @typeInfo(field.type) == .pointer and
-                        !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
-                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions"))
-                    {
-                        if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
-                    }
-                }
-                const signature = graph.function(implementation);
                 const publication = try self.inferFlow(implementation);
-                if (contract.bounded_access) {
-                    if (contract.invalidates.len != 0 or contract.relocations.len != 0) return error.UnsupportedVirtual;
-                    try self.verifyAccess(publication, signature, contract.access_bounds, descriptor.domains, false);
-                } else if (contract.access_bounds.len != 0 or descriptor.domains.len != 0) return error.UnsupportedVirtual;
-                const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
-                const allocator = self.allocator;
-                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                defer operations.deinit(allocator);
-                // A transfer preserves the complete result, including each
-                // capture. No fresh owner or extra dependency is implied.
-                for (contract.transfers) |transfer| {
-                    if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
-                    const result = publication.results[transfer.output_index];
-                    if (!value_shape.transport(graph, graph.binding(result).ty).movesOwner()) return error.UnsupportedVirtual;
-                    if (!publication.provesForwardedResult(result, inputs[transfer.input_index]))
-                        return error.VirtualTransferNotProven;
+                try self.verifyMethod(publication, graph.function(implementation), contract, descriptor.domains, false);
+            }
+        }
+
+        fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, erased: bool) !void {
+            const graph = self.graph;
+            if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
+            inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
+                if (comptime @typeInfo(field.type) == .pointer and
+                    !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
+                    !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions"))
+                {
+                    if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                 }
-                for (contract.execution_transfers) |transfer| {
-                    if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
-                    try publication.proveExecutionTransfer(allocator, publication.results[transfer.output_index], inputs[transfer.input_index], null);
+            }
+            if (contract.bounded_access or erased) {
+                if (contract.invalidates.len != 0 or contract.relocations.len != 0) return error.UnsupportedVirtual;
+                try self.verifyAccess(publication, signature, contract, domains, erased);
+            } else if (contract.access_bounds.len != 0 or domains.len != 0) return error.UnsupportedVirtual;
+            const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+            const allocator = self.allocator;
+            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+            defer operations.deinit(allocator);
+            // A transfer preserves the complete result, including each
+            // capture. No fresh owner or extra dependency is implied.
+            for (contract.transfers) |transfer| {
+                if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
+                const result = publication.results[transfer.output_index];
+                if (!value_shape.transport(graph, graph.binding(result).ty).movesOwner()) return error.UnsupportedVirtual;
+                if (!publication.provesForwardedResult(result, inputs[transfer.input_index]))
+                    return error.VirtualTransferNotProven;
+            }
+            for (contract.execution_transfers) |transfer| {
+                if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
+                try publication.proveExecutionTransfer(allocator, publication.results[transfer.output_index], inputs[transfer.input_index], null);
+            }
+            for (contract.completed_executions) |index| {
+                if (index >= inputs.len) return error.InvalidInterface;
+                try publication.proveExecutionCompletion(allocator, inputs[index], null);
+            }
+            for (contract.relocations) |move| {
+                if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
+                try transferPlaces(graph, allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
+            }
+            var expected: ?EffectSummary = null;
+            defer if (expected) |*summary| summary.deinit(allocator);
+            for (publication.effects.effects.items) |*effect| {
+                if (!effect.has_normal_exit) continue;
+                if (operations.items.len != 0) {
+                    if (expected == null) {
+                        var cursor: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
+                        expected = try effect.publishOnInterface(allocator, &cursor);
+                    }
+                    if (!try effect.matchesContract(allocator, &expected.?)) return error.VirtualRelocationNotProven;
+                    continue;
                 }
-                for (contract.completed_executions) |index| {
-                    if (index >= inputs.len) return error.InvalidInterface;
-                    try publication.proveExecutionCompletion(allocator, inputs[index], null);
-                }
-                for (contract.relocations) |move| {
-                    if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
-                    try transferPlaces(graph, allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
-                }
-                var expected: ?EffectSummary = null;
-                defer if (expected) |*summary| summary.deinit(allocator);
-                for (publication.effects.effects.items) |*effect| {
-                    if (!effect.has_normal_exit) continue;
-                    if (operations.items.len != 0) {
-                        if (expected == null) {
-                            var cursor: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-                            expected = try effect.publishOnInterface(allocator, &cursor);
+                for (publication.inputs, 0..) |port, coordinate| {
+                    const kind = port.property.kind;
+                    if (kind == .value_custody or kind == .value_occupied or kind.isReceipt()) {
+                        const index = std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, port.binding) orelse return error.InvalidInterface;
+                        if (dischargesInput(graph, publication, contract, @intCast(index))) {
+                            if (kind.isReceipt() and effect.exitHasNoReceipt(coordinate)) continue;
+                            if (kind == .value_occupied and effect.exitIsBooleanConstant(coordinate, false)) continue;
+                            if (kind == .value_custody and try effect.exitProvesVacantCustody(allocator, coordinate, null)) continue;
+                            return error.VirtualTransferNotProven;
                         }
-                        if (!try effect.matchesContract(allocator, &expected.?)) return error.VirtualRelocationNotProven;
+                    }
+                    if (effect.exitPreservesEntry(coordinate)) continue;
+                    if (erased) return error.UnsupportedVirtual;
+                    if (kind.isControl()) continue;
+                    // An alias reflection grants no permission of its own.
+                    // Every actual writer must pass this same loop.
+                    if (kind == .occupancy and effect.reflectsWrites(coordinate)) continue;
+                    if (kind == .occupancy and port.projections.len == 0 and effect.exitIsBooleanConstant(coordinate, true)) {
+                        for (contract.invalidates) |ordinal| {
+                            if (ordinal >= inputs.len) return error.InvalidInterface;
+                            if (inputs[ordinal] == port.binding) break;
+                        } else return error.VirtualInputNotPreserved;
                         continue;
                     }
-                    for (publication.inputs, 0..) |port, coordinate| {
-                        const kind = port.property.kind;
-                        if (kind == .value_custody or kind == .value_occupied or kind.isReceipt()) {
-                            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, port.binding) orelse return error.InvalidInterface;
-                            if (dischargesInput(graph, publication, contract, @intCast(index))) {
-                                if (kind.isReceipt() and effect.exitHasNoReceipt(coordinate)) continue;
-                                if (kind == .value_occupied and effect.exitIsBooleanConstant(coordinate, false)) continue;
-                                if (kind == .value_custody and try effect.exitProvesVacantCustody(allocator, coordinate, null)) continue;
-                                return error.VirtualTransferNotProven;
-                            }
-                        }
-                        if (kind.isControl() or effect.exitPreservesEntry(coordinate)) continue;
-                        // An alias reflection grants no permission of its own.
-                        // Every actual writer must pass this same loop.
-                        if (kind == .occupancy and effect.reflectsWrites(coordinate)) continue;
-                        if (kind == .occupancy and port.projections.len == 0 and effect.exitIsBooleanConstant(coordinate, true)) {
-                            for (contract.invalidates) |ordinal| {
-                                if (ordinal >= inputs.len) return error.InvalidInterface;
-                                if (inputs[ordinal] == port.binding) break;
-                            } else return error.VirtualInputNotPreserved;
-                            continue;
-                        }
-                        return error.VirtualInputNotPreserved;
-                    }
+                    return error.VirtualInputNotPreserved;
                 }
-                try self.proveVirtualOwnership(publication, contract.owned_outputs, null);
-                for (contract.outcomes) |outcome| {
-                    if (outcome.input_index != null or outcome.input_dereference) return error.UnsupportedVirtual;
-                    inline for (@typeInfo(@TypeOf(outcome)).@"struct".fields) |field| {
-                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions")) {
-                            if (@field(outcome, field.name).len != 0) return error.UnsupportedVirtual;
-                        }
-                    }
-                    const variant = outcome.variant_index orelse return error.UnsupportedVirtual;
-                    if (outcome.output_index >= publication.results.len) return error.InvalidInterface;
-                    const selected = publication.results[outcome.output_index];
-                    const active = for (publication.outputs, publication.inputs.len..) |port, coordinate| {
-                        if (port.binding == selected and port.property.kind == .variant_tag and
-                            port.projections.len == 1 and port.projections[0] == .variant and port.projections[0].variant == variant)
-                            break coordinate;
-                    } else return error.UnsupportedVirtual;
-                    for (outcome.execution_transfers) |transfer| {
-                        if (transfer.input_index >= inputs.len or transfer.output_index != outcome.output_index) return error.InvalidInterface;
-                        try publication.proveExecutionTransfer(allocator, selected, inputs[transfer.input_index], active);
-                    }
-                    for (outcome.completed_executions) |index| {
-                        if (index >= inputs.len) return error.InvalidInterface;
-                        try publication.proveExecutionCompletion(allocator, inputs[index], active);
-                    }
-                    try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
-                }
-                try self.proveVirtualResults(publication, inputs, contract);
             }
+            try self.proveVirtualOwnership(publication, contract.owned_outputs, null);
+            for (contract.outcomes) |outcome| {
+                if (outcome.input_index != null or outcome.input_dereference) return error.UnsupportedVirtual;
+                inline for (@typeInfo(@TypeOf(outcome)).@"struct".fields) |field| {
+                    if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions")) {
+                        if (@field(outcome, field.name).len != 0) return error.UnsupportedVirtual;
+                    }
+                }
+                const variant = outcome.variant_index orelse return error.UnsupportedVirtual;
+                if (outcome.output_index >= publication.results.len) return error.InvalidInterface;
+                const selected = publication.results[outcome.output_index];
+                const active = for (publication.outputs, publication.inputs.len..) |port, coordinate| {
+                    if (port.binding == selected and port.property.kind == .variant_tag and
+                        port.projections.len == 1 and port.projections[0] == .variant and port.projections[0].variant == variant)
+                        break coordinate;
+                } else return error.UnsupportedVirtual;
+                for (outcome.execution_transfers) |transfer| {
+                    if (transfer.input_index >= inputs.len or transfer.output_index != outcome.output_index) return error.InvalidInterface;
+                    try publication.proveExecutionTransfer(allocator, selected, inputs[transfer.input_index], active);
+                }
+                for (outcome.completed_executions) |index| {
+                    if (index >= inputs.len) return error.InvalidInterface;
+                    try publication.proveExecutionCompletion(allocator, inputs[index], active);
+                }
+                try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
+            }
+            try self.proveVirtualResults(publication, inputs, contract);
         }
 
         fn proveVirtualResults(self: *Publisher, publication: *const FunctionEffects, inputs: []const Graph.GlobalBindingId, contract: MethodContract) !void {
@@ -6956,6 +6981,37 @@ pub const FunctionEffects = struct {
             fn output(self: ValueWrite, values: []const Port, path: []const Projection, kind: Property.Kind) ?Property {
                 if (self.layout) |layout| return (findValuePort(layout, self.operand, path, kind) orelse return null).property;
                 return (findValuePort(values, self.binding orelse return null, path, kind) orelse return null).property;
+            }
+
+            fn install(self: ValueWrite, allocator: std.mem.Allocator, values: []const Port, input: Snapshots.Value, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+                if (input.layout.len == 0 or input.layout[0].binding != site) return error.InvalidInterface;
+                const occupied = input.leaf(&.{}, .value_occupied) orelse return error.UnsupportedBody;
+                const custody = input.leaf(&.{}, .value_custody) orelse return error.UnsupportedBody;
+                const target = self.output(values, &.{}, .value_occupied) orelse return error.UnsupportedBody;
+                try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.move_occupancy_step, booleanCheck(occupied.region, occupied.kind));
+                try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .action = .{ .require = false } });
+                try vacate(allocator, operations, occupied);
+                try self.moveFrom(allocator, values, OperandPort.view(input.layout, site, &.{}), custody, site, sites, operations);
+                try operations.append(allocator, booleanWrite(target, true));
+            }
+
+            // The caller handles occupancy and access to the carrier.
+            // Transfer its token and the same relative descendants whether
+            // it came from a place, an earlier operand or a call result.
+            fn moveFrom(self: ValueWrite, allocator: std.mem.Allocator, values: []const Port, source: anytype, custody: Property, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+                if (self.kind != .owner or self.field != null) return error.UnsupportedProjection;
+                const target = self.output(values, &.{}, .value_custody) orelse return error.InvalidInterface;
+                const diagnostic = try recordDiagnostic(allocator, sites, site, DiagnosticSite.cleanup_retirement_step);
+                try operations.append(allocator, .{
+                    .operation = .{ .property = .{ .target = target, .source = custody, .action = .move_linear } },
+                    .diagnostic = diagnostic,
+                });
+                const required = try recordDiagnostic(allocator, sites, site, DiagnosticSite.move_occupancy_step);
+                if (self.layout) |layout| {
+                    try moveContents(allocator, source, OperandPort.view(layout, self.operand, &.{}), .{ .source = required, .destination = diagnostic }, operations);
+                } else {
+                    try moveContents(allocator, source, Port.view(values, self.binding.?, &.{}), .{ .source = required, .destination = diagnostic }, operations);
+                }
             }
 
             fn transfer(self: ValueWrite, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, source: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {

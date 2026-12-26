@@ -42,9 +42,10 @@ refusal, submission and release by destructor. An opaque member still
 needs its full lifecycle checked.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend
-worker and `--run-positives` at `05b6e4f80` executed 27 programs and rejected
-38 at the intended use. Fourteen positives and five negatives stopped
-at unsupported semantics across 84 controls. In 471X the destruction edge checks for
+worker and `--run-positives` executed 28 programs and rejected 39 at the
+intended use. Fourteen positives and five negatives stopped at
+unsupported semantics across 86 controls. The two added controls cover
+erased transfer. In 471X the destruction edge checks for
 an outstanding receipt after composing the destructor. This check
 survives a wrapper and a later abort, and disappears on a moved leaf.
 472X rejects the end of the borrowed storage while the witness is still
@@ -610,7 +611,7 @@ unsupported lowering before reaching its overlap diagnostic.
 | Area | Keep as evidence | Still open |
 | --- | --- | --- |
 | Structural values | Optional references through helpers, swaps, inactive siblings and both `optional nested owner` tests | Replacement with a retargetable destination, overlapping projections, partial destruction under a parent destructor |
-| Virtual | Missing and reversed moves, invalidation by an empty implementation, access through field and parameter handles with distinct receiver layouts | Conditional outcomes, receiver domains and transport of owned results through erased calls |
+| Virtual | Missing and reversed moves, invalidation by an empty implementation, access through field and parameter handles with distinct receiver layouts | Conditional outcomes, receiver domains and fresh owned results through erased calls |
 | Collections | Isolated CAllocator growth, push/pop, saved base through `data` and plain `get_reference` reads | Check multiple Virtual implementations, mutable views and payload dependencies |
 | System | Keep the isolated controls independent of System | Separate deferred allocator results from the opaque payload transfer in the isolated owner control |
 
@@ -676,6 +677,22 @@ from the captured receiver. Each reachable implementation must discharge
 its entry requirements using those accesses and preserve the safety
 state of the inputs. A dereference hidden inside the receiver requires
 an additional contract. Keep that negative alongside the stale receiver.
+
+[391](../tests/feature_tests/polymorphism/391_erased_owner_transfer/main.rg)
+executes the two-owner transfer through a helper whose receiver can have
+two layouts. Native and bytecode execution agree, including the reversed
+selection with aliased counters. [392X](../tests/feature_tests/polymorphism/392X_erased_owner_transfer_expired/main.rg)
+rejects the selected destructor at its saved read. Expiring the other
+capture after that destructor instead fails when leaving the pair's
+scope. Reading a capture under `no_access()` fails even before an abort.
+The caller uses the same relative leaf move as an ordinary operand.
+A projected owner still needs its own live path, independent of the
+contract. No primitive or runtime metadata was added.
+
+Repeating the cost checkpoint after this change gave medians of 13.9,
+16.6, 17.7 and 35.3 ms respectively. The newly supported erased case
+took 20.7 ms. Peak whole-process RSS stayed below 113 MiB. These small
+Debug comparisons check for gross changes only.
 
 Compare `array_view_failed_growth` with `array_view_two_allocators`.
 Both must preserve the observation on failure. The latter also requires
