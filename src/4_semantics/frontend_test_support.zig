@@ -7358,12 +7358,32 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         "\n    request ::= forward_request(~receipt)" ++
         "\n    returned ::= refuse_request(~request)";
     const refuse = "\n    discard_request(~returned)";
+    const start = "ffi ::= ForeignFunctionInterface()\n    " ++ request ++
+        "\n    access ::= _execution_start(.offer = ~returned, .ffi = $&ffi, .inline_run = 1)";
+    const joined = "\n    _execution_complete(.receipt = $&access, .ffi = $&ffi, .release = true)";
+    const inline_request = "ffi ::= ForeignFunctionInterface()\n    " ++ request ++
+        "\n    submitted ::= execute_inline(.request = ~returned, .ffi = $&ffi)";
+    const other_packet = "\n    third :: Int32 = 3\n    fourth :: Int32 = 4" ++
+        "\n    another :: LoanPacket = (.first = $&third, .second = $&fourth)";
     const cases = [_]struct { name: []const u8, body: []const u8, diagnostic: ?[]const u8 }{
+        .{ .name = "worker_joined", .body = start ++ joined ++ "\n    number = 4\n    other = 5", .diagnostic = null },
+        .{ .name = "worker_started", .body = start ++ "\n    number = 4" ++ joined, .diagnostic = "authority to write this storage" },
+        .{ .name = "worker_copied", .body = "copy :: LoanPacket = packet\n    " ++ start ++ "\n    packet = copy" ++ joined, .diagnostic = null },
+        .{ .name = "worker_started_twice", .body = start ++ "\n    second ::= _execution_start(.offer = ~returned, .ffi = $&ffi, .inline_run = 1)\n    abort", .diagnostic = "cannot move a value from an empty slot" },
+        .{ .name = "worker_inline", .body = inline_request ++
+            "\n    match submitted { ..ok ~task { deinit(.self = $&task) } ..error _ {} }\n    number = 4", .diagnostic = null },
+        .{ .name = "worker_inline_pending", .body = inline_request ++
+            "\n    match submitted { ..ok ~task { number = 4 abort } ..error _ {} }", .diagnostic = "authority to write this storage" },
+        .{ .name = "worker_other_join", .body = start ++ other_packet ++
+            "\n    pending ::= lend_packet($&another)" ++
+            "\n    second ::= _execution_start(.offer = ~pending, .ffi = $&ffi, .inline_run = 1)" ++
+            joined ++ "\n    number = 4\n    third = 5\n    abort", .diagnostic = "authority to write this storage" },
+        .{ .name = "worker_submit_refused", .body = "ffi ::= ForeignFunctionInterface()\n    " ++ request ++
+            "\n    _execution_refuse(.offer = $&returned)" ++
+            "\n    second ::= _execution_start(.offer = ~returned, .ffi = $&ffi, .inline_run = 1)\n    abort", .diagnostic = "execution requires a matching live witness and storage authority" },
         .{ .name = "worker_request", .body = request ++ refuse ++ "\n    number = 4\n    other = 5", .diagnostic = null },
         .{ .name = "worker_wrapped_offer", .body = submission ++ "\n    envelope: Envelope = (.packet = $&packet, .offer = ~receipt)\n    returned ::= unwrap_offer(~envelope)" ++ refuse ++ "\n    number = 4", .diagnostic = null },
-        .{ .name = "worker_wrong_snapshot", .body = request ++
-            "\n    third :: Int32 = 3\n    fourth :: Int32 = 4" ++
-            "\n    another :: LoanPacket = (.first = $&third, .second = $&fourth)" ++
+        .{ .name = "worker_wrong_snapshot", .body = request ++ other_packet ++
             "\n    discard_request(lend_packet($&another))\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
         .{ .name = "worker_request_pending", .body = request ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
         .{ .name = "worker_request_reuse", .body = request ++ "\n    second ::= forward_request(~request)\n    abort", .diagnostic = "cannot move a value from an empty slot" },

@@ -333,7 +333,10 @@ pub fn transport(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
             .custody = containsCustody(semantic, ty),
             .observations = observation,
             .paths = !observation,
-            .copyable = value.shape != .record and isPlainValue(semantic, ty),
+            // Copying a function address carries no authority to call
+            // it or transfer it across an execution boundary.
+            .copyable = !value.requires_custody and (c_abi.isFunctionPointer(semantic, ty) or
+                (value.shape != .record and isPlainValue(semantic, ty))),
         };
     }
     var result = Transport{

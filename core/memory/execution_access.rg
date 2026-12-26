@@ -48,6 +48,22 @@ _execution_refuse := (.offer: $&_ExecutionOffer) -> () {
     offer&._ready = false
 }
 
+-- The adapter has finished reading the packet when it returns, even
+-- on failure. A zero handle owns no work and can be closed immediately.
+_execution_start := (.offer: _ExecutionOffer, .ffi: $&ForeignFunctionInterface, .inline_run: CInt) -> (.receipt: _ExecutionReceipt) {
+    pending ::= ~offer
+    -- Validate the provisional receipt before even an inline worker can run.
+    if pending._ready == false { abort }
+    handle ::= _task_start(
+        .slot = pending._output_slot, .inline_run = inline_run,
+        .ffi = ffi, .entry = pending._entry, .input = pending._input,
+        .input_size = pending._layout._input_size, .output_size = pending._layout._output_size,
+        .input_alignment = pending._layout._input_alignment,
+        .output_alignment = pending._layout._output_alignment
+    )
+    receipt = (._handle = handle)
+}
+
 -- Both native operations wait for the worker. Only release destroys
 -- the buffers. The adapter already remembers a successful join.
 _execution_complete := (.receipt: $&_ExecutionReceipt, .ffi: $&ForeignFunctionInterface, .release: Bool = false) -> () {

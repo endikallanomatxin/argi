@@ -94,24 +94,15 @@ execute_inline := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface) -> (
 _start_task := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface, .inline_run: CInt) -> (
     .result: Errable#(TaskReceipt, (..task_start_failed))
 ) {
-    pending ::= ~request
-    -- Validate the provisional receipt before even an inline worker can run.
-    if pending._ready == false { abort }
-    handle ::= _task_start(
-        .slot = pending._output_slot, .inline_run = inline_run,
-        .ffi = ffi, .entry = pending._entry, .input = pending._input,
-        .input_size = pending._layout._input_size, .output_size = pending._layout._output_size,
-        .input_alignment = pending._layout._input_alignment,
-        .output_alignment = pending._layout._output_alignment
-    )
-    if handle == 0 {
+    entry ::= request._entry
+    slot ::= request._output_slot
+    access ::= _execution_start(.offer = ~request, .ffi = ffi, .inline_run = inline_run)
+    if access._handle == 0 {
+        _execution_complete(.receipt = $&access, .ffi = ffi, .release = true)
         result = ..error(.reason = ..task_start_failed)
         return
     }
-    result = ..ok(
-        ._ffi = ffi, ._entry = pending._entry, ._output_slot = pending._output_slot,
-        ._access = (._handle = handle)
-    )
+    result = ..ok(._ffi = ffi, ._entry = entry, ._output_slot = slot, ._access = ~access)
 }
 
 implement Executor#(InlineExecutor) (

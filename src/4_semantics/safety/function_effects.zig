@@ -82,13 +82,19 @@ pub const FunctionEffects = struct {
                 writable.set(i);
             } else if (std.mem.eql(u8, graph.text(graph.binding(port.binding).name), graph.text(name))) {
                 widened.set(i);
+                writable.set(i);
             }
         }
         for (self.effects.effects.items) |*effect| {
             if (!effect.requiresOnlyAccess(null, &writable)) return false;
             if (try effect.exportsAnyInput(allocator, &widened)) return false;
             if (!effect.has_normal_exit) continue;
-            for (0..self.inputs.len) |index| if (!effect.exitPreservesEntry(index)) return false;
+            for (self.inputs, 0..) |port, index| {
+                // Stored obligations still bind to their exact structural
+                // leaves. Discharging one never replaces the enclosing place.
+                if (port.property.kind == .execution_receipt and effect.exitHasNoReceipt(index)) continue;
+                if (!effect.exitPreservesEntry(index)) return false;
+            }
         }
         return true;
     }
@@ -584,9 +590,11 @@ pub const FunctionEffects = struct {
             var paths: std.heap.ArenaAllocator = .init(allocator);
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
-            if (signature.safety_primitive == .execution_refuse or signature.safety_primitive == .execution_complete) {
-                const refusal = signature.safety_primitive == .execution_refuse;
-                if (storage_formals.items.len != (if (refusal) @as(usize, 1) else 2) or results.len != 0)
+            const loan_boundary = signature.safety_primitive;
+            if (loan_boundary == .execution_refuse or loan_boundary == .execution_start or loan_boundary == .execution_complete) {
+                const start = loan_boundary == .execution_start;
+                const join = loan_boundary == .execution_complete;
+                if (storage_formals.items.len != 1 + @as(usize, @intFromBool(join)) or results.len != @intFromBool(start))
                     return error.InvalidInterface;
                 var sites: Sites = .empty;
                 defer sites.deinit(allocator);
@@ -594,20 +602,47 @@ pub const FunctionEffects = struct {
                 defer operations.deinit(allocator);
                 for (0..storage_formals.items.len) |index| {
                     const region: u32 = @intCast(index);
-                    try requireObservationAccess(allocator, .{ .region = region, .observation = .{ .region = region, .kind = .generation_snapshot } }, null, .{ .value = index == 0 }, &sites, &operations);
+                    try requireObservationAccess(allocator, .{ .region = region, .observation = .{ .region = region, .kind = .generation_snapshot } }, null, .{ .value = !start and index == 0 }, &sites, &operations);
                 }
-                const ty = value_shape.describe(graph, graph.binding(input[0]).ty).reference.child;
-                try appendValuePorts(graph, allocator, paths.allocator(), input[0], ty, &next_region, &ports, &boundary, .{ .through = 1 });
-                const leaf = findValuePort(boundary.items, input[0], &.{.dereference}, .execution_receipt) orelse return error.InvalidInterface;
-                // Refusal returns the copy and capture loans. An accepted
-                // task has already copied its packet. Repeated joins of a
-                // completed task are harmless and return no further grants.
-                if (refusal) try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .copied } } } });
-                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .completed } } } });
-                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .clear_receipt } } });
+                const ty = graph.binding(input[0]).ty;
+                try appendValuePorts(graph, allocator, paths.allocator(), input[0], if (start) ty else value_shape.describe(graph, ty).reference.child, &next_region, &ports, &boundary, if (start) .input else .{ .through = 1 });
+                const leaf = findValuePort(boundary.items, input[0], if (start) &.{} else &.{.dereference}, .execution_receipt) orelse return error.InvalidInterface;
+                var outputs: std.ArrayList(Port) = .empty;
+                defer outputs.deinit(allocator);
+                // The native copy and a refusal both end packet access. Only
+                // refusal or synchronization ends the worker's grants.
+                if (!join) try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .copied } } } });
+                if (start) {
+                    const denied = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_required_step);
+                    try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
+                    // Repackage one obligation. No second identity is issued,
+                    // and a zero handle must be closed before it is discarded.
+                    for (outputs.items) |target| {
+                        const source = findValuePort(boundary.items, input[0], &.{}, target.property.kind) orelse return error.InvalidInterface;
+                        if (target.property.kind == .value_occupied) {
+                            try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.move_occupancy_step, booleanCheck(source.property.region, .value_occupied));
+                            try vacate(allocator, &operations, source.property);
+                            try operations.append(allocator, booleanWrite(target.property, true));
+                            continue;
+                        }
+                        const clear: effect_instruction.Action = switch (target.property.kind) {
+                            .value_custody => .clear_custody,
+                            .execution_receipt => .clear_receipt,
+                            else => return error.InvalidInterface,
+                        };
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = source.property, .action = .{ .require_available = true } } }, .diagnostic = denied });
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .action = clear } } });
+                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .source = source.property, .action = .move_linear } }, .diagnostic = denied });
+                    }
+                } else {
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .completed } } } });
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .clear_receipt } } });
+                }
                 const inputs = try boundary.toOwnedSlice(allocator);
                 errdefer allocator.free(inputs);
-                return publishInstructions(allocator, ports.items, inputs, results, &.{}, paths, sites.keys(), operations.items);
+                const published = try outputs.toOwnedSlice(allocator);
+                errdefer allocator.free(published);
+                return publishInstructions(allocator, ports.items, inputs, results, published, paths, sites.keys(), operations.items);
             }
             if (signature.safety_primitive.isExecutionLoan()) {
                 const packet = signature.safety_primitive == .execution_lend;
@@ -1652,7 +1687,9 @@ pub const FunctionEffects = struct {
                                     }
                                     const base = try borrowFootprint(graph, argument.value, pointer.reference.mutability);
                                     if (base == argument.value or !try callee.permitsEnclosingFootprint(allocator, graph, argument.name)) return error.UnsupportedBody;
-                                    try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, if (pointer.reference.mutability == .read_write) .write else .read, &sites, &reads);
+                                    // A mutable borrow checks authority without
+                                    // overwriting the field's linear contents.
+                                    try requireStorageAccess(allocator, graph, boundary.items, &snapshots, base, operand.content.address_of, if (pointer.reference.mutability == .read_write) .borrow_mut else .read, &sites, &reads);
                                     continue;
                                 }
                                 if (borrowed_place) |borrow| {
@@ -5431,7 +5468,7 @@ pub const FunctionEffects = struct {
                     } },
                 });
                 if (path.items.len == 0) return;
-            } else try requireObservationAccess(allocator, reference, site, .{ .value = mode == .write }, sites, operations);
+            } else try requireObservationAccess(allocator, reference, site, .{ .value = mode == .write or mode == .borrow_mut }, sites, operations);
             const lexical = Property.isLexicalRegion(reference.region);
             const layout = if (lexical) snapshots.aggregate_ports else boundary;
             const root = Port.placeRoot(layout, reference.region) orelse return;
@@ -5439,7 +5476,7 @@ pub const FunctionEffects = struct {
             const diagnostic: u32 = if (mode == .observe) DiagnosticSite.domain_required_step else DiagnosticSite.read_occupancy_step;
             try requireIntact(switch (mode) {
                 .observe => .place,
-                .read => .value,
+                .read, .borrow_mut => .value,
                 .write => .overwrite,
             }, allocator, graph, layout, snapshots.atOperand(graph, base), root.binding, path.items, site, diagnostic, sites, operations);
         }
@@ -5535,7 +5572,7 @@ pub const FunctionEffects = struct {
             transitions.appendAssumeCapacity(.{ .target = destination, .accesses = accesses });
         }
 
-        const StorageAccess = enum { observe, read, write };
+        const StorageAccess = enum { observe, read, borrow_mut, write };
 
         // Resolve the observation together with the obligations needed to
         // reach it. Authority and occupancy belong to the subsequent effect:
