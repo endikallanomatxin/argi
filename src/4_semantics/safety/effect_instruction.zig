@@ -179,6 +179,9 @@ pub const Action = union(enum) {
     clear_receipt,
     require_available: bool,
     consume_receipt,
+    // Authentication is supplied by the operation issuing the event.
+    // The carrier itself is moved or consumed independently.
+    release_loan: enum { copied, completed },
     destroy_custody,
     move_linear,
     issue_receipt_if,
@@ -230,6 +233,7 @@ pub const Instruction = struct {
                 .clear_receipt => if (source != target or !target.isReceiptIdentity()) return error.InvalidProperty,
                 .require_available => if (source != target or !target.requiresDisposition()) return error.InvalidProperty,
                 .destroy_custody => if (target != .custody or self.source != null) return error.InvalidProperty,
+                .release_loan => if (target != .execution_receipt or self.source != null) return error.InvalidProperty,
                 .consume_receipt => if (source != target or !target.isReceipt()) return error.InvalidProperty,
                 .acquire_custody, .clear_custody => if (!target.isCustody() or source != target) return error.InvalidProperty,
                 .set => if (target == .control or source == .control or !target.isBoolean() or !source.isBoolean()) return error.InvalidProperty,

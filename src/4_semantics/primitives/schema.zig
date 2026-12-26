@@ -209,7 +209,7 @@ pub const SafetyPrimitive = enum {
     execution_refuse,
 
     pub fn isExecutionLoan(self: SafetyPrimitive) bool {
-        return self == .execution_lend or self == .execution_refuse or self == .execution_begin or self == .trusted_execution_complete;
+        return self == .execution_lend or self == .execution_refuse or self == .execution_complete or self == .execution_begin or self == .trusted_execution_complete;
     }
 };
 

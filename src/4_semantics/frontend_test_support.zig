@@ -7324,6 +7324,9 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
         \\    pending ::= ~request
         \\    returned = forward_request(~pending)
         \\}
+        \\discard_request := (.request: TaskRequest) -> () {
+        \\    rejected ::= ~request
+        \\}
         \\Envelope := (.packet: $&LoanPacket, .offer: TaskRequest)
         \\unwrap_offer := (.envelope: Envelope) -> (.returned: TaskRequest) {
         \\    pending ::= ~envelope
@@ -7354,13 +7357,14 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
     const request = submission ++
         "\n    request ::= forward_request(~receipt)" ++
         "\n    returned ::= refuse_request(~request)";
-    const refuse = "\n    _execution_refuse#(LoanPacket)(.inputs = $&packet, .offer = ~returned)";
-    const mismatch = "execution requires a matching live witness and storage authority";
+    const refuse = "\n    discard_request(~returned)";
     const cases = [_]struct { name: []const u8, body: []const u8, diagnostic: ?[]const u8 }{
         .{ .name = "worker_request", .body = request ++ refuse ++ "\n    number = 4\n    other = 5", .diagnostic = null },
         .{ .name = "worker_wrapped_offer", .body = submission ++ "\n    envelope: Envelope = (.packet = $&packet, .offer = ~receipt)\n    returned ::= unwrap_offer(~envelope)" ++ refuse ++ "\n    number = 4", .diagnostic = null },
-        .{ .name = "worker_wrong_snapshot", .body = "copy :: LoanPacket = packet\n    " ++ request ++
-            "\n    _execution_refuse#(LoanPacket)(.inputs = $&copy, .offer = ~returned)\n    abort", .diagnostic = mismatch },
+        .{ .name = "worker_wrong_snapshot", .body = request ++
+            "\n    third :: Int32 = 3\n    fourth :: Int32 = 4" ++
+            "\n    another :: LoanPacket = (.first = $&third, .second = $&fourth)" ++
+            "\n    discard_request(lend_packet($&another))\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
         .{ .name = "worker_request_pending", .body = request ++ "\n    number = 4\n    abort", .diagnostic = "authority to write this storage" },
         .{ .name = "worker_request_reuse", .body = request ++ "\n    second ::= forward_request(~request)\n    abort", .diagnostic = "cannot move a value from an empty slot" },
         .{ .name = "worker_packet_pending", .body = "copy :: LoanPacket = packet\n    " ++ request ++ "\n    packet = copy\n    abort", .diagnostic = "authority to write this storage" },
@@ -7460,7 +7464,9 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             const packet = flow.inputs[0].property.region;
                             const token = effect.ports[receipt];
                             const denied = @as(@import("safety/effect_instruction.zig").DiagnosticId, @enumFromInt(0));
-                            try FunctionEffects.packetLoans(graph, alloc, &actions, flow.inputs, packet, token, .copied, denied);
+                            // Compare with explicit restores at the typed boundary.
+                            const resume_copy = try Instruction.executionLoan(.read, .{ .region = packet, .kind = .pending_copy }, token, .restore, denied);
+                            try actions.appendSlice(alloc, &resume_copy);
                             var copied = try effect.thenAccessInstructions(alloc, actions.items);
                             defer copied.deinit(alloc);
                             try std.testing.expect(try copied.executeChecked(alloc, mapping, entry, exit, 1) == .normal);
@@ -7481,12 +7487,17 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             const capture = for (flow.inputs) |port| {
                                 if (port.property.kind == .pending_execution and port.projections.len != 0) break port.property;
                             } else return error.MissingCapture;
-                            try FunctionEffects.packetLoans(graph, alloc, &actions, flow.inputs, capture.region, token, .copied, denied);
+                            try actions.appendSlice(alloc, &try Instruction.executionLoan(.read, .{ .region = capture.region, .kind = .pending_copy }, token, .restore, denied));
                             var swapped = try effect.thenAccessInstructions(alloc, actions.items);
                             defer swapped.deinit(alloc);
                             try std.testing.expect(try swapped.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
                             actions.clearRetainingCapacity();
-                            try FunctionEffects.packetLoans(graph, alloc, &actions, flow.inputs, packet, token, .refused, denied);
+                            try actions.appendSlice(alloc, &resume_copy);
+                            for (flow.inputs) |port| {
+                                if (port.property.kind != .pending_execution or port.projections.len == 0) continue;
+                                try actions.appendSlice(alloc, &try Instruction.executionLoan(.exclusive, port.property, token, .restore, denied));
+                            }
+                            try actions.append(alloc, .{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied });
                             var refused = try effect.thenAccessInstructions(alloc, actions.items);
                             defer refused.deinit(alloc);
                             try std.testing.expect(try refused.executeChecked(alloc, mapping, entry, exit, 1) == .normal);

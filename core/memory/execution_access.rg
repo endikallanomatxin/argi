@@ -24,7 +24,7 @@ _ExecutionOffer := (
 
 implement Deinit#(_ExecutionOffer) (
     .deinit = (.self: $&_ExecutionOffer) -> () {
-        -- An unsubmitted offer owns no native task.
+        _execution_refuse(.offer = self)
     }
 )
 
@@ -42,10 +42,10 @@ _execution_transfer := #(.t: Type, .F: Function) (.inputs: &t, .entry: _TaskEntr
     )
 }
 
--- Only the submission adapter can certify that no borrower started.
--- A provisional receipt must still own the entire packet loan.
-_execution_refuse := #(.t: Type) (.inputs: $&t, .offer: _ExecutionOffer) -> () {
-    if offer._ready == false { abort }
+-- A discarded offer cannot have started work. Acceptance consumes the
+-- entire offer and replaces it with a different kind of linear owner.
+_execution_refuse := (.offer: $&_ExecutionOffer) -> () {
+    offer&._ready = false
 }
 
 -- Both native operations wait for the worker. Only release destroys

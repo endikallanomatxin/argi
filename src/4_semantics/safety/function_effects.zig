@@ -371,19 +371,16 @@ pub const FunctionEffects = struct {
         };
     }
 
-    /// One loan boundary, viewed from either side of a synchronous copy.
-    /// The sender recovers the source on copy. Only a worker or a certified
-    /// completion can open the captures. Refusal restores both sets before
-    /// consuming the provisional receipt. These transitions require evidence
-    /// from the adapter, never just the existence of a loan.
-    pub fn packetLoans(
+    /// Only the issuing and worker sides need the typed packet. After
+    /// erasure the sealed receipt alone identifies the suspended grants.
+    fn packetLoans(
         graph: *const Graph.GlobalSemanticGraph,
         allocator: std.mem.Allocator,
         operations: *std.ArrayList(effect_instruction.Instruction),
         inputs: []const Port,
         source_region: u32,
         receipt: Property,
-        event: enum { lend, copied, captures, refused },
+        event: enum { lend, enter_worker },
         diagnostic: DiagnosticId,
     ) !void {
         var source_found = false;
@@ -397,7 +394,7 @@ pub const FunctionEffects = struct {
                 if (source_found) return error.InvalidInterface;
                 source_found = true;
             }
-            if ((event == .copied and !source) or (event == .captures and source)) continue;
+            if (event == .enter_worker and source) continue;
             const shape = value_shape.describe(graph, try Publisher.portType(graph, port));
             if (shape != .reference) return error.InvalidInterface;
             const mode: effect_instruction.Instruction.LoanMode = if (source or shape.reference.mutability != .read_write) .read else .exclusive;
@@ -405,19 +402,11 @@ pub const FunctionEffects = struct {
                 mode,
                 port.property,
                 receipt,
-                switch (event) {
-                    .lend => .lend,
-                    .captures => .enter_worker,
-                    .copied, .refused => .restore,
-                },
+                if (event == .lend) .lend else .enter_worker,
                 diagnostic,
             ));
         }
         if (!source_found) return error.InvalidInterface;
-        if (event == .refused) try operations.append(allocator, .{
-            .operation = .{ .property = .{ .target = receipt, .action = .consume_receipt } },
-            .diagnostic = diagnostic,
-        });
     }
 
     /// One publication session per immutable Semantic Graph.
@@ -595,10 +584,34 @@ pub const FunctionEffects = struct {
             var paths: std.heap.ArenaAllocator = .init(allocator);
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
-            if (signature.safety_primitive.isExecutionLoan()) {
+            if (signature.safety_primitive == .execution_refuse or signature.safety_primitive == .execution_complete) {
                 const refusal = signature.safety_primitive == .execution_refuse;
-                const packet = refusal or signature.safety_primitive == .execution_lend;
-                const restore = refusal or signature.safety_primitive == .trusted_execution_complete;
+                if (storage_formals.items.len != (if (refusal) @as(usize, 1) else 2) or results.len != 0)
+                    return error.InvalidInterface;
+                var sites: Sites = .empty;
+                defer sites.deinit(allocator);
+                var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                defer operations.deinit(allocator);
+                for (0..storage_formals.items.len) |index| {
+                    const region: u32 = @intCast(index);
+                    try requireObservationAccess(allocator, .{ .region = region, .observation = .{ .region = region, .kind = .generation_snapshot } }, null, .{ .value = index == 0 }, &sites, &operations);
+                }
+                const ty = value_shape.describe(graph, graph.binding(input[0]).ty).reference.child;
+                try appendValuePorts(graph, allocator, paths.allocator(), input[0], ty, &next_region, &ports, &boundary, .{ .through = 1 });
+                const leaf = findValuePort(boundary.items, input[0], &.{.dereference}, .execution_receipt) orelse return error.InvalidInterface;
+                // Refusal returns the copy and capture loans. An accepted
+                // task has already copied its packet. Repeated joins of a
+                // completed task are harmless and return no further grants.
+                if (refusal) try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .copied } } } });
+                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .completed } } } });
+                try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .clear_receipt } } });
+                const inputs = try boundary.toOwnedSlice(allocator);
+                errdefer allocator.free(inputs);
+                return publishInstructions(allocator, ports.items, inputs, results, &.{}, paths, sites.keys(), operations.items);
+            }
+            if (signature.safety_primitive.isExecutionLoan()) {
+                const packet = signature.safety_primitive == .execution_lend;
+                const restore = signature.safety_primitive == .trusted_execution_complete;
                 if (storage_formals.items.len != 1 or input.len != (if (packet or restore) @as(usize, 2) else 1) or
                     results.len != @intFromBool(!restore)) return error.InvalidInterface;
                 const payload = value_shape.describe(graph, graph.binding(input[0]).ty).reference.child;
@@ -640,12 +653,8 @@ pub const FunctionEffects = struct {
                 if (restore) {
                     try appendValuePorts(graph, allocator, paths.allocator(), input[1], graph.binding(input[1]).ty, &next_region, &ports, &boundary, .input);
                     const receipt = findValuePort(boundary.items, input[1], &.{}, .execution_receipt) orelse return error.InvalidInterface;
-                    if (packet) {
-                        try packetLoans(graph, allocator, &operations, boundary.items[count..], 0, receipt.property, .refused, denied);
-                    } else {
-                        try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[count].property, receipt.property, .restore, denied));
-                        try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
-                    }
+                    try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[count].property, receipt.property, .restore, denied));
+                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
                     const custody = findValuePort(boundary.items, input[1], &.{}, .value_custody) orelse return error.InvalidInterface;
                     try clearOwner(allocator, &operations, ownerPorts(custody.property.region));
                 } else {
@@ -3284,7 +3293,7 @@ pub const FunctionEffects = struct {
                 } } });
             }
             const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
-            try packetLoans(self.graph, scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .captures, mismatch);
+            try packetLoans(self.graph, scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .enter_worker, mismatch);
             var entry = try prior.thenAccessInstructions(allocator, grants.items);
             defer entry.deinit(allocator);
             for (worker.effects.effects.items) |*alternative| {
@@ -3484,7 +3493,7 @@ pub const FunctionEffects = struct {
                 // or replace the referents of its fields.
                 if (port.projections[0] != .dereference) return null;
                 if (port.property.kind == .value_custody or port.property.kind == .value_generation or try isAddressPort(graph, port)) continue;
-                if (port.stored_observation) continue;
+                if (port.stored_observation or port.property.kind == .execution_receipt) continue;
                 for (effects) |*effect| {
                     if (effect.has_normal_exit and !effect.exitPreservesEntry(ordinal)) return null;
                 }
@@ -6298,7 +6307,7 @@ pub const FunctionEffects = struct {
                 // value or at a destructor. Check both against the same
                 // partition as storage retained or transferred by reference.
                 for (effect.checks.items, 0..) |check, index| {
-                    if (check.consumes) try BorrowedPlace.account(borrowed, allocator, paths.allocator(), view, .{ .destruction = index });
+                    if (check.use == .destroy) try BorrowedPlace.account(borrowed, allocator, paths.allocator(), view, .{ .destruction = index });
                 }
                 for (effect.ports[binding.len..], binding.len..) |result, port| {
                     if (result.kind == .value_custody)

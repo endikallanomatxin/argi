@@ -173,7 +173,29 @@ pub const EffectSummary = struct {
         resolve: *const fn (*anyopaque, std.mem.Allocator, DiagnosticId) anyerror!DiagnosticId,
     };
 
-    const Check = struct { operand: Id, expected: bool, origin: ?DiagnosticId, other: ?Id = null, consumes: bool = false };
+    // Predicates and linear uses share the same ordered roots. A use of
+    // an input survives publication until its producer becomes visible.
+    const Use = enum {
+        predicate,
+        destroy,
+        copied,
+        completed,
+
+        fn suspension(self: Use) ?Property.Kind {
+            return switch (self) {
+                .copied => .pending_copy,
+                .completed => .pending_execution,
+                else => null,
+            };
+        }
+    };
+    const Check = struct {
+        operand: Id,
+        expected: bool,
+        origin: ?DiagnosticId,
+        other: ?Id = null,
+        use: Use = .predicate,
+    };
     const Write = struct { value: Id, previous: ?u32, next: ?u32 = null };
     const WriteOrder = struct { first: ?u32 = null, last: ?u32 = null };
     const Builder = struct {
@@ -182,6 +204,7 @@ pub const EffectSummary = struct {
         writes: std.AutoHashMapUnmanaged(u32, Write) = .empty,
         write_order: std.EnumArray(Property.Kind, WriteOrder) = .initFill(.{}),
         next_fresh: u32 = 0,
+        returns_grants: bool = false,
         diagnostic_binding: ?DiagnosticBinding = null,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
@@ -514,6 +537,11 @@ pub const EffectSummary = struct {
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             const operand = self.followKnownDecision(original.operand);
+            if (original.use.suspension() != null) {
+                try self.appendCheck(allocator, .{ .operand = operand, .origin = null, .expected = true, .use = original.use });
+                self.returns_grants = true;
+                return true;
+            }
             if (!self.unresolved(operand)) return self.recordAtomicCheck(allocator, original);
             const left = self.effect.nodes.items[@intFromEnum(operand)];
             if (left == .dependent or left == .borrowed or left == .restricted) {
@@ -559,14 +587,14 @@ pub const EffectSummary = struct {
                 // A destructor consumes the token at this point, even when
                 // an earlier check already proved availability. Keep that
                 // use rooted until substitution resolves its provenance.
-                if (check.consumes) {
+                if (check.use == .destroy) {
                     const token = self.effect.nodes.items[@intFromEnum(check.operand)];
                     if (token == .fresh_custody) return true;
                     if (token != .vacant_custody) {
                         try self.appendCheck(allocator, check);
                         return true;
                     }
-                    check.consumes = false;
+                    check.use = .predicate;
                 }
                 if (try self.reduceIdentityCheck(allocator, check.operand, other)) |condition| {
                     check.operand = condition;
@@ -1245,7 +1273,80 @@ pub const EffectSummary = struct {
             return self.seal(allocator);
         }
 
+        // Return just the grants suspended by this exact producer. A
+        // conditional write through an alias can leave the receipt in
+        // one arm and an unrelated loan in another. Retain the predicate
+        // and the unselected value, including any earlier suspension.
+        const Resume = struct {
+            token: FreshReceipt,
+            restored: Id,
+            otherwise: ?Id,
+
+            fn descend(_: @This(), node: Node) bool {
+                return node == .select;
+            }
+
+            fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+                if (node == .fresh_receipt and std.meta.eql(node.fresh_receipt, self.token)) return self.restored;
+                return self.otherwise orelse builder.intern(allocator, node);
+            }
+        };
+
+        fn releaseGrants(self: *Builder, allocator: std.mem.Allocator, kind: Property.Kind, token: FreshReceipt) !void {
+            var scratch: ?Coordinates = null;
+            defer if (scratch) |*index| index.deinit(allocator);
+            const coordinates = try self.effect.portIndex(allocator, &scratch);
+            var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+            defer resolved.deinit(allocator);
+            const empty = try self.intern(allocator, .absent_receipt);
+            for (self.effect.ports, 0..) |property, pending| {
+                if (property.kind != kind) continue;
+                const loan = self.effect.outputs.items[pending];
+                const node = self.effect.nodes.items[@intFromEnum(loan)];
+                if (node != .select and (node != .fresh_receipt or !std.meta.eql(node.fresh_receipt, token))) continue;
+                for ([_]Property.Kind{ kind, .authority, .read_authority }) |what| {
+                    if (kind == .pending_copy and what == .read_authority) continue;
+                    const port = coordinates.get(.{ .region = property.region, .kind = what }) orelse return error.InvalidInterface;
+                    const old = self.effect.outputs.items[port];
+                    resolved.clearRetainingCapacity();
+                    const value = try mapTerms(self, allocator, loan, Resume{
+                        .token = token,
+                        .restored = if (what == kind) empty else .yes,
+                        .otherwise = if (what == kind) null else old,
+                    }, &resolved);
+                    if (value == old) continue;
+                    self.addRoot(value);
+                    self.removeRoot(old);
+                    self.effect.outputs.items[port] = value;
+                    self.effect.checks_only = false;
+                }
+            }
+        }
+
+        fn reduceReturns(self: *Builder, allocator: std.mem.Allocator) !void {
+            var kept: usize = 0;
+            for (self.effect.checks.items) |root| {
+                if (root.use.suspension()) |kind| {
+                    const id = self.followKnownDecision(root.operand);
+                    const value = self.effect.nodes.items[@intFromEnum(id)];
+                    if (self.effect.has_normal_exit and value == .fresh_receipt)
+                        try self.releaseGrants(allocator, kind, value.fresh_receipt);
+                    if (!self.effect.has_normal_exit or value == .fresh_receipt or value == .absent_receipt) {
+                        self.removeRoot(root.operand);
+                        continue;
+                    }
+                    // An input names obligations in the caller's frame.
+                    // Expose the return even if this frame mentions none.
+                    self.effect.checks_only = false;
+                }
+                self.effect.checks.items[kept] = root;
+                kept += 1;
+            }
+            self.effect.checks.shrinkRetainingCapacity(kept);
+        }
+
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            if (self.returns_grants) try self.reduceReturns(allocator);
             // On a terminal path only diagnostics are observable. Silent
             // checks after the last diagnostic cannot affect its reachability.
             if (!self.effect.has_normal_exit) {
@@ -2010,9 +2111,20 @@ pub const EffectSummary = struct {
                         .expected = false,
                         .other = vacant,
                         .origin = instruction.diagnostic,
-                        .consumes = true,
+                        .use = .destroy,
                     })) return builder.sealTerminal(allocator);
                     try builder.write(allocator, port, property.kind, vacant);
+                },
+                .release_loan => |event| {
+                    _ = try builder.recordCheck(allocator, .{
+                        .operand = try builder.read(allocator, port, ports),
+                        .expected = true,
+                        .origin = null,
+                        .use = switch (event) {
+                            .copied => .copied,
+                            .completed => .completed,
+                        },
+                    });
                 },
                 .require_available, .consume_receipt => {
                     const available = switch (operation.action) {
@@ -3364,7 +3476,7 @@ pub const EffectSummary = struct {
         fn commonEntryChecks(first: *const EffectSummary, second: *const EffectSummary) usize {
             const count = @min(first.checks.items.len, second.checks.items.len);
             for (first.checks.items[0..count], second.checks.items[0..count], 0..) |left, right, index| {
-                if (left.consumes != right.consumes or left.origin != right.origin or left.expected != right.expected) return index;
+                if (left.use != right.use or left.origin != right.origin or left.expected != right.expected) return index;
                 if (!sameEntryTerm(first, left.operand, second, right.operand)) return index;
                 if (left.other) |other| {
                     if (!sameEntryTerm(first, other, second, right.other orelse return index)) return index;
@@ -3474,14 +3586,14 @@ pub const EffectSummary = struct {
             while (split < @min(first.checks.items.len, second.checks.items.len)) : (split += 1) {
                 const lhs = yes_effect.checks.items[split];
                 const rhs = no_effect.checks.items[split];
-                if (lhs.origin != rhs.origin or lhs.expected != rhs.expected or lhs.consumes != rhs.consumes) break;
+                if (lhs.origin != rhs.origin or lhs.expected != rhs.expected or lhs.use != rhs.use) break;
                 if (lhs.other) |other| {
                     if (!sameEntryTerm(yes_effect, other, no_effect, rhs.other orelse break)) break;
                 } else if (rhs.other != null) break;
             }
             for ([_]*const EffectSummary{ first, second }) |effect| {
                 for (effect.checks.items[split..]) |check|
-                    if (check.consumes or (check.other != null and !check.expected)) return null;
+                    if (check.use != .predicate or (check.other != null and !check.expected)) return null;
             }
 
             var builder = try Builder.init(allocator, first.ports, first);
@@ -3752,7 +3864,7 @@ pub const EffectSummary = struct {
     }
 
     fn hashCheck(hash: *std.hash.Wyhash, check: Check, hashes: []const u64) void {
-        std.hash.autoHash(hash, check.consumes);
+        std.hash.autoHash(hash, check.use);
         std.hash.autoHash(hash, check.expected);
         std.hash.autoHash(hash, check.origin);
         std.hash.autoHash(hash, hashes[@intFromEnum(check.operand)]);
@@ -4210,7 +4322,7 @@ pub const EffectSummary = struct {
         var seen: std.AutoHashMapUnmanaged(Pair, void) = .empty;
         defer seen.deinit(allocator);
         for (self.checks.items, other.checks.items) |left, right| {
-            if (left.consumes != right.consumes or left.expected != right.expected or (left.origin == null) != (right.origin == null) or (diagnostics and left.origin != right.origin) or
+            if (left.use != right.use or left.expected != right.expected or (left.origin == null) != (right.origin == null) or (diagnostics and left.origin != right.origin) or
                 (left.other == null) != (right.other == null)) return false;
             if (left.other) |second_operand| try pending.append(allocator, .{ .left = second_operand, .right = right.other.? });
             try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
@@ -4477,6 +4589,7 @@ pub const EffectSummary = struct {
     pub fn checkEntry(self: *const EffectSummary, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
         std.debug.assert(mapping.len == self.ports.len);
         for (self.checks.items) |check| {
+            if (check.use.suspension() != null) continue;
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
             const passed = if (check.other) |other|
                 std.meta.eql(operand, self.valueAt(other, mapping, input, invocation, overlap)) == check.expected
@@ -4902,7 +5015,7 @@ pub const EffectSummary = struct {
             const root = switch (use) {
                 .destruction => |index| blk: {
                     const check = self.effect.checks.items[index];
-                    std.debug.assert(check.consumes);
+                    std.debug.assert(check.use == .destroy);
                     break :blk check.operand;
                 },
                 .result => |port| blk: {
@@ -5028,7 +5141,7 @@ pub const EffectSummary = struct {
     }
 
     pub fn isEntryDecision(self: *const EffectSummary, check: Check, input_count: usize) bool {
-        if (check.origin != null or check.other != null or check.consumes) return false;
+        if (check.origin != null or check.other != null or check.use != .predicate) return false;
         return switch (self.nodes.items[@intFromEnum(check.operand)]) {
             .input => |index| index < input_count and self.ports[index].kind.isControl(),
             else => false,
@@ -5041,7 +5154,7 @@ pub const EffectSummary = struct {
     // not change the guard or make a conditional consumption definite.
     fn sufficientOperand(self: *const EffectSummary, check: Check) Node {
         var term = self.nodes.items[@intFromEnum(check.operand)];
-        if (check.consumes or !check.expected) return term;
+        if (check.use != .predicate or !check.expected) return term;
         const bypass = check.other orelse Id.yes;
         while (term == .select) {
             const branch = term.select;
@@ -5095,7 +5208,7 @@ pub const EffectSummary = struct {
     pub const EntryRequirement = struct { property: Property, expected: bool };
 
     pub fn entryRequirement(self: *const EffectSummary, check: Check) ?EntryRequirement {
-        if (check.origin == null or check.other != null or check.consumes) return null;
+        if (check.origin == null or check.other != null or check.use != .predicate) return null;
         const operand = self.nodes.items[@intFromEnum(check.operand)];
         if (operand != .input) return null;
         return .{ .property = self.ports[operand.input], .expected = check.expected };
@@ -5114,7 +5227,21 @@ pub const EffectSummary = struct {
 
     /// Read one normal exit after checking the same entry and bindings.
     pub fn readExit(self: *const EffectSummary, port: usize, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Value {
-        return self.valueAt(self.outputs.items[port], mapping, input, invocation, overlap);
+        const result = self.valueAt(self.outputs.items[port], mapping, input, invocation, overlap);
+        const property = self.ports[port];
+        for (self.checks.items) |root| {
+            const kind = root.use.suspension() orelse continue;
+            const grant = property.kind == .authority or (property.kind == .read_authority and kind == .pending_execution);
+            if (!grant and property.kind != kind) continue;
+            const token = self.valueAt(root.operand, mapping, input, invocation, overlap);
+            if (token == .absent_receipt) continue;
+            for (self.ports, self.outputs.items) |slot, output| {
+                if (slot.kind != kind or slot.region != property.region) continue;
+                if (std.meta.eql(token, self.valueAt(output, mapping, input, invocation, overlap)))
+                    return if (grant) .{ .boolean = true } else .absent_receipt;
+            }
+        }
+        return result;
     }
 
     fn executeWithOverlap(self: *const EffectSummary, mapping: []const u32, input: anytype, output: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
@@ -10992,7 +11119,7 @@ test "compositional discharge is observable until its entry token becomes local"
     var empty = try EffectSummary.publish(allocator, &move, &ports);
     defer empty.deinit(allocator);
     try std.testing.expect(!try sink.matchesContract(allocator, &empty));
-    try std.testing.expect(sink.checks.items[0].consumes);
+    try std.testing.expect(sink.checks.items[0].use == .destroy);
 
     var repeat = try sink.then(allocator, &sink);
     defer repeat.deinit(allocator);
@@ -11008,7 +11135,7 @@ test "compositional discharge is observable until its entry token becomes local"
     defer local.deinit(allocator);
     var closed = try local.then(allocator, &sink);
     defer closed.deinit(allocator);
-    for (closed.checks.items) |check| try std.testing.expect(!check.consumes);
+    for (closed.checks.items) |check| try std.testing.expect(check.use == .predicate);
     try std.testing.expect(try closed.exitProvesVacantCustody(allocator, 0, null));
 }
 
@@ -11489,7 +11616,7 @@ test "sparse compositional graph factors destruction without losing the selected
     try std.testing.expectEqual(1, closure.effects.items.len);
     const effect = &closure.effects.items[0];
     try std.testing.expectEqual(1, effect.checks.items.len);
-    try std.testing.expect(effect.checks.items[0].consumes);
+    try std.testing.expect(effect.checks.items[0].use == .destroy);
     for ([_]bool{ false, true }) |choice| {
         var decisions: EffectSummary.BoundView.Decisions = .{};
         defer decisions.deinit(a);
@@ -11508,6 +11635,68 @@ test "sparse compositional graph factors destruction without losing the selected
                 try std.testing.expectEqual(.normal, outcome);
                 try std.testing.expectEqualDeep([_]EffectSummary.Value{ empty, empty }, output);
             } else try std.testing.expect(outcome == .failure);
+        }
+    }
+}
+test "compositional release resolves only the matching suspension on the lender side" {
+    const a = std.testing.allocator;
+    const I = elementary.Instruction;
+    const V = EffectSummary.Value;
+    const task: Property = .{ .region = 0, .kind = .execution_receipt };
+    const source = Property.lexicalRegion(0);
+    const capture = Property.lexicalRegion(1);
+    const ports = [_]Property{
+        task,                                           .{ .region = 1, .kind = .execution_receipt },
+        .{ .region = source, .kind = .pending_copy },   .{ .region = source, .kind = .authority },
+        .{ .region = source, .kind = .read_authority }, .{ .region = capture, .kind = .pending_execution },
+        .{ .region = capture, .kind = .authority },     .{ .region = capture, .kind = .read_authority },
+        .{ .region = capture, .kind = .generation },    .{ .region = capture, .kind = .occupancy },
+    };
+    const denied: DiagnosticId = @enumFromInt(0);
+    const start = [_]I{
+        .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .fresh } }, .diagnostic = denied },
+    } ++ try I.executionLoan(.read, ports[2], task, .lend, denied) ++ try I.executionLoan(.exclusive, ports[5], task, .lend, denied);
+    var stream: I.Cursor = .{ .remaining = &start };
+    var lent = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer lent.deinit(a);
+
+    // Neither helper knows which places the opaque carrier keeps suspended.
+    var copy: I.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{ .target = task, .action = .{ .release_loan = .copied } } } }} };
+    var copied = try EffectSummary.publishInstructions(a, &.{task}, &copy);
+    defer copied.deinit(a);
+    var finish: I.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = task, .action = .{ .release_loan = .completed } } } },
+        .{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied },
+    } };
+    var completed = try EffectSummary.publishInstructions(a, &.{task}, &finish);
+    defer completed.deinit(a);
+    var accepted = try lent.thenBound(a, &copied, &.{0});
+    defer accepted.deinit(a);
+    var wrong = try accepted.thenBound(a, &completed, &.{1});
+    defer wrong.deinit(a);
+    var ended = try accepted.thenBound(a, &completed, &.{0});
+    defer ended.deinit(a);
+    var refused = try copied.then(a, &completed);
+    defer refused.deinit(a);
+    var direct = try lent.thenBound(a, &refused, &.{0});
+    defer direct.deinit(a);
+    const mapping = [_]u32{ 0, 1, 2, 2, 2, 3, 3, 3, 3, 3 };
+    var input = [_]V{ .absent_receipt, .absent_receipt, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .absent_receipt, .{ .boolean = true }, .{ .boolean = true }, .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = false } };
+    var output: [ports.len]V = undefined;
+    for ([_]bool{ false, true }) |occupied| {
+        input[9].boolean = occupied;
+        for ([_]*const EffectSummary{ &accepted, &wrong, &ended, &direct }, 0..) |after, index| {
+            try std.testing.expect(try after.executeChecked(a, &mapping, &input, &output, 1) == .normal);
+            try std.testing.expectEqualDeep(input[2..5], output[2..5]);
+            if (index >= 2) {
+                try std.testing.expectEqualDeep(input[5..], output[5..]);
+                try std.testing.expect(output[0] == .absent_receipt);
+            } else {
+                try std.testing.expectEqualDeep(output[0], output[5]);
+                try std.testing.expect(!output[6].boolean and !output[7].boolean);
+            }
+            for (after.checks.items) |root| try std.testing.expect(root.use.suspension() == null);
         }
     }
 }
