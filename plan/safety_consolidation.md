@@ -87,101 +87,75 @@ diagnostic mismatch from an accepted negative.
 
 ### What to change next
 
-At `9dd16b2da` the 74 controls yielded 20 executions, 29 intended
-rejections and 25 early stops. The [delivery controls](#submission-and-recovery)
-now reach native calls, shared readers, refusal and disposal.
-The grant itself carries its suspended state, so two pending coordinates
-per region disappeared. Do not infer completion from cleanup or a provider
-name. Preserve the controls for expiry before divergence and out-of-order
-release. The old visitor remains in internal tests outside production.
+**Audit at `3a78d7c52`.** At `9dd16b2da` the public provider controls
+did not reach handoff. The current offer binds the worker, packet and
+execution identity. A suspended grant remembers its predecessor and its
+release condition. Refusal, copy completion and synchronization no longer
+need parallel pending coordinates. Receipt disposal still owes completion.
+An isolated address outside a checked handoff still needs its own proof.
 
-**First semantic limits at `05b6e4f80`.** Give two owners destructors that
-add 1 to p and 10 to q. Take the first through a mutable reference to
-their pair. Forward it, explicitly destroy it, then leave the pair's
-scope. Check (1, 0) and (1, 10). Repeat after moving p or q away. Each
-case changes the boundary around the very same value.
+Since `1387dbe80` the same typed transfer serves construction, match
+extraction, exact erased forwarding, offer acceptance and an
+[external tracked slot](../tests/feature_tests/_support/checked_slot/slot.rg).
+Use [477](../tests/feature_tests/concurrency/477_owner_capture_loan/main.rg)
+and [478X](../tests/feature_tests/concurrency/478X_owner_capture_alias/main.rg)
+to distinguish two owners with different captures from two owners
+observing one place. Both owners stay with the sender. Only a capture
+is lent. This distinction matters at all three boundaries.
 
-| Boundary | First observation | Decision |
+| Boundary | Demonstrated | First semantic limit |
 | --- | --- | --- |
-| Ordinary and bounded loop | Both run. Expiring p breaks the selected destructor. Expiring q after the first drop breaks the remainder | Keep this as the semantic control. Do not turn a loop with one circulating owner into evidence about growing populations |
-| Virtual | A known receiver with `transfers` works. `no_access` rejects local consumption. With an unknown receiver the interface requires a plain result | Check the transfer once per implementation. The caller moves the evaluated input with its captures. Transport alone grants no dereference |
-| Opaque | A single typed slot and an array backed by CAllocator both stop at the plain payload restriction on insertion, before any growth | The library identifies the member and promises vacancy or presence locally. The graph must still move the actual token and dependencies. Test a second retained member before claiming a population abstraction |
-| Execution | Ordinary refusal disposes the selected owner once and preserves the remainder. The owned worker stops at packet ingress | Distinguish the loan on packet storage from ownership of the contents and authorization over p. A type witness cannot establish that authorization |
-| Recursion | Even a decreasing relay reaches a pending publication | Solve entry and backedges over the same bounded interface, including violation paths. Graph equality alone supplies no bound |
+| Storage | A named slot receives a pair. Taking the left field preserves the right destructor. Either saved capture can expire | An anonymous selection carries a backing and a bound. It has no member with a transferable token, captures and remainder. Insertion stops in MaybeUninit before growth |
+| Virtual | Different providers prove an exact transfer under `no_access()`. The caller cannot dereference a transported observation without separate authority | Erased results handle one exact transfer or plain data. Factories, conditional ownership and general completion still need a projected contract. Selecting one known descriptor proves less |
+| Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. Copying bytes or finding a type witness cannot establish either |
+| Cycles | Repeated replacement with one circulating owner can stabilize. A failed transfer keeps earlier checks even on divergence | The closure compares reduced roots and some prefixes. Distinct retained resources or nested bounds can keep adding terms. Recursive inference rejects a pending publication |
 
-**Progress since that checkpoint.** Erased exact transfer, active payload
-extraction, aggregate construction, offer acceptance and tracked storage
-initialization use the same relative paths over already evaluated values.
-The [external slot library](../tests/feature_tests/_support/checked_slot/slot.rg)
-needs no knowledge of the client's element type. Its public operation
-initializes a position for which the graph already has a typed layout.
-The caller can move the selected field, destroy it and let the other
-field's destructor run at scope exit. A saved origin and its observed
-generation both travel with the selected field. The spelling of a
-primitive no longer causes its caller to re-interpret a store.
+**Elimination order.** See the [projection laws](sparse_effect_graph.md#projection-laws-and-refutation-cases).
 
-**Remaining test of the representation.** An exact position is distinct
-from an anonymous member. Selecting a slot at an address cannot recreate
-the owner's identity, its saved observations or evidence of exclusive
-access. Require a selected member and residual obligations for hidden
-storage and packet handoff. Bind both outcomes before generalizing the
-cyclic domain. Bound escaping identities, selections and guard predicates,
-preserve outstanding custody and prove inclusion after one more step.
-A count alone cannot identify the observation needed for destruction.
+1. Build each structural literal in written order from its evaluated
+   children. Eliminate the second walk from each destination leaf back
+   through the initializer in `ValueSource.project` and `writeExpression`.
+   Keep the distinction between reading a source and installing its
+   snapshot. A swap must read both old fields. A move consumes each
+   active token once. Compare constructed, named and returned values.
+2. Keep the receiver's saved observation separate from method selection.
+   Remove `handleSource` and reference copy chains only when current
+   contents can be selected through the captured place with all traversal
+   checks. A globally unique method layout cannot recover an origin.
+   Remove sentinel comparison recognition only if the producer returns
+   an authenticated outcome bound to the same receipt. An arbitrary
+   integer or a Boolean supplied by a caller cannot issue one.
+3. Prove the [external owner interface](#external-owner-test) and the
+   selected member plus remainder before extending either opaque traversal
+   or worker payloads. Repeat the two-owner operation with selection
+   reversed, aliased captures, failure and a path with no normal return.
+   Require [closure](sparse_effect_graph.md#cyclic-boundaries-with-dynamic-storage)
+   before permitting growing populations or recursion. Stop if a new
+   proof needs the client's field order, provider name or index algorithm.
 
-**Limit inference at the operation.** Prefer an existing checked contract
-or a narrow public primitive to reconstructing a proof by inspecting an
-initializer, an allocator or an executor. Acquisition consumes a receipt.
-The library justifies opaque membership, traversal and the publication
-point. An ordinary array client needs none of those premises. A trusted
-premise may establish occupancy for a selected member, never renew an
-expired capture, erase an outstanding token or lend an unrelated region.
-Require an external library to express the same transition. Add an
-operation only for an observable distinction the current interface cannot
-express, and retire any equivalent inference. See the [storage audit](#storage-operations).
+**Cost and predictability.** Lines before the first Zig test are a rough
+measure of change, including comments. They do not measure execution cost.
 
-**Cost checkpoint.** From `9dd16b2da` through `05b6e4f80` the prefixes
-before the first Zig test grew by 334 lines in `function_effects.zig`
-and 327 in `effect_summary.zig`. Track deletions as well as additions.
+| Production source | `9dd16b2da` | `1387dbe80` | `3a78d7c52` |
+| --- | ---: | ---: | ---: |
+| function_effects.zig | 6,780 | 7,114 | 7,239 |
+| effect_summary.zig | 5,164 | 5,491 | 5,504 |
+
 On Linux Debug, one frontend worker, warm module snapshots and object
 emission, median GlobalSafety over three builds of the two-owner probes
-was 13.8 ms ordinary, 16.8 ms known receiver, 17.0 ms loop and 35.2 ms
-refusal. Whole-process peak RSS was at most 112 MiB. The single root
-alternative reported by the CLI does not bound intermediate products.
-Compare the same successful programs after a change. Early rejection
-is not a speedup.
+was 13.8 ms ordinary, 17.4 ms known receiver, 21.0 ms erased, 17.7 ms
+bounded loop and 35.6 ms refusal. Peak whole-process RSS was below
+112 MiB. These local probes detect gross changes only. Compare like
+outcomes. Neither earlier rejection nor fewer published alternatives
+demonstrates cheaper inference.
 
-Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries).
-Move one of two owners with distinct captures through a boundary. Retire
-one capture. Ask **which destructor can fail, and who still owes the other
-destruction**. Reverse the selection and then alias the two captures.
-Repeat on refusal and on a path with no return. A count of owners or a
-list of reachable roots cannot answer those questions.
-
-| Change to the same example | Acceptance condition | Shortcut ruled out |
-| --- | --- | --- |
-| Hide the local name behind a call | Inline and forwarded results agree on the selected value and the remaining obligation | Walking a callee's initializer to find the original binding |
-| Hide the representation | The public effect alone describes the result, retained captures and failure path | Looking up the concrete provider during dispatch |
-| Hide the number of transfers | Extracting one member leaves the others live. A further iteration adds no uncovered transition or failure | Minting an owner on extraction or equating historical membership with validity |
-| Hide the executing thread | The actual submitted packet, entry and receipt refer to the same transfer. Refusal and matching completion have different effects | Treating a signature, a receipt or a join as proof of all three |
-
-Use the ordinary boundary as the control. Preserve the same distinction
-between a selected value and its remainder through hidden storage,
-erasure and handoff before adding further forms of operands. If a change
-only advances a shared prerequisite, classify it as integration work.
-Revisit the representation if a change introduces another way of
-recovering an evaluated operand. A safety violation observed on any
-path takes precedence.
-
-Keep [design and deletion criteria](sparse_effect_graph.md#implementation-order-and-deletion-criteria)
-separate from release coverage. Removing old solvers reduced the repository
-size. The operand change in `0b9287a1b` removed three evaluation paths
-but grew the three production files by 72 lines in total. The active
-`compileFlow` still plans storage, resolves operands, emits transfers and
-projects the interface. Next, have the graph select the current contents
-of a place and remove the code that recovers it from a stable initializer.
-Measure live working memory and retained publications with the
-[frontend benchmark](../docs/compiler-performance.md).
+For the next architecture checkpoint measure producer evaluations and
+path lookups per value, live ports, provisional and retained nodes and
+checks, incoming alternatives before reduction and revisits per cycle.
+Separate scratch and publication bytes. The closure can still pair
+alternatives before factoring them. In particular, a single published
+root does not bound intermediate products. Prefer removing a second walk
+to indexing it. Measure the same programs before optimizing the graph.
 
 ### What is already established
 
@@ -664,6 +638,33 @@ recognizes its fields in a backend or bypasses a check based on the
 caller's module. No runtime descriptor is required solely to identify
 an implementation to the checker.
 
+**Proposed surface for independent libraries.** Reuse the operations in
+the registry. Expose less than the runtime layout.
+
+* Consume an `AcquiredStorage` to establish a checked range under an
+  anchor. Only the acquisition adapter authenticates success. An inherited
+  range instead depends on its parent. Keep the release strategy with
+  the owner. Ending a child generation must never free its parent.
+* Select within that range. The existing private `_StorageWindow` and
+  `_select_storage` already separate the checked operands from the
+  allocator. Offer bounded selection without requiring an `Allocation`.
+  Preserve logical indices for zero-sized elements. Reject stale or
+  forged windows. Do not expose mutable bounds or companion addresses.
+* Use the existing opaque operations at actual insertion, extraction,
+  borrowing, relocation, drop and emptying. The implementation justifies
+  membership, occupancy and traversal. The graph moves the selected
+  guarded leaves and keeps the remaining obligations. A collection
+  publishes length in ordinary code after initialization and invalidates
+  views before displacing values. No primitive for publishing a length,
+  promising a whole function safe or synthesizing a payload is needed.
+
+This is a proposal for a library interface. Availability of the underlying
+operations does not establish parity. Keep the current
+[hidden-dependency rule](../description/34_safety_model.md#opaque-storage)
+until precise removal of a dependency can be justified without guessing
+which other members share it. A more permissive rule for clients would
+need a language decision.
+
 ### Storage operations
 
 Apply the [inference boundary](sparse_effect_graph.md#inference-boundary)
@@ -699,11 +700,6 @@ scope. Reading a capture under `no_access()` fails even before an abort.
 The caller uses the same relative leaf move as an ordinary operand.
 A projected owner still needs its own live path, independent of the
 contract. No primitive or runtime metadata was added.
-
-Repeating the cost checkpoint after this change gave medians of 13.9,
-16.6, 17.7 and 35.3 ms respectively. The newly supported erased case
-took 20.7 ms. Peak whole-process RSS stayed below 113 MiB. These small
-Debug comparisons check for gross changes only.
 
 Compare `array_view_failed_growth` with `array_view_two_allocators`.
 Both must preserve the observation on failure. The latter also requires

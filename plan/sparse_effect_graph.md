@@ -528,31 +528,43 @@ Compare normal behavior and reachable failures. Solve recursive call
 groups over symbolic function interfaces with the same inclusion rule.
 A result for one concrete entry cannot certify the published transformer.
 
-The boundary of a cycle needs an abstract state with bounded support.
-Build the support from the typed projections and memory domains exposed
-by the function and its callees. A projected value slot, a storage
-region, an observation of its generation, and a custody obligation must
-remain distinguishable even when they share an allocation origin.
+**Candidate abstraction, still unproved.** Keep the acyclic transformer
+exact. At a loop header or recursive interface keep names only for roles
+with a fixed source in the program, including surviving observations,
+active payload paths, caller ports and individually accessible tokens.
+Keep equality and generation comparisons between those roles. Never keep
+an unbounded path of nested predicates or one name per visit. If an
+escaping dependency has no bounded role or admissible aggregate, reject
+the unsupported cycle before trying to enumerate its histories.
 
-- Partition named identities by equality. Use strong updates only for a
-  singleton storage selection. An access through a summary region needs
-  a weak update covering all consistent targets.
-- For opaque collections, first try one aggregate obligation under the
-  enclosing owner. The implementer accounts for traversal of hidden
-  elements. Retain external dependencies, known outstanding children and
-  observable transfers. A promise about a traversal cannot discharge a
-  separate named owner. Keep unsupported transfers explicit until the
-  graph can represent these effects. Independent escaping allocations
-  still need a bounded abstraction preserving each disposal obligation.
-- An observation of a summarized region requires independent evidence for
-  access. A checked operation can establish that evidence by selecting
-  an initialized element under the live container's custody. A historical
-  name alone conveys neither validity nor authority.
-- Join and inclusion must compare the complete abstract state and its
-  reachable violations. A candidate cycle invariant is usable only if
-  it contains entry and applying every backedge stays within it. Keep
-  check failures reachable on paths that never return. Use the same
-  transfer rules when solving over symbolic inputs for a summary.
+For each retained domain, consider a finite set of possible guarded
+member shapes with their captured roles and a residual disposal obligation.
+Selection splits off a single value under the library's membership
+premise. Each possible choice must leave a sound remainder under the
+same guard. On an uncertain selection, retain possible dependencies
+on both sides. A may-set supplies no proof of availability, equality,
+permission or absence of debts. Keep any already distinguished token
+linear across the split. Reject extraction if neither a named token
+nor a verified transfer out of an aggregate can supply that obligation.
+An empty promise alone cannot settle it.
+
+Use inclusion of possible valuations of this fixed vocabulary as the
+specification. Add possible observations and failures, intersect guaranteed
+permissions and preserve correlations needed for linearity. Compare
+modulo renaming of private roles. Finite support only implies termination
+with monotone transfer and a finite predicate vocabulary. Prove coverage
+of each concrete step, including both choices of an alias, before using
+an abstraction. Reapply the ordinary edges to the proposed invariant,
+including the invocation and continuation of every recursive call in the
+group. Check inclusion of both normal transitions and failures, including
+failures in prefixes without exits. A failed check means the candidate
+cannot be published. Do not implement a separate loop interpreter.
+
+Only an exact singleton permits a strong update. Otherwise cover all
+consistent targets. Observing an older member requires independent
+evidence of membership and occupancy under live custody, plus the
+ordinary generation and grant checks. Historical names alone authorize
+nothing. Independent escaping allocations still owe individual disposal.
 
 For replacement at a repeated call site, a private scratch region keeps
 the previous backing distinct until the call returns. If the scratch

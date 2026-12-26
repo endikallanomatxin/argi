@@ -420,9 +420,10 @@ Live storage is not enough to construct a safe `&T` / `$&T`: it must also have
 sufficient size and alignment and contain an initialized, valid `T`.
 
 > [!IMPLEMENTATION]
-> Extraction from opaque storage does not yet reconstruct the exact
-> dependencies of a reference held in an opaque value; the checker retains
-> conservative storage-level dependencies instead.
+> The compositional checker accepts only plain payloads for anonymous
+> insertion and extraction. It cannot yet carry a hidden reference and
+> its dependencies from one operation to the next. The rules above
+> describe what supporting these operations will require.
 
 ## Precision of safety effects
 
@@ -460,42 +461,19 @@ unresolved calls affecting the same generation lose their correlation
 conservatively rather than gaining a guarantee that needs both results.
 
 > [!IMPLEMENTATION]
-> General summary guards represent conjunctions of entry-input and output
-> selectors, with shared records for every effect dimension. Compact single-output
-> partitions retain their effect records alongside the conservative fallback and
-> are matched directly during contract checks. General conditional contracts can
-> be checked against complete guarded summaries; proving only a stricter subset
-> of the declared condition
-> is insufficient. Existing output contracts use this proof path after concrete
-> domain resolution; unreachable output partitions have vacuous guarantees.
-> Stable terminal matches and branches can infer joint structural entry/input
-> and output conditions for dependency provenance. Contract `on` clauses accept
-> named inputs and outputs, including nested conjunctions and permissions on a
-> different output. Reference-input tags are captured before call effects;
-> later reads or mutations cannot establish the entry condition.
-> The caller selects entry-only effects before execution and refines returned
-> dependencies once all output terms from the same call are known. Copies retain
-> correlation; overwritten values and independent calls do not. Straight-line
-> wrappers can forward the exact outputs of one call while preserving their
-> input/output coordinates. Joint dependency guards still require a complete
-> proof through subsequent writes, control flow and cleanup.
-> Post-state inference keeps at most three partitions for one selected output:
-> matching, nonmatching and unknown. Branch-assigned outputs, default tags and
-> direct error propagation retain their effects through later statements;
-> output replacement merges prior histories instead of erasing their effects.
-> An exhaustive match on a direct ordinary call evaluates arguments once and
-> applies call effects within each branch. Whole-storage transitions through
-> stored results, indirect output writes and loops rewriting discriminants keep
-> conservative effects. A result test never restores an older caller snapshot.
-> General guards carry complete effect records. Payload refinement changes
-> dependencies only; it never creates ownership, acquisition receipts or a new
-> storage generation. Generation and opaque-state refinement retain the existing
-> single-output/payload-path proof rules. Effects requiring several independent
-> result correlations remain conservative, and joint conditional consumption or
-> relocation is rejected because cleanup also requires exact caller identities.
-> Conditional hidden retention and selectors through arbitrary output fields
-> require further implementation. These restrictions are structural proof
-> boundaries, not configurable complexity budgets.
+> In the compositional checker each function publishes reduced effects
+> with ordered checks and normal returns. A check may survive a path
+> that never returns. Structural guards can select different versions
+> of a value. The graph factors some complementary returns and retains
+> the remaining alternatives. This gives no general bound on cyclic
+> effects. Recursive publications are currently unsupported.
+>
+> Declared conditions require a proof on every reachable matching return.
+> A stricter subset cannot establish the promise. Checking a particular
+> implementation and applying a contract with its implementation erased
+> are separate obligations. In particular, proving an exact transfer of
+> an owner does not yet allow an erased factory to return arbitrary new
+> owners on different outcomes. See the [integration audit](../plan/safety_consolidation.md#what-to-change-next).
 
 ## Glossary
 
