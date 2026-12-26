@@ -142,8 +142,7 @@ await := #(.T: Type) (.self: $&Future#(T)) -> (
             result = ..error(.reason = ..task_join_failed)
             return
         }
-        _execution_complete(.receipt = $&self&._task._access,
-            .join = ..some(.value = self&._task._ffi))
+        _execution_complete(.receipt = $&self&._task._access, .ffi = self&._task._ffi)
         value ::= _copy_plain_task_result#(
             .T: T,
             .N = #run () -> (.size: UIntNative) { size = size_of(.type = T) }

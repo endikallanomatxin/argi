@@ -1,4 +1,4 @@
-main := () -> () {
-    receipt: _ExecutionReceipt = (._marker = 1)
-    _execution_complete(.receipt = $&receipt)
+main := (.system: System) -> () {
+    receipt: _ExecutionReceipt = (._handle = 1)
+    _execution_complete(.receipt = $&receipt, .ffi = system.ffi)
 }

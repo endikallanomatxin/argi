@@ -117,7 +117,7 @@ probe "$t/concurrency/467X_execution_witness_pending" 'next&= cell' 'reference d
 probe "$t/concurrency/468X_execution_witness_repeat" '-- repeated' 'cannot move a value from an empty slot'
 probe "$t/concurrency/469_execution_witness_library"
 probe "$t/concurrency/470X_execution_witness_fields" 'trusted_execution_complete(.storage = next' 'execution requires a matching live witness and storage authority'
-probe "$t/concurrency/471X_execution_witness_unspent" 'holder :: Holder' 'storage may still have outstanding destruction obligations at this boundary'
+probe "$t/concurrency/471X_execution_witness_unspent" 'holder :: Holder' 'implicitly dropping an execution witness leaves its loan outstanding[.] Complete it before destroying its owner'
 # A standalone witness cannot certify a callback or an erased submission.
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/05_failed_submit"

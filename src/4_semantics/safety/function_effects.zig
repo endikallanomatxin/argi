@@ -243,6 +243,7 @@ pub const FunctionEffects = struct {
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
         pub const output_vacancy_step = std.math.maxInt(u32) - 30;
         pub const output_required_step = std.math.maxInt(u32) - 31;
+        pub const execution_disposal_step = std.math.maxInt(u32) - 37;
         pub const execution_required_step = std.math.maxInt(u32) - 29;
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
         pub const result_vacancy_step = std.math.maxInt(u32) - 32;
@@ -346,7 +347,7 @@ pub const FunctionEffects = struct {
         return .{ .region = if (snapshots.coordinates.get(binding)) |slot| slot.region else region, .kind = .generation_snapshot };
     }
 
-    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedSharing, UnsupportedExecution, UnsupportedWitnessBorrow, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
+    pub const UnsupportedFlow = error{ UnsupportedBody, UnsupportedSharing, UnsupportedExecution, UnsupportedCleanup, UnsupportedReplacement, UnsupportedVirtual, UnsupportedForeign, UnsupportedAcquisition, UnsupportedStorageEstablishment, UnsupportedOpaquePayload, UnsupportedInheritedAccess, UnsupportedProjection, UnsupportedResultType, RecursiveEffect };
 
     /// Classify known lowering limitations separately from internal failures.
     pub fn unsupportedFlow(err: anyerror) ?UnsupportedFlow {
@@ -354,7 +355,6 @@ pub const FunctionEffects = struct {
             error.UnsupportedBody => error.UnsupportedBody,
             error.UnsupportedSharing => error.UnsupportedSharing,
             error.UnsupportedExecution => error.UnsupportedExecution,
-            error.UnsupportedWitnessBorrow => error.UnsupportedWitnessBorrow,
             error.UnsupportedCleanup => error.UnsupportedCleanup,
             error.UnsupportedReplacement => error.UnsupportedReplacement,
             error.UnsupportedVirtual => error.UnsupportedVirtual,
@@ -2046,7 +2046,7 @@ pub const FunctionEffects = struct {
                             var retirement: std.ArrayList(effect_instruction.Instruction) = .empty;
                             const whole = !projected and block.cleanup != .field;
                             if (whole or owner_path.len != 0)
-                                try retireSubtree(arena, boundary.items, value_ports.items, binding, owner_path, &retirement);
+                                try retireSubtree(arena, boundary.items, value_ports.items, binding, owner_path, &retirement, try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.execution_disposal_step));
                             if (whole) try vacate(arena, &retirement, owner[1]);
                             // The selecting operand now names the vacant position.
                             // Reads still require custody. Earlier copies keep their
@@ -3050,8 +3050,11 @@ pub const FunctionEffects = struct {
                 }
                 if (!effect.has_normal_exit) continue;
                 for (boundary.items, 0..) |port, coordinate| {
-                    if (port.property.kind == .execution_receipt and ingress != port.binding and !effect.exitHasNoReceipt(coordinate))
-                        return error.UnsupportedExecution;
+                    if (port.property.kind == .execution_receipt and ingress != port.binding and !effect.exitHasNoReceipt(coordinate)) {
+                        // Only a borrowed leaf can remain live in caller storage.
+                        if (port.projections.len == 0 or port.projections[0] != .dereference or !effect.exitPreservesEntry(coordinate))
+                            return error.UnsupportedExecution;
+                    }
                     if (port.property.kind == .value_occupied and !effect.exitIsBooleanConstant(coordinate, false))
                         return error.UnsupportedBody;
                 }
@@ -3530,11 +3533,21 @@ pub const FunctionEffects = struct {
 
         // A subtree loses its contents and field versions together.
         // References stored inside it do not own their referents.
-        fn retireSubtree(allocator: std.mem.Allocator, inputs: []const Port, values: []const Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+        fn retireSubtree(allocator: std.mem.Allocator, inputs: []const Port, values: []const Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction), disposal: DiagnosticId) !void {
             for ([_][]const Port{ inputs, values }) |layout| {
                 for (layout) |port| {
-                    if (port.binding != binding or port.projections.len == 0 or port.projections.len < prefix.len or
+                    if (port.binding != binding or port.projections.len < prefix.len or
                         !sameProjectionPath(prefix, port.projections[0..prefix.len])) continue;
+                    // Destruction of the carrier is not synchronization.
+                    // Check the actual leaf after the destructor has returned,
+                    // under precisely the same guards as its retirement.
+                    if (port.property.kind == .execution_receipt) {
+                        try operations.appendSlice(allocator, &.{
+                            .{ .operation = .{ .property = .{ .target = port.property, .action = .{ .require_available = false } } }, .diagnostic = disposal },
+                            .{ .operation = .{ .property = .{ .target = port.property, .action = .clear_receipt } } },
+                        });
+                    }
+                    if (port.projections.len == 0) continue;
                     switch (port.property.kind) {
                         .reference_origin => for (referencePorts(port.property.region)[0..2]) |property| {
                             try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
@@ -4005,7 +4018,7 @@ pub const FunctionEffects = struct {
                             // check it before overwriting its representation.
                             switch (receipt) {
                                 .execution => {
-                                    if (!self.whole_owner or self.borrowed()) return error.UnsupportedWitnessBorrow;
+                                    if (!self.whole_owner) return error.UnsupportedProjection;
                                     try appendReceiptPort(.execution_receipt, self.allocator, self.binding, try self.project(path), self.next_region, self.ports, self.boundary);
                                 },
                                 .acquisition => {

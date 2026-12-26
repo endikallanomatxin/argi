@@ -41,11 +41,11 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` executes 20 programs and rejects 29 at the
-intended use. Eighteen positives and seven negatives stop at unsupported
-semantics across 74 controls. The eight additions cover packaging and
-delivery. An unsupported implicit drop in 471X still counts as blocked
-even though its fixture checks that the current diagnostic is explicit.
+and `--run-positives` executes 20 programs and rejects 30 at the
+intended use. Eighteen positives and six negatives stop at unsupported
+semantics across 74 controls. In 471X the destruction edge checks for
+an outstanding receipt after composing the destructor. This check
+survives a wrapper and a later abort, and disappears on a moved leaf.
 The shared mode is local to a place. Sharing suspends both ordinary
 grants and recovery requires that mode. Each transition renews the
 generation. A denied grant alone cannot justify recovery.
@@ -64,7 +64,7 @@ the release suite.
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
-| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X and 470X reject mismatches, premature reads and reuse. C interop 141X and 143X reject ambient global and unknown native access | None of the seven real provider controls reaches its acceptance condition |
+| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | None of the seven real provider controls reaches its acceptance condition |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. None of the 13 previously blocked programs stops at the network import | Eight stop at the deferred mapped result in GeneralPurposeAllocator. The other five stop in their own bodies. None has reached its acceptance criterion |
 
@@ -413,7 +413,10 @@ field address or substitute an entry, source or layout. The checker
 identifies this leaf through registered primitive signatures. A provisional
 offer contains no joinable task. Only a successful [start](../core/tasks/executor.rg)
 installs a handle in a new receipt. The worker identity in the effect
-graph is independent of that handle. The owned issuer packages its input
+graph is independent of that handle. The native adapter tracks join
+status once. Both joining and releasing the buffers wait for the worker.
+Only release clears the handle. The receipt is sealed against field
+replacement even in the enclosing task destructor. The owned issuer packages its input
 by reference so that rejection leaves cleanup with the sender. Verification
 of owned worker handoff remains open.
 

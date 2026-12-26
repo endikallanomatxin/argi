@@ -1,5 +1,5 @@
 -- Private receipts retain execution access until the task has joined.
-_ExecutionReceipt := (._marker: UInt8 = 0, ._handle: UIntNative = 0)
+_ExecutionReceipt := (._handle: UIntNative)
 
 -- This audited operation performs the join, rather than accepting a caller's
 -- assertion that work finished. Its handle is installed only by acceptance.
@@ -9,7 +9,8 @@ _execution_reclaim_native(.handle: UIntNative) -> (.status: CInt): CFunction(
 
 implement Deinit#(_ExecutionReceipt) (
     .deinit = (.self: $&_ExecutionReceipt) -> () {
-        _execution_complete(.receipt = self)
+        -- The enclosing owner must close the native task before disposal.
+        if self&._handle != 0 { abort }
     }
 )
 
@@ -47,19 +48,16 @@ _execution_refuse := #(.t: Type) (.inputs: $&t, .offer: _ExecutionOffer) -> () {
     if offer._ready == false { abort }
 }
 
-_execution_complete := (.receipt: $&_ExecutionReceipt, .join: ?$&ForeignFunctionInterface = ..none) -> () {
-    if receipt&._marker > 2 or [receipt&._marker == 1 and receipt&._handle != 0] { abort }
-    if receipt&._marker == 2 {
-        match join {
-            ..none { abort }
-            ..some joined {
-                if receipt&._handle == 0 { abort }
-                assume ffi := joined.value
-                if _execution_reclaim_native(.handle = receipt&._handle) != 0 { abort }
-            }
-        }
+-- Both native operations wait for the worker. Only release destroys
+-- the buffers. The adapter already remembers a successful join.
+_execution_complete := (.receipt: $&_ExecutionReceipt, .ffi: $&ForeignFunctionInterface, .release: Bool = false) -> () {
+    if release {
+        if receipt&._handle == 0 { return }
+        if _task_release_storage(.handle = receipt&._handle, .ffi = ffi) != 0 { abort }
+        receipt&._handle = 0
+    } else {
+        if _execution_reclaim_native(.handle = receipt&._handle, .ffi = ffi) != 0 { abort }
     }
-    receipt&._marker = 0
 }
 
 -- A private callback argument, minted by the adapter from its acquired buffers.

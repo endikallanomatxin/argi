@@ -60,12 +60,7 @@ implement Deinit#(TaskReceipt) (
 )
 
 _close_task := (.self: $&TaskReceipt) -> () {
-    assume ffi := self&._ffi
-    _execution_complete(.receipt = $&self&._access,
-        .join = ..some(.value = self&._ffi))
-    if self&._access._handle == 0 { return }
-    if _task_release_storage(.handle = self&._access._handle) != 0 { abort }
-    self&._access._handle = 0
+    _execution_complete(.receipt = $&self&._access, .ffi = self&._ffi, .release = true)
 }
 
 implement Executor#(ThreadedExecutor) (
@@ -115,7 +110,7 @@ _start_task := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface, .inline
     }
     result = ..ok(
         ._ffi = ffi, ._entry = pending._entry, ._output_slot = pending._output_slot,
-        ._access = (._marker = 2, ._handle = handle)
+        ._access = (._handle = handle)
     )
 }
 

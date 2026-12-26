@@ -7265,6 +7265,33 @@ test "compositional worker handoff checks types before erasure without granting 
     }
 }
 
+test "compositional execution disposal checks the live leaf on the cleanup edge" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\inspect := (.loan: &ExecutionWitness) -> () {}
+        \\forget := (.loan: ExecutionWitness) -> () { copy ::= ~loan }
+        \\main := () -> () {
+        \\    cell :: Int32 = 1
+        \\    ref ::= $&cell
+        \\    {
+        \\        token ::= execution_begin(.storage = ref)
+        \\        inspect(&token)
+        \\
+    ;
+    _ = try environment.check(.{
+        .name = "borrow_and_spend",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "trusted_execution_complete(.storage = ref, .witness = ~token) } cell = 2 }" }},
+    });
+    inline for (.{ "unspent_before_abort", "unspent_in_helper" }, .{ "} abort }", "forget(~token) } }" }) |name, suffix| {
+        _ = try environment.check(.{
+            .name = name,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ suffix }},
+            .diagnostic = .{ .message = "implicitly dropping an execution witness leaves its loan outstanding" },
+        });
+    }
+}
+
 test "compositional worker lend carries an exclusive capture through a wrapper" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);
