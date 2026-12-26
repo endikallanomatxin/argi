@@ -692,7 +692,7 @@ pub const FunctionEffects = struct {
                     for ([_]Property{ try offer.custody(), leaf.property }) |property|
                         try operations.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .{ .require_available = true } } }, .diagnostic = denied });
                     for (outputs.items) |port| try operations.append(allocator, vacantValue(port.property) orelse return error.InvalidInterface);
-                    try moveValue(allocator, offer, Port.view(outputs.items, results[0], &.{}), .{
+                    try transferEvaluated(allocator, offer, Port.view(outputs.items, results[0], &.{}), .{
                         .source = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.move_occupancy_step),
                         .destination = denied,
                         .carrier = .value,
@@ -1617,7 +1617,7 @@ pub const FunctionEffects = struct {
                                     .empty_source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 } },
                             } } });
-                            try moveValue(allocator, place.contents(value_ports.items), Port.view(boundary.items, destination.binding, destination.projections), .{
+                            try transferEvaluated(allocator, place.contents(value_ports.items), Port.view(boundary.items, destination.binding, destination.projections), .{
                                 .source = try recordDiagnostic(allocator, &sites, prepared, DiagnosticSite.move_occupancy_step),
                                 .destination = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
                             }, &operations);
@@ -2830,7 +2830,7 @@ pub const FunctionEffects = struct {
                                     if (reference.originProperty() != null or root.projections.len != 0 or graph.node(pointer_site).content != .binding_use or
                                         graph.node(pointer_site).content.binding_use != root.binding) return error.UnsupportedProjection;
                                     const first = operations.items.len;
-                                    try transferValue(allocator, graph, boundary.items, &snapshots, Port.view(boundary.items, root.binding, &.{.dereference}), store.value, .pointee, &sites, &operations);
+                                    try writeExpression(allocator, graph, boundary.items, &snapshots, Port.view(boundary.items, root.binding, &.{.dereference}), store.value, .pointee, &sites, &operations);
                                     if (operations.items.len == first) return error.UnsupportedProjection;
                                     for (operations.items[first..]) |*op| op.parallel_copy = true;
                                     for (boundary.items) |leaf| {
@@ -3038,10 +3038,16 @@ pub const FunctionEffects = struct {
                                 const target = locals.get(binding) orelse return error.UnsupportedBody;
                                 if (value_shape.transport(graph, payload_ty).carriesState()) {
                                     if (active == null) return error.UnsupportedBody;
-                                    var prefix = [_]Projection{ .{ .variant = variant }, .{ .field = arm.payload_field orelse 0 } };
-                                    try transferValue(allocator, graph, boundary.items, &snapshots, Port.view(value_ports.items, binding, &.{}), arm.expression, .{
-                                        .source = prefix[0 .. 1 + @as(usize, @intFromBool(arm.payload_field != null))],
-                                    }, &sites, &operations);
+                                    const prefix = [_]Projection{ .{ .variant = variant }, .{ .field = arm.payload_field orelse 0 } };
+                                    const path = prefix[0 .. 1 + @as(usize, @intFromBool(arm.payload_field != null))];
+                                    const to = Port.view(value_ports.items, binding, &.{});
+                                    if (capture) |value| {
+                                        try evaluate.extract(OperandPort.view(value.layout, arm.expression, path), to, moving, arm.expression, &operations);
+                                    } else {
+                                        const name = selected.binding_use;
+                                        const layout = if (variantTag(boundary.items, &.{}, name, variant) != null) boundary.items else value_ports.items;
+                                        try evaluate.extract(Port.view(layout, name, path), to, moving, arm.expression, &operations);
+                                    }
                                 } else {
                                     if (valueFact(graph, payload_ty) != .initialization) return error.UnsupportedBody;
                                     try operations.append(allocator, booleanWrite(ports.items[target], true));
@@ -3825,7 +3831,7 @@ pub const FunctionEffects = struct {
             const child = value_shape.projectedType(graph, graph.binding(source).ty, .dereference) orelse return error.UnsupportedProjection;
             const recipe = semantics.observedRelocation(regions, observations, value_shape.containsCustody(graph, child));
             try operations.appendSlice(allocator, recipe.storage[0..recipe.len]);
-            try moveValue(allocator, Port.view(layout, source, &.{.dereference}), Port.view(layout, destination, &.{.dereference}), .{
+            try transferEvaluated(allocator, Port.view(layout, source, &.{.dereference}), Port.view(layout, destination, &.{.dereference}), .{
                 .source = @enumFromInt(semantics.source_occupancy_step),
                 .destination = @enumFromInt(semantics.destination_occupancy_step),
             }, operations);
@@ -3842,10 +3848,10 @@ pub const FunctionEffects = struct {
             // A storage transition (including an indirect commit) may
             // already have moved the root. A selected place can also yield
             // a token without an independent occupancy bit, as for a field.
-            carrier: union(enum) { storage, token: Property, value } = .storage,
+            carrier: union(enum) { storage, token: Property, value, copy } = .storage,
         };
 
-        fn moveValue(
+        fn transferEvaluated(
             allocator: std.mem.Allocator,
             source: anytype,
             destination: anytype,
@@ -3870,7 +3876,7 @@ pub const FunctionEffects = struct {
                     try operations.append(allocator, booleanWrite(to, true));
                 }
             }
-            if (transfer.carrier != .storage) {
+            if (transfer.carrier == .value or transfer.carrier == .token) {
                 const token = if (transfer.carrier == .token) transfer.carrier.token else try source.custody();
                 try operations.append(allocator, .{
                     .operation = .{ .property = .{ .target = try destination.custody(), .source = token, .action = .move_linear } },
@@ -3881,9 +3887,9 @@ pub const FunctionEffects = struct {
                 const suffix = source.member(port) orelse continue;
                 const property = port.property;
                 const kind = property.kind;
-                // Only custody belongs to the enclosing move. A receipt can
-                // occupy that very path independently of the owner's token.
-                if (suffix.len == 0 and kind == .value_custody) continue;
+                // The selected variant tag guards this transfer. It is not
+                // part of the payload. A receipt at the root still is.
+                if (suffix.len == 0 and (kind == .variant_tag or kind == .value_custody)) continue;
                 switch (kind) {
                     .generation_snapshot, .value_custody, .variant_tag, .acquisition_receipt, .execution_receipt => {},
                     // These properties belong to the carrier or to a
@@ -3897,7 +3903,7 @@ pub const FunctionEffects = struct {
                     try operations.append(allocator, .{ .operation = .{ .observe = .{
                         .source = observation,
                         .destination = target.property.region,
-                        .mode = if (stored) .move else .copy,
+                        .mode = if (stored and transfer.carrier != .copy) .move else .copy,
                     } } });
                     continue;
                 }
@@ -3906,6 +3912,7 @@ pub const FunctionEffects = struct {
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = target.property, .source = property, .action = .copy } } });
                     continue;
                 }
+                if (transfer.carrier == .copy) return error.UnsupportedProjection;
                 if (kind == .value_custody) {
                     // Inactive alternatives transfer an absent token. A
                     // projected child outside a choice must be present.
@@ -4378,11 +4385,11 @@ pub const FunctionEffects = struct {
                 const ty = node.ty orelse return error.UnsupportedBody;
                 if (!value_shape.containsCustody(graph, ty)) {
                     try ev.readArgument(value, operations);
-                    return transferValue(ev.allocator, graph, ev.boundary, ev.snapshots, target, value, .value, ev.sites, operations);
+                    return writeExpression(ev.allocator, graph, ev.boundary, ev.snapshots, target, value, .value, ev.sites, operations);
                 }
                 if (ev.snapshots.evaluated(value)) |temporary| {
                     const from = OperandPort.view(temporary.layout, value, &.{});
-                    return moveValue(ev.allocator, from, target, .{
+                    return transferEvaluated(ev.allocator, from, target, .{
                         .source = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.move_occupancy_step),
                         .destination = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.cleanup_retirement_step),
                         .carrier = .value,
@@ -4414,6 +4421,18 @@ pub const FunctionEffects = struct {
                     .target = try target.custody(),
                     .action = .acquire_custody,
                 });
+            }
+
+            // Match has already checked the tag and the envelope. Read
+            // the selected value directly from its evaluated projection.
+            fn extract(ev: *const Evaluation, from: anytype, to: Port.View, moving: bool, site: Site, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
+                const owns = to.get(&.{}, .value_custody) != null;
+                if (owns and !moving) return error.UnsupportedProjection;
+                try transferEvaluated(ev.allocator, from, to, .{
+                    .source = try recordDiagnostic(ev.allocator, ev.sites, site, DiagnosticSite.move_occupancy_step),
+                    .destination = try recordDiagnostic(ev.allocator, ev.sites, site, DiagnosticSite.cleanup_retirement_step),
+                    .carrier = if (owns) .{ .token = try from.custody() } else if (moving) .storage else .copy,
+                }, operations);
             }
 
             fn readArgument(ev: *const Evaluation, expression: Site, reads: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
@@ -5251,28 +5270,19 @@ pub const FunctionEffects = struct {
             }
         };
 
-        // A match extracts a subtree.
-        const TransferProjection = union(enum) {
-            pointee,
-            value,
-            source: []const Projection,
-        };
-
-        fn transferValue(
+        // Copy non-owning fields and pack acquisition evidence.
+        // Owners and extracted payloads travel through evaluated views.
+        fn writeExpression(
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
             boundary: []const Port,
             snapshots: *const Snapshots,
             destination: anytype,
             root: Site,
-            route: TransferProjection,
+            route: enum { value, pointee },
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
-            const prefix: []const Projection = if (route == .source) route.source else &.{};
-            var path: std.ArrayList(Projection) = .empty;
-            defer path.deinit(allocator);
-            try path.appendSlice(allocator, prefix);
             for (destination.layout) |leaf| {
                 const member = destination.member(leaf) orelse continue;
                 if (route == .pointee and !leaf.stored_observation) continue;
@@ -5290,28 +5300,22 @@ pub const FunctionEffects = struct {
                     .custody, .value_custody, .variant_tag, .acquisition_receipt, .execution_receipt, .reference_origin => {},
                     else => continue,
                 }
-                path.shrinkRetainingCapacity(prefix.len);
-                try path.appendSlice(allocator, member);
                 if (target.kind == .variant_tag) {
-                    const tag = try ValueSource.tag(graph, allocator, boundary, snapshots, root, path.items);
+                    const tag = try ValueSource.tag(graph, allocator, boundary, snapshots, root, member);
                     try operations.append(allocator, switch (tag) {
                         .literal => |active| booleanWrite(target, active),
                         .port => |property| .{ .operation = .{ .property = .{ .target = target, .source = property, .action = .copy } } },
                     });
                     continue;
                 }
-                const source = try ValueSource.project(graph, snapshots, root, path.items);
+                const source = try ValueSource.project(graph, snapshots, root, member);
                 const node = if (source) |src| graph.node(src.site).content else null;
                 switch (target.kind) {
                     .reference_origin => {
-                        const reference = if (source) |src| try resolveStoredObservation(graph, allocator, boundary, snapshots, src.site, src.path, if (prefix.len != 0) .checked else .{ .read = .{ .sites = sites, .operations = operations } }) else null;
+                        const reference = if (source) |src| try resolveStoredObservation(graph, allocator, boundary, snapshots, src.site, src.path, .{ .read = .{ .sites = sites, .operations = operations } }) else null;
                         if (reference) |ref| try transportObservation(allocator, target.region, ref, root, sites, operations) else try clearObservation(allocator, target.region, operations);
                     },
-                    .custody, .value_custody => {
-                        if (route != .source) return error.UnsupportedProjection;
-                        const origin = try (source orelse return error.UnsupportedProjection).property(allocator, graph, boundary, snapshots, target.kind);
-                        try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.cleanup_retirement_step, .{ .target = target, .source = origin, .action = .move_linear });
-                    },
+                    .custody, .value_custody => return error.UnsupportedProjection,
                     .acquisition_receipt, .execution_receipt => {
                         const receipt: ?Property = if (source) |src| receipt: {
                             const origin = try src.property(allocator, graph, boundary, snapshots, target.kind);
@@ -7027,16 +7031,16 @@ pub const FunctionEffects = struct {
                     .destination = try recordDiagnostic(allocator, sites, site, DiagnosticSite.cleanup_retirement_step),
                 };
                 if (self.layout) |layout| {
-                    try moveValue(allocator, source, OperandPort.view(layout, self.operand, &.{}), move, operations);
+                    try transferEvaluated(allocator, source, OperandPort.view(layout, self.operand, &.{}), move, operations);
                 } else {
-                    try moveValue(allocator, source, Port.view(values, self.binding.?, &.{}), move, operations);
+                    try transferEvaluated(allocator, source, Port.view(values, self.binding.?, &.{}), move, operations);
                 }
             }
 
             fn transfer(self: ValueWrite, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, source: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-                if (self.layout) |layout| return transferValue(allocator, graph, boundary, snapshots, OperandPort.view(layout, self.operand, &.{}), source, .value, sites, operations);
+                if (self.layout) |layout| return writeExpression(allocator, graph, boundary, snapshots, OperandPort.view(layout, self.operand, &.{}), source, .value, sites, operations);
                 const to = Port.view(snapshots.aggregate_ports, self.binding orelse return error.UnsupportedBody, self.field orelse &.{});
-                return transferValue(allocator, graph, boundary, snapshots, to, source, .value, sites, operations);
+                return writeExpression(allocator, graph, boundary, snapshots, to, source, .value, sites, operations);
             }
         };
 
