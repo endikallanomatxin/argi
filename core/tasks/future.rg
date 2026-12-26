@@ -24,7 +24,7 @@ _task_worker := #(.F: Function) (.invocation: _ExecutionInvocation) -> (): CFunc
     root ::= erase_reference#(UInt8)(.base = &anchor)
     input_ref ::= _execution_input#(inputs_of#(F))(.invocation = invocation, .anchor = root)
     args ::= input_ref&
-    value ::= invoke#(F)(.args = ~args)
+    value ::= invoke#(F)(.args = args)
     _initialize_task_output#(result_of#(F))(.invocation = invocation, .value = ~value)
 }
 
@@ -43,8 +43,8 @@ _owned_task_worker := #(.F: Function) (.invocation: _ExecutionInvocation) -> ():
 async := #(.F: Function) (
     .args: inputs_of#(F), .executor: Virtual#(Executor)
 ) -> (.result: Errable#(Future#(result_of#(F)), (..task_start_failed, ..unsupported_task_value, ..executor_mismatch))) {
-    prepared ::= ~args
     #if is_borrowable_data(.type = inputs_of#(F)) and is_plain_data(.type = result_of#(F)) {
+        prepared ::= args
         request ::= _execution_lend#(inputs_of#(F), result_of#(F))(
             .inputs = $&prepared, .entry = _TaskEntry(.function = _task_worker#(F))
         )
@@ -59,7 +59,9 @@ async := #(.F: Function) (
         }
         result = ..ok(._task = ~task)
     } #else {
-        -- Unsupported payloads never instantiate a worker or enter native code.
+        -- Unsupported payloads never enter native code. Their owners
+        -- remain here for lexical cleanup on the rejection path.
+        rejected ::= ~args
         result = ..error(.reason = ..unsupported_task_value)
     }
 }

@@ -10,10 +10,13 @@ below are not simultaneous release requirements.
 
 The [language specification](../description/173_concurrency.md) describes the
 target behavior. Earlier checker results are regression requirements during
-the migration. The compositional checker can check an isolated worker at
-a typed loan. [Submission through an executor](safety_consolidation.md#submission-and-recovery)
-still needs an end-to-end proof. Verify refusal and completion before
-extending admission to owners, opaque receipts, affinity or protected access.
+the migration. The compositional checker verifies typed
+worker ingress and [submission through a provider](safety_consolidation.md#submission-and-recovery)
+with a known receiver layout. Controls 473 to 476X use public APIs
+without System. They cover rejection, cleanup, two independent submissions
+and early access. Keep explicit join, forwarding, shared captures and
+heterogeneous dispatch separate from that result. Verification of owned
+worker payloads and receipts retained in opaque storage remains open.
 
 ## Principles to preserve
 

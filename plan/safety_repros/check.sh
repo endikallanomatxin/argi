@@ -120,6 +120,10 @@ probe "$t/concurrency/470X_execution_witness_fields" 'trusted_execution_complete
 probe "$t/concurrency/471X_execution_witness_unspent" 'holder :: Holder' 'implicitly dropping an execution witness leaves its loan outstanding[.] Complete it before destroying its owner'
 probe "$t/concurrency/472X_execution_storage_expiry" 'cell :: Int32' 'storage cannot expire while an execution still borrows it'
 # A standalone witness cannot certify a callback or an erased submission.
+probe "$t/concurrency/473_execution_delivery"
+probe "$t/concurrency/474X_execution_delivery_other" 'if before&' 'reference does not have authority to read this storage'
+probe "$t/concurrency/475_execution_delivery_refused"
+probe "$t/concurrency/476X_execution_delivery_inline" 'value = 2' 'reference does not have authority to write this storage'
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/05_failed_submit"
 probe "$t/concurrency/06X_exclusive_alias_read" 'if alias&' 'read access overlaps an active write loan'

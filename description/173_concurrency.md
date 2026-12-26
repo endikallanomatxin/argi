@@ -210,25 +210,31 @@ finished. Application-defined executors can call
 `execute_inline(.request = ~request, .ffi = ffi)` to consume an opaque request
 without gaining access to its callback or layout fields.
 
-Executor has one monomorphic submit operation. Its move-only TaskRequest binds the
-callback, source borrow, sizes, alignments and a private execution receipt.
-TaskReceipt owns native completion and cleanup. Executor's associated `state`
-region bounds submission writes; forwarding implementations map that role to the
-actual captured provider state. The submit contract requires
-`carries_execution(result, request)` on success and
-`completes_execution(request)` on failure; these checked guarantees survive
-virtual dispatch. Forwarding providers move the request with `~request` rather
-than duplicating it. A provider taking responsibility for a request must move it
-into a lexical owner before a fallible start. Futures reject receipts for a
-different typed worker with `executor_mismatch`. A foreign holder may invoke a callback repeatedly, so a
-callback's reachable body cannot consume a `once` function.
+Executor has one monomorphic submit operation. Its move-only TaskRequest
+binds the callback, source borrow, layout and outstanding grants before
+erasure. The sealed request carries a single static obligation. A provider
+can forward the entire request with `~request`, drop it before starting, or
+submit it once. It cannot change the worker or the packet. Store it in a
+lexical owner before any fallible preparation that could require cleanup.
+A foreign holder may invoke a callback repeatedly, so a callback's reachable
+body cannot consume a `once` function.
 
-An accepted execution receipt records its native handle. Authority recovery
-requires matching private join operands and performs native synchronization
-before returning; missing operands, mismatched handles and failed synchronization
-cannot certify completion. A prepared request can be cancelled without joining
-only because native start failure guarantees no worker escaped. These are audited
-core/runtime guarantees; transport contracts alone do not prove OS synchronization.
+Executor's associated `state` region bounds submission writes. A forwarding
+implementation maps that role to the actual captured provider state. The
+submit contract requires `carries_execution(result, request)` on success
+and `completes_execution(request)` on failure. Native submission reads the
+packet synchronously. Its copy releases the source storage while the
+original captured grants stay suspended. TaskReceipt owns completion and
+cleanup. Futures reject a different typed worker with `executor_mismatch`.
+
+Rejection before start returns the packet and capture grants. The native
+adapter guarantees that failed start leaves no worker. After acceptance
+the handle inside the receipt is the only join operand. Completion waits
+for that worker before restoring its suspended grants. Closing another
+receipt, seeing a numeric handle or failing to synchronize cannot return
+them. The runtime keeps the joined buffers until release. These are
+audited guarantees of the native adapter. A contract alone cannot prove
+OS synchronization.
 
 A named access mapping to a `Virtual` field selects its erased receiver, while
 reading the handle itself remains a separate access. Such a mapping does not

@@ -37,13 +37,14 @@ evaluated value can keep its identity, dependencies and obligations when
 its original place stops being visible.** Two independently created
 owners can reach a selector without local bindings. A borrowed record
 can also give up one owner while keeping the other. Each retains the
-capture used by its destructor. An opaque member or a submitted worker
-still cannot complete the same lifecycle.
+capture used by its destructor. The public handoff now distinguishes
+refusal, submission and release by destructor. An opaque member still
+needs its full lifecycle checked.
 
-The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` executes 20 programs and rejects 31 at the
+The Linux Debug [matrix](safety_repros/check.sh) with one frontend
+worker and `--run-positives` executes 22 programs and rejects 33 at the
 intended use. Eighteen positives and six negatives stop at unsupported
-semantics across 75 controls. In 471X the destruction edge checks for
+semantics across 79 controls. In 471X the destruction edge checks for
 an outstanding receipt after composing the destructor. This check
 survives a wrapper and a later abort, and disappears on a moved leaf.
 472X rejects the end of the borrowed storage while the witness is still
@@ -66,7 +67,7 @@ the release suite.
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
 | Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
-| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | None of the seven real provider controls reaches its acceptance condition |
+| Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | 473 to 476X cover public submission and destruction. The original seven controls still need explicit join, reuse and forwarding |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
 | Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. None of the 13 previously blocked programs stops at the network import | Eight stop at the deferred mapped result in GeneralPurposeAllocator. The other five stop in their own bodies. None has reached its acceptance criterion |
 
@@ -353,10 +354,9 @@ an earlier access, revive a generation or hide a loan at scope exit.
 The [provider controls](safety_repros/check.sh) cover threaded execution
 (01), rejection (05), premature access (06X), reuse (21X), forwarding
 (115), inline execution (144) and a custom implementation (147).
-All seven provider controls were blocked at baseline. After sealing the
-request, 01, 05, 06X, 21X and 144 reach Virtual verification. 115 still
-needs shared captures and 147 stops at worker invocation. Keep them
-blocked until the positives run or the intended violation is diagnosed.
+All seven were blocked at baseline. Keep them distinct from the smaller
+controls below. A successful drop does not prove a fallible join and a
+refused borrowed packet does not prove cleanup of an owning argument.
 
 Start with the [public witness boundary](../description/173_concurrency.md#exclusive-execution-witnesses).
 Cases 465 through 468X exercise two simultaneous loans through wrappers,
@@ -458,16 +458,31 @@ ordered graph root until substitution finds the lender. The reducer
 can then remove it and return only the matching grants. The frontend
 test exercises the installed definitions of `execute_inline`, rejection,
 two distinct outstanding executions and a write before synchronization.
-A temporary core harness executed the same worker through both native
-start modes, joined by ordinary destruction and checked the worker write.
-It bypassed Virtual dispatch. Require a public program as well.
+Cases 473 and 474X submit two workers through the public virtual
+interface. An ordinary consuming function joins the second by scope
+cleanup. The second capture can then be read. The first remains
+unavailable even through a saved alias until its own future is
+consumed. A provider returning failure without starting the task
+restores the original grants through destruction of the unstarted
+offer (475). Inline completion still requires synchronization from
+the caller's perspective (476X).
 
-The next proof is a guarded, caller-independent contract. A carried
-obligation must occur on the declared result. Completion requires an
-authenticated release of the source, even if the implementation returned
-no receipt. Test substitution, a wrong outcome, and a provider dropping
-an accepted result before returning failure. Access bounds, captures
-and ownership remain independent obligations. Pairwise loan separation
+A descriptor selects code and maps declared access regions. The
+evaluated handle supplies the receiver and its captured dependencies,
+including the FFI observation copied into an accepted result. Only
+matching receiver layouts, methods and domain maps permit selection
+through a unique implementation. Callers must still prove receiver
+access. A bound on the sealed source requires its exact live receipt.
+The fallible binding and a match select the same variant subtree.
+A failure can widen plain error reasons but cannot silently discard
+an observation or a linear payload.
+
+Keep proof of the outcome independent of the access footprint. A
+carried obligation must occur on the declared result. Completion
+requires an authenticated release of the source even if the
+implementation returned no receipt. Test substitution, a wrong
+outcome and a provider dropping an accepted result before returning
+failure. Pairwise loan separation
 still has quadratic space cost. Keep conditional and indexed loans,
 owned worker payloads and shared capture modes open until covered.
 
