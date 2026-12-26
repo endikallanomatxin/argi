@@ -4648,11 +4648,28 @@ pub const EffectSummary = struct {
         return try self.exitImplies(allocator, active, port, .{ .permitted_sources = permitted }) != false;
     }
 
+    /// Consuming the carrier alone establishes no synchronization. The
+    /// return must name the same obligation under this outcome's guard.
+    pub fn exitReturnsGrant(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, input: usize, suspended: Property.Kind) !bool {
+        if (!self.has_normal_exit) return true;
+        if (active) |tag| if (self.exitIsBooleanConstant(tag, false)) return true;
+        for (self.checks.items) |root| {
+            if (root.use.suspension() != suspended) continue;
+            const source: ExitPredicate = .{ .entry = .{ .index = input, .matches = true } };
+            if (try self.exitProvesTerm(allocator, active, root.operand, source) != false) return true;
+        }
+        return false;
+    }
+
     fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, output_index: usize, predicate: ExitPredicate) !?bool {
+        if (!self.has_normal_exit) return null;
+        return self.exitProvesTerm(allocator, active, self.outputs.items[output_index], predicate);
+    }
+
+    fn exitProvesTerm(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, consequence: Id, predicate: ExitPredicate) !?bool {
         if (!self.has_normal_exit) return null;
         const guarded_by_custody = if (active) |port| self.ports[port].kind.isCustody() else false;
         const condition: Id = if (active) |tag| self.outputs.items[tag] else .yes;
-        const consequence = self.outputs.items[output_index];
         var reachable = false;
         const Pair = struct { value: Id, guard: Id };
         var pending: std.ArrayList(Pair) = .empty;

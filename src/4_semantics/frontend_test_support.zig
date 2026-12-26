@@ -7784,6 +7784,76 @@ test "compositional recovery consumes sharing and cannot revive an earlier grant
     });
 }
 
+test "compositional Virtual completion checks the rejected request, not another input" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\Sink := (.value: Int32)
+        \\Select#(.T: Type): Contract = (
+        \\    .select: (.self: &T, .first: TaskRequest, .second: TaskRequest) -> (.result: TaskRequest) where {
+        \\        transfers(result, second)
+        \\        completes_execution(first)
+        \\    }
+        \\)
+        \\reject := (.offer: TaskRequest) -> () { pending ::= ~offer }
+        \\implement Select#(Sink) (
+        \\    .select = (.self: &Sink, .first: TaskRequest, .second: TaskRequest) -> (.result: TaskRequest) {
+        \\        reject(~first)
+        \\        result = ~second
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    sink ::= Sink(1)
+        \\    handle ::= Virtual#(Select)(&sink)
+        \\}
+    ;
+    _ = try environment.check(.{ .name = "virtual_refusal", .files = &.{.{ .path = "main.rg", .code = source }} });
+    const wrong = try std.mem.replaceOwned(u8, a, source, "completes_execution(first)", "completes_execution(second)");
+    defer a.free(wrong);
+    _ = try environment.check(.{
+        .name = "virtual_wrong_refusal",
+        .files = &.{.{ .path = "main.rg", .code = wrong }},
+        .diagnostic = .{ .message = "cannot prove completes_execution" },
+    });
+}
+
+test "compositional Virtual outcomes distinguish a returned offer from a discarded one" {
+    const a = std.testing.allocator;
+    var environment = try Environment.init(a, std.testing.io);
+    defer environment.deinit();
+    const source =
+        \\Sink := (.keep: Bool)
+        \\Box := (.offer: TaskRequest)
+        \\Decision: Type = (..queued Box, ..refused)
+        \\Select#(.T: Type): Contract = (
+        \\    .select: (.self: &T, .item: TaskRequest) -> (.result: Decision) where {
+        \\        on result ..queued { owns(result) carries_execution(result, item) }
+        \\        on result ..refused { completes_execution(item) }
+        \\    }
+        \\)
+        \\implement Select#(Sink) (
+        \\    .select = (.self: &Sink, .item: TaskRequest) -> (.result: Decision) {
+        \\        pending ::= ~item
+        \\        if self&.keep { result = ..queued(.offer = ~pending) return }
+        \\        result = ..refused
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    sink ::= Sink(true)
+        \\    handle ::= Virtual#(Select)(&sink)
+        \\}
+    ;
+    _ = try environment.check(.{ .name = "virtual_conditional_refusal", .files = &.{.{ .path = "main.rg", .code = source }} });
+    const wrong = try std.mem.replaceOwned(u8, a, source, "carries_execution(result, item)", "completes_execution(item)");
+    defer a.free(wrong);
+    _ = try environment.check(.{
+        .name = "virtual_wrong_outcome",
+        .files = &.{.{ .path = "main.rg", .code = wrong }},
+        .diagnostic = .{ .message = "cannot prove completes_execution" },
+    });
+}
+
 test "compositional Virtual execution requires the declared receipt identity" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);

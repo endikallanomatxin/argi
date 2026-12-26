@@ -193,6 +193,21 @@ pub const FunctionEffects = struct {
         if (!represented) return error.VirtualExecutionNotProven;
     }
 
+    fn proveExecutionCompletion(self: *const FunctionEffects, allocator: std.mem.Allocator, source: Graph.GlobalBindingId, active: ?usize) !void {
+        var represented = false;
+        for (self.inputs, 0..) |port, entry| {
+            if (port.binding != source or port.property.kind != .execution_receipt) continue;
+            represented = true;
+            for (self.effects.effects.items) |*effect| {
+                if (!effect.has_normal_exit) continue;
+                if (active) |tag| if (effect.exitIsBooleanConstant(tag, false)) continue;
+                if (!effect.exitHasNoReceipt(entry) or !try effect.exitReturnsGrant(allocator, active, entry, .pending_execution))
+                    return error.VirtualCompletionNotProven;
+            }
+        }
+        if (!represented) return error.VirtualCompletionNotProven;
+    }
+
     fn provesForwardedResult(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
         // Require a represented root. An empty projection cannot prove
         // transfer just because there are no remaining fields to check.
@@ -5733,7 +5748,7 @@ pub const FunctionEffects = struct {
             if ((call.self_permission == .concurrent and !contract.bounded_access) or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
                 outputs.len > 1 or (outputs.len == 1 and valueFact(graph, graph.fields.items[outputs.start].ty) != .initialization) or
-                contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or
+                contract.completed_executions.len != 0 or contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or
                 contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
                 return error.UnsupportedVirtual;
             if (outputs.len != 0) for (graph.fields.items[inputs.start..][0..inputs.len]) |field| {
@@ -5831,6 +5846,29 @@ pub const FunctionEffects = struct {
             }
         }
 
+        fn disposesExecution(clauses: anytype, ordinal: u32) bool {
+            for (clauses.execution_transfers) |transfer| if (transfer.input_index == ordinal) return true;
+            return std.mem.indexOfScalar(u32, clauses.completed_executions, ordinal) != null;
+        }
+
+        // A by-value carrier leaves the input frame on every return.
+        // Each outcome still needs its own positive proof of disposition.
+        fn dischargesInput(graph: *const Graph.GlobalSemanticGraph, publication: *const FunctionEffects, contract: MethodContract, ordinal: u32) bool {
+            for (contract.transfers) |transfer| if (transfer.input_index == ordinal) return true;
+            if (disposesExecution(contract, ordinal)) return true;
+            results: for (publication.results, 0..) |result, index| {
+                const variants = variantCount(graph, graph.binding(result).ty);
+                if (variants == 0) continue;
+                for (0..variants) |variant| {
+                    for (contract.outcomes) |outcome| {
+                        if (outcome.output_index == index and outcome.variant_index == @as(u32, @intCast(variant)) and disposesExecution(outcome, ordinal)) break;
+                    } else continue :results;
+                }
+                return true;
+            }
+            return false;
+        }
+
         fn verifyVirtualDescriptor(self: *Publisher, descriptor: Graph.Virtualize) !void {
             const graph = self.graph;
             if (descriptor.domains.len != 0) return error.UnsupportedVirtual;
@@ -5844,7 +5882,7 @@ pub const FunctionEffects = struct {
                 inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                     if (comptime @typeInfo(field.type) == .pointer and
                         !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
-                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers"))
+                        !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions"))
                     {
                         if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                     }
@@ -5852,7 +5890,7 @@ pub const FunctionEffects = struct {
                 const signature = graph.function(implementation);
                 const publication = try self.inferFlow(implementation);
                 if (contract.bounded_access) {
-                    if (contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or contract.outcomes.len != 0 or contract.owned_outputs.len != 0 or contract.transfers.len != 0 or contract.dependencies.len != 0 or
+                    if (contract.completed_executions.len != 0 or contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or contract.outcomes.len != 0 or contract.owned_outputs.len != 0 or contract.transfers.len != 0 or contract.dependencies.len != 0 or
                         signature.output.len > 1 or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
                     for (graph.fields.items[signature.input.start..][0..signature.input.len]) |field| {
                         if (value_shape.describe(graph, field.ty) != .reference and !value_shape.isPlainValue(graph, field.ty))
@@ -5878,6 +5916,10 @@ pub const FunctionEffects = struct {
                     if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
                     try publication.proveExecutionTransfer(allocator, publication.results[transfer.output_index], inputs[transfer.input_index], null);
                 }
+                for (contract.completed_executions) |index| {
+                    if (index >= inputs.len) return error.InvalidInterface;
+                    try publication.proveExecutionCompletion(allocator, inputs[index], null);
+                }
                 for (contract.relocations) |move| {
                     if (move.source >= inputs.len or move.destination >= inputs.len) return error.InvalidInterface;
                     try transferPlaces(graph, allocator, publication.inputs, inputs[move.source], inputs[move.destination], &operations);
@@ -5897,10 +5939,8 @@ pub const FunctionEffects = struct {
                     for (publication.inputs, 0..) |port, coordinate| {
                         const kind = port.property.kind;
                         if (kind == .value_custody or kind == .value_occupied or kind.isReceipt()) {
-                            const transferred = for (contract.transfers) |transfer| {
-                                if (inputs[transfer.input_index] == port.binding) break true;
-                            } else false;
-                            if (transferred) {
+                            const index = std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, port.binding) orelse return error.InvalidInterface;
+                            if (dischargesInput(graph, publication, contract, @intCast(index))) {
                                 if (kind.isReceipt() and effect.exitHasNoReceipt(coordinate)) continue;
                                 if (kind == .value_occupied and effect.exitIsBooleanConstant(coordinate, false)) continue;
                                 if (kind == .value_custody and try effect.exitProvesVacantCustody(allocator, coordinate, null)) continue;
@@ -5925,7 +5965,7 @@ pub const FunctionEffects = struct {
                 for (contract.outcomes) |outcome| {
                     if (outcome.input_index != null or outcome.input_dereference) return error.UnsupportedVirtual;
                     inline for (@typeInfo(@TypeOf(outcome)).@"struct".fields) |field| {
-                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "execution_transfers")) {
+                        if (comptime @typeInfo(field.type) == .pointer and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions")) {
                             if (@field(outcome, field.name).len != 0) return error.UnsupportedVirtual;
                         }
                     }
@@ -5940,6 +5980,10 @@ pub const FunctionEffects = struct {
                     for (outcome.execution_transfers) |transfer| {
                         if (transfer.input_index >= inputs.len or transfer.output_index != outcome.output_index) return error.InvalidInterface;
                         try publication.proveExecutionTransfer(allocator, selected, inputs[transfer.input_index], active);
+                    }
+                    for (outcome.completed_executions) |index| {
+                        if (index >= inputs.len) return error.InvalidInterface;
+                        try publication.proveExecutionCompletion(allocator, inputs[index], active);
                     }
                     try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
                 }
