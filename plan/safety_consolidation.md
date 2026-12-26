@@ -42,10 +42,12 @@ refusal, submission and release by destructor. An opaque member still
 needs its full lifecycle checked.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend
-worker and `--run-positives` executed 28 programs and rejected 39 at the
-intended use. Fourteen positives and five negatives stopped at
-unsupported semantics across 86 controls. The two added controls cover
-erased transfer. In 471X the destruction edge checks for
+worker and `--run-positives` executed 29 programs and rejected 40 at the
+intended use across 88 controls. Fourteen positives and five negatives
+stopped at unsupported semantics. Separately, 477 executed and 478X
+failed at the aliased destructor under the same harness. Both combine
+tracked initialization, erased transfer and a loan of a stored reference.
+Custody stays with the sender. In 471X the destruction edge checks for
 an outstanding receipt after composing the destructor. This check
 survives a wrapper and a later abort, and disappears on a moved leaf.
 472X rejects the end of the borrowed storage while the witness is still
@@ -784,16 +786,16 @@ base as slot selection. A window retained across release must fail at
 preparation. The backend checks layout and bounds. A copied numeric
 token cannot prove provenance or exclusive preparation.
 
-An exact value-to-slot transfer with no retention domain uses the
-ordinary pointer store. Its source is evaluated after destination
-validation and before commit. Consuming a local initialization bit cannot
-retarget that pointer. A nested opaque selection consumption could erase
-a saved alias, so it remains unsupported during staged evaluation.
-The direct and wrapped scalar fixtures (106, 109–115) check execution,
-source consumption and primitive identity. The saved-destination tests
-compare ordinary and trusted writes, including stale targets.
-This covers exact scalar stores. Owners in opaque collections still need
-the retention domain below.
+An exact value-to-slot transfer with no retention domain composes the
+primitive's ordinary store. Capture the arguments before entering it.
+Check the destination at commit. A planned replacement has already
+evaluated its initializer before the old destructor runs. Never schedule
+that initializer again. The direct and wrapped scalar fixtures (106,
+109–115) check execution, source consumption and primitive identity.
+The [owner fixture](../tests/feature_tests/ownership/429_tracked_slot_transfer/main.rg)
+also checks automatic cleanup of the remainder in both backends.
+Nested opaque consumption and anonymous owners need the retention
+domain below.
 
 The typed collection paths in DynamicArray, RingBuffer and HashMap
 select through `_trusted_uninit_select` in MaybeUninit. Keep occupancy

@@ -582,9 +582,9 @@ pub const FunctionEffects = struct {
             const node = self.graph.node(field.value);
             const operand = node.content;
             // Parameter substitution needs an actual carrier for a newly
-            // constructed owner. Nested fields build into that same carrier.
+            // constructed value. All captured fields share this evaluation.
             if (operand == .struct_value_literal or operand == .choice_literal)
-                return value_shape.transport(self.graph, node.ty orelse return error.UnsupportedBody).movesOwner();
+                return value_shape.transport(self.graph, node.ty orelse return error.UnsupportedBody).carriesState();
             const invocation = self.graph.node(call).content;
             if (invocation != .function_call) return false;
             const callee = invocation.function_call.callee;

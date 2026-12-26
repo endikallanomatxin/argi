@@ -16,6 +16,13 @@ nominal type using local and concurrent providers. Track changes after
 replacement, alias reassignment and joins. The compiler must not infer the
 capability from a library field number, type name or raw address.
 
+The [two-owner control](../tests/feature_tests/concurrency/477_owner_capture_loan/main.rg)
+passes a stored reference in an ordinary argument record. Both owners
+stay with the sender. Destroying the other owner during execution works
+with independent captures and [fails on an alias](../tests/feature_tests/concurrency/478X_owner_capture_alias/main.rg).
+This tests loan scope across storage and erasure. Ownership handoff needs
+the additional acceptance transition below.
+
 ## Native input handoff
 
 The current task adapter copies its input bytes before attempting to start the
