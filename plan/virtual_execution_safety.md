@@ -45,17 +45,17 @@ its exact captured capability.
 
 ## Erasure at an execution boundary
 
-Checking a provider's body can discover calls its clients never execute.
-Keep the obligation to cover all candidate implementations on the actual
-dispatch in the effect graph. It composes like a module access requirement.
-A caller can eliminate it by proving an edge unreachable. An abort after
-dispatch still requires the proof. Constructing a handle still checks its
-implementation against the declared contract.
+The [proposed refinement rule](resource_authority.md#composition-and-erasure)
+separates provider conformance from caller authorization. Verify each
+construction against its declared interface. At the dispatch compose
+that interface with the saved receiver, its actual mapped domains and
+the current restrictions. A caller can eliminate an unreachable dispatch.
+An abort after dispatch still requires the access proof.
 
-At execution entry, check every remaining demand against the candidates in
-that unit. A missing candidate or a hidden requirement that erasure cannot
-transport is a failure. In particular, proving one receiver's authority
-does not authorize an arbitrary reference hidden in another receiver.
+The current candidate checks must stay until conformance covers all
+construction and import paths. Then remove the dependence on the set of
+candidates in the calling unit. Neither a unique descriptor nor proof
+about one receiver can authorize a different receiver's hidden references.
 
 ## Implementation map and confirmed gaps
 

@@ -1,13 +1,16 @@
 # Sparse compositional effect graph
 
-A summary denotes a pair (R, V). R relates entry states to normal exit
-states. V relates entry states to reachable safety violations. In execution
-order, composition gives R₁ ; R₂ and V₁ ∪ (R₁ ; V₂). Identity has the
-diagonal normal relation and an empty violation relation. Choice joins each
-relation separately, with branch guards carried in the state when needed to
-retain correlations. Divergence and ordinary abort have no normal exit, but a
-violation that precedes either must still be represented. This is a specification
-for the graph, independent of how any node is encoded.
+Use the [architecture proposal](resource_authority.md) for what must
+be proved, and this note for representation and proof obligations.
+The existing graph is the active implementation. The finite cyclic
+interface below is a design under review.
+
+A graph has to represent [three observable relations](resource_authority.md#what-a-function-must-publish).
+The usual pair of normal transitions and reachable violations suffices
+for some clients. An access contract can also distinguish a temporary
+write from no write at all. Preserve relevant prefix accesses, even
+on divergence and even if later stores restore the entry value. They
+can share the nodes used to check access at each reaching version.
 
 ## Production path
 
@@ -105,9 +108,10 @@ the access mode but cannot discharge an empty footprint.
 For an erased receiver, first read the handle slot, then validate the
 saved observation and apply the same bound as at a resolved call.
 The pointer to the handle is readonly even for a concurrent receiver.
-Only the receiver can change layout. Its permission must match. A reached
-erased call checks each candidate against the public method. Construction
-and dispatch use the same proof of preservation, disposition and results.
+Only the receiver can change layout. Its permission must match. The
+current erased path can check candidates again at dispatch. The
+[target proof](virtual_execution_safety.md#erasure-at-an-execution-boundary)
+requires conformance on all construction paths before those scans can go.
 An erased method cannot keep a hidden backing or generation obligation
 that the caller never checks.
 
@@ -172,29 +176,13 @@ like other authority inputs. A fixed grant cannot model a change of
 execution, and a module binding ID cannot persist across graph rebuilds
 without rebinding.
 
-## Architectural decision: what survives a boundary
+## What survives a boundary
 
-Design target, December 2026. Keep the reduced DAG. Change the unit of
-reasoning from matching input and output slots to **what the continuation
-can still observe or owes**. Two summaries are interchangeable only if
-every admissible substitution and continuation sees the same normal
-behavior and reachable violations. For a conservative approximation allow
-more possible behavior, never stronger guarantees. Include the context
-checking a declared access bound among those continuations.
-
-A boundary hides names in three different ways.
-
-* A call hides local storage. Substitute the actual observations and keep
-  reachable private identities existentially bound in the result. A local
-  name disappearing does not end a resource moved into a result.
-* Erasure hides a representation. The implementation must be safe under
-  the public preconditions and all its possible outcomes must satisfy
-  the public effect. Caller obligations follow the public effect even
-  when only one implementation is reachable today.
-* A cycle hides how many times a transfer occurred. Its invariant must
-  cover every entry and successor including the residual obligations.
-  Equality of two particular DAGs is useful for reuse, insufficient as
-  a termination argument.
+Use the [transition kernel](resource_authority.md#the-transition-kernel)
+for the semantic roles and the [publication rule](resource_authority.md#what-a-function-must-publish)
+for equivalence. A call hides locals, erasure hides representation and a
+cycle hides the number of visits. In all three, quantify over admissible
+substitutions, including aliases and active restrictions in the caller.
 
 ### One example across boundaries
 
@@ -220,88 +208,23 @@ decision in the graph. The table describes denotations, not new node kinds.
 | Completion and discard | Matching completion restores its grant, result moves to caller or cleanup | No completion leaves the grant outstanding | Restored access cannot renew p or discharge the result |
 | Host or persistent invocation | Imported assumptions and surviving values enter explicitly | Rollback preserves the previous committed state | No implicit empty world or reuse of retired identities |
 
-### Reduction and abstraction obligations
+### Applying the kernel
 
-1. **Resolve** a place or snapshot once at evaluation time. Project its
-   typed leaves on demand. Keep identity, current version, saved version,
-   and permissions separate. The same operation must accept a parameter,
-   a field and a selected member after resolution.
-2. **Transfer** a guarded bundle of obligations and captured observations.
-   For each concrete outstanding linear obligation, exactly one responsible
-   carrier remains on every normal path until discharge. A carrier can be
-   a value, a hidden domain or a pending execution. Aliases of the carrier
-   do not count as additional owners. Borrowing changes access independently.
-3. **Hide** only what the continuation cannot distinguish. Keep named
-   identities exact while external aliases, pending completion or cleanup
-   can select them. For anonymous populations, investigate splitting one
-   witnessed member from a residual population and folding it back after
-   use. The witness is fresh as a name only. The member inherits its old
-   dependencies and cannot alias a simultaneously outstanding extraction
-   of the same linear token. If membership, exclusion or residual cleanup
-   cannot be justified, reject the operation. A local occupancy promise
-   supplies none of those proofs by itself.
-4. **Reduce** with the whole interface in scope. Reading through p then
-   returning unchanged and doing nothing have identical final storage.
-   A suspended grant or a no-access contract distinguishes them. Keep
-   the access requirement at the version where it occurred until checked
-   against all relevant bounds. A later completion cannot justify it.
-   Preserve diagnostic provenance separately from the semantic key.
-5. **Close** loops and recursive calls over the same projected interface.
-   Bound the set of named witnesses, projection paths and guard predicates
-   before claiming finiteness. Repeated extraction with escaping aliases
-   challenges all three bounds. A finite set of allocation sites alone
-   cannot solve it. If folding discards a distinction, justify inclusion
-   of both continuations above, including errors before divergence.
-
-### Interface for the next implementation
-
-Keep the DAG and the typed paths. Replace the distinction between
-"owner operand", "reference operand" and "storage operand" at the point
-where the semantic graph has finished evaluating an expression. The
-following are semantic roles. They need no parallel heap or syntax tree.
-
-* A **place** selects a typed footprint in a live backing. The selection
-  can be conditional. Its identity is stable across writes. Read current
-  facts through the reaching memory version at each use.
-* A **value** is a snapshot of guarded structural leaves. A leaf can hold
-  an observation, an active tag or a linear token. A by-value parameter
-  starts with that snapshot in its own place. A temporary holding a token
-  is responsible for it even before assignment.
-* An **observation** freezes a selection and the versions it depends on.
-  A saved target can still be identified after its generation ends.
-  Dereferencing checks the saved dependencies against current versions
-  and demands the relevant grant. Copying preserves the saved versions.
-* A **resource** is identified by its token independently of the place
-  carrying it. Its destruction may use observations in the same value.
-  An acquisition receipt, a disposal obligation and a completion receipt
-  have different discharge rules. None implies a grant by itself.
-
-Resolve each expression once in language order. Return a selected place
-or a captured value and emit traversal checks immediately. A field projection
-on a place refines its footprint. The same projection on a value selects
-leaves without reloading memory. Dereference consumes a captured observation
-to select a place. A load through that place reads current contents.
-For example, evaluating the destination of a replacement before the RHS
-freezes its address. If the RHS retargets the pointer, commit still uses
-the captured address. If the RHS ends its backing, commit must fail.
-A test that only retargets the pointer cannot establish the second rule.
-
-Use three independent questions for every transfer.
-
-1. Which versions must be live and accessible at this step? Check them
-   before changing the affected facts. Account for overlap after binding.
-2. Which guarded leaves move or copy? A move changes the carrier of each
-   active token exactly once. Preserve all captures under the same guard.
-   A failed action retains its actual prefix, including any earlier moves.
-3. Which facts change at the source and destination? End the displaced
-   generation when required. Reuse the selected destructor effect and
-   emit cleanup activation changes for the same places and guards.
-   No backend may reconstruct this selection from the original expression.
+At the last point where the semantic graph evaluates an operand, produce
+one selected place or captured value. Present an ordinary call, a selected
+destructor, a verified contract and a primitive with those same operands.
+Use the [same four operations](resource_authority.md#four-operations-on-resolved-operands).
+A temporary carries its obligations even before assignment. Keep the
+evaluation order and diagnostic provenance independently of the semantic
+keys. Preserve the checked cleanup targets under exactly the guards that
+commit the transfer. Neither backend may reconstruct those targets from
+the source expression.
 
 ### Projection laws and refutation cases
 
 For a boundary B, compare the entry and exit relation projected to B,
-plus all reachable failures. Keep a private name if a surviving term can
+plus all reachable failures and relevant accesses, including on paths
+without a return. Keep a private name if a surviving term can
 distinguish its identity. Before hiding a linear carrier prove discharge
 or a transfer to a visible carrier, including a domain or pending task.
 A lost proof blocks publication. Existential hiding alone cannot prove
@@ -309,7 +232,7 @@ conservation. The following laws constrain different operations.
 
 | Boundary | Required comparison | Counterexample to a weaker rule |
 | --- | --- | --- |
-| Call | Inlining and binding the summary agree on observable effects and violations | Two formals become aliases after the first write was eliminated |
+| Call | An exact summary agrees with inlining. An abstract summary covers the inlined outcomes, accesses and violations | Two formals become aliases after the first write was eliminated |
 | Virtual | Each implementation under public preconditions refines permitted outcomes, accesses and obligations | A temporary write restores the original value but violates a read-only bound |
 | Opaque storage | Selecting an owned member leaves a disjoint residual responsibility with the remaining captures | Extract twice under one occupancy promise, or destroy the remainder through the extracted member's loan |
 | Execution | Split grants at submission and rejoin only the matching outstanding grant on completion | An unrelated completion restores access, or a valid completion revives destroyed contents |
@@ -509,8 +432,8 @@ failure or divergence. A discarded return value cannot erase an obligation.
 3. Preserve ordered checks and control guards. Intern the full diagnostic
    site before closure. Equal sites can still have different predicates.
    A missing target may remove an output, never a reachable violation.
-4. Publish only dependencies reachable from observable results, mutations
-   and checks. Require disposition of private linear resources before
+4. Publish only dependencies reachable from observable results, mutations,
+   access bounds and checks. Require disposition of private linear resources before
    projecting them away. Compact surviving nodes and diagnostic sites.
 
 A rewrite must remain valid under every permitted later substitution.
@@ -593,12 +516,6 @@ zero/one/many counter was removed because it had no language producer
 and could neither identify a selected element nor prove a traversal.
 Pending recursive inference is rejected.
 
-For a reusable loop summary require **Id ⊔ (I ; B) ⊑ I** at the header
-for every admissible entry and backedge B. Keep exit effects separate.
-Compare normal behavior and reachable failures. Solve recursive call
-groups over symbolic function interfaces with the same inclusion rule.
-A result for one concrete entry cannot certify the published transformer.
-
 **A closed fragment in use.** A pure lifetime restriction retains a
 distinguished referent and a conjunction of obligations on pairs of
 storage and observed generation. At the two output ports reduce repeated
@@ -620,37 +537,240 @@ events. The lifetime support tests check closure by reapplication,
 independent backing and version failures, and use versus discard of a
 loop-local observation.
 
-**Candidate abstraction, still unproved.** Keep the acyclic transformer
-exact. At a loop header or recursive interface keep names only for roles
-with a fixed source in the program, including surviving observations,
-active payload paths, caller ports and individually accessible tokens.
-Keep equality and generation comparisons between those roles. Never keep
-an unbounded path of nested predicates or one name per visit. If an
-escaping dependency has no bounded role or admissible aggregate, reject
-the unsupported cycle before trying to enumerate its histories.
+### Proposed finite interface
 
-For each retained domain, consider a finite set of possible guarded
-member shapes with their captured roles and a residual disposal obligation.
-Selection splits off a single value under the library's membership
-premise. Each possible choice must leave a sound remainder under the
-same guard. On an uncertain selection, retain possible dependencies
-on both sides. A may-set supplies no proof of availability, equality,
-permission or absence of debts. Keep any already distinguished token
-linear across the split. Reject extraction if neither a named token
-nor a verified transfer out of an aggregate can supply that obligation.
-An empty promise alone cannot settle it.
+Use this as the technical argument behind the
+[design for cycles](resource_authority.md#finite-interfaces-for-loops-and-recursion).
+Here `N`, `B` and `A` denote returns, violations and accesses. For the
+[population rule](resource_authority.md#a-population-of-live-values)
+the inductive object is the owner's residual domain of actual members.
+No arithmetic characterization of its physical keys enters the analysis.
 
-Use inclusion of possible valuations of this fixed vocabulary as the
-specification. Add possible observations and failures, intersect guaranteed
-permissions and preserve correlations needed for linearity. Compare
-modulo renaming of private roles. Finite support only implies termination
-with monotone transfer and a finite predicate vocabulary. Prove coverage
-of each concrete step, including both choices of an alias, before using
-an abstraction. Reapply the ordinary edges to the proposed invariant,
-including the invocation and continuation of every recursive call in the
-group. Check inclusion of both normal transitions and failures, including
-failures in prefixes without exits. A failed check means the candidate
-cannot be published. Do not implement a separate loop interpreter.
+#### Fix the vocabulary before iterating
+
+Assume a finite specialized program. Unbounded compile-time specialization
+requires a separate diagnostic. Choose roles for entry, current and exit
+values, live observations, selected positions, outstanding obligations,
+domain owners, actors and relevant environment queries. Use structural
+paths demanded in the finite body, signature and mapped contracts. A
+recursive call binds formal roles. It cannot append its paths to the
+dictionary on each visit.
+
+* Retain tag, occupancy, mode, phase, equality, overlap, freshness relative
+  to entry, saved versus current generation, possible dependency,
+  containment, grant and carrier facts over those roles. Include access
+  classes, outward effects and failure sites. A diagnostic path can be
+  reconstructed from a witness. Stacks of call sites cannot be facts.
+* Keep a designated current resource or old observation while a role
+  identifies it. Fold other live instances only under an inductive owner
+  with a member schema and outstanding responsibility. A repeated site
+  supplies no positive evidence of equality, liveness or vacancy.
+  Treat nested containers by their closed interface. No implicit unrolling
+  of `next.next...` or creation of another role per iteration.
+* Unknown targets must cover all possible interference. An escaping
+  dependency can become less precise. An escaping obligation without a
+  responsible role, folded domain or checked disposition blocks publication.
+  For example, an unbounded chain of independent pending receipts cannot
+  be hidden in a population of values.
+
+A finite set of roles does not bound a set expression such as the union
+of all earlier captures. For each observable root, keep whether a domain
+may retain it. On insertion include all possible external captures. On
+extraction keep that upper bound for the remainder until exhaustion is
+proved. Keep a conservative residual class for unnamed targets, including
+those that could alias a later argument. A proof about a named target
+requires excluding that class too. Apply this discipline to permissions,
+access footprints and possible release providers. Never carry a chain of
+unions or exclusions through a cut. A narrower claim requires a checked
+domain invariant.
+
+#### Checking every owner without numbering them
+
+Use an arbitrary obligation `d` in the induction argument. If its route
+has to be represented, use one universally quantified role over the same
+effects, with finite cases for unissued, held under a named carrier or
+domain, in transfer and settled. Start with any existing obligation,
+including one inside a population, or distinguish an issuance at **any**
+future step. At a fresh producer an unissued designation can follow this
+issuance or wait. A settled designation never denotes the next issuance.
+
+For a split, if `d` is under the selected member its route follows that
+member with its captures. Otherwise it stays in the remainder. Both the
+membership decision and the value use the same guard. For a transfer
+without destruction the allowed routes for each original member are
+source remainder, in flight or destination. On exhaustion none can remain
+at source. For destruction the last step must actually invoke the checked
+disposition. Each concrete loss or duplication has some individual
+witness, so a proof for **every** designation suffices for this law
+provided each concrete step is represented for every possible designation.
+
+Check the unrestricted wiring before projecting it to a single carrier.
+Count the incident claims for this **same** identity under the same
+guard, after alias substitution. Two reads of a reference do not count
+as two transfers. Sending `d` to a result and a retained member at once
+does. A target collision or a duplicate settlement is a failure before
+any normalization to a well-formed state. A single-valued carrier field
+by construction could otherwise hide exactly the error being checked.
+
+When composing a call, keep the same designation across both sides. A
+callee can settle an incoming obligation or originate one internally.
+If the latter escapes, bind its role on return. An obligation left in the
+caller's frame remains there unless the callee can reach it. This requires
+a proof of non-interference, even for an obligation hidden in a domain.
+
+This is a proof obligation on the transfer rules, not a second simulation
+or a representative chosen by the allocator. Include occupancy separately
+even for elements with no cleanup. One designation cannot prove that a
+member exists, that two arbitrary members have distinct captures, or that
+no other reader remains. Those require an opening, relational evidence or
+a demand against the entire remaining frame. The idea builds on
+[distinguished cells](https://arxiv.org/abs/1509.09092) with the tracked
+entity changed from an index to a transferable obligation.
+
+#### A concrete candidate domain
+
+For each boundary freeze a finite set `L` of clauses `guard ⇒ literal`.
+Use guards from active structural choices, written contract conjunctions,
+outcome roles and relevant equality or phase decisions. Include both
+polarities where needed and `guard ⇒ false` for impossible cases. Keep
+the entry roles in the clauses. A row about the current state alone
+would specialize the result to one caller. Do not generate every possible
+conjunction or retain edge-local selectors as new guard names.
+
+A relation is described by the clauses proved for all its tuples.
+Concretization admits every well-formed tuple satisfying them. Use
+separate outcome labels for returns, possible accesses and bad prefixes
+in the same representation. Unreachable starts with all clauses, including
+an unguarded contradiction. Join keeps common guarantees. Losing a
+negative clause can admit an additional failure or access. Losing a
+positive clause cannot make a new authority available. Unknowns block
+a proof of safety. Never filter a bad step away by assuming its output
+already satisfies the invariant.
+
+For example, suppose a cut has an input population `D`, destination `E`
+and a scratch value. During a pure migration keep these claims.
+
+* If `d` belonged to an entry member of `D`, its current carrier lies
+  under exactly one of `D`, the scratch value or `E`. It has not been
+  settled. Its saved release capability still denotes the entry one.
+* At the header the scratch value is vacant. On normal exhaustion `D`
+  is empty. On an early exit do not infer either fact from the eventual
+  successful result.
+* A view can be used only with the same observed and current epoch,
+  live backing and appropriate authority. Changing the view epoch need
+  not change a member's independent release capability.
+
+Here membership in a fixed union of roles is one finite predicate. Its
+preservation follows by splitting the selected and residual routes and
+confirming the transfer for both. It does not require a set of runtime
+identities in the summary.
+
+For a concrete relation `X` and a set of retained clauses `C` the intended
+abstraction is
+
+```text
+alpha(X) = { l in L | every tuple of X satisfies l }
+gamma(C) = { t | t satisfies every clause in C }
+join(C1, C2) = C1 intersect C2
+```
+
+An implementation may retain fewer clauses than `alpha`. For each
+ordinary step `F`, require `F(gamma(C)) ⊆ gamma(step(C))`, including
+every bad prefix and every possible designation. No precondition invented
+inside a cycle can remove an entry. Treat a failed precondition as a
+possible violation for that entry. A verified contract may restrict its
+entry only if all invocations, including recursive ones, check it.
+
+At a cut, substitute the candidate as input constraints on the ordinary
+effect graph. Propagate known tags, equalities, disjointness and phase
+rules, frame untouched facts and check guarded conclusions on all
+applicable arms. Keep only justified implications. Forget an unproved
+clause. If a necessary transfer, frame or right becomes unverifiable,
+report unsupported or require a checkable stronger interface. This is a
+deliberately incomplete entailment procedure. For a fixed edge propagate
+facts over its finite acyclic terms and named roles. Use only constructor
+rules, exact substitutions, guarded facts and frame implications over
+that support. Process a derived fact once for each context and do not
+grow terms by recursively applying substitutions. Unsupported entailment
+loses the claim. It cannot grant an operation.
+
+With more proved clauses the represented relation is smaller. Each strict
+inflationary join loses at least one of the original clauses. Across a
+group with `b` clause positions there are at most `b` strict changes,
+provided transfer and projection terminate and the vocabulary stays
+fixed. This bounds abstract changes, not intermediate work. In particular
+it bounds preconditions as well as result terms, a distinction in
+[Yorsh, Yahav and Chandra, theorem 4.5](https://csaws.cs.technion.ac.il/~yahave/papers/popl08.pdf#page=11).
+
+#### Require a checked post-fixpoint
+
+Order effects by inclusion of represented possibilities for **all** entries
+and admissible frames. Use the [abstract interpretation](https://www.di.ens.fr/~cousot/AI/)
+principle of checking a sound enclosing relation. Validate again with
+the final candidate substituted at every back edge. Structural equality,
+a quiet worklist or a resource limit cannot replace these obligations.
+
+* **Loop.** Let `H` take any loop entry to its possible header visits.
+  Require `Id ⊔ (H then Back) ⊑ H`. `Back` re-evaluates the condition,
+  takes its true arm, runs the body and includes fallthrough and
+  `continue` cleanup. Compose `H` separately with false, `break`,
+  return and error exits. Include checks and accesses on *every* prefix,
+  including a condition or body that never reaches another header or
+  exit. This catches a saved view that fails only on a later iteration.
+* **Recursion.** For a mutually recursive group infer all three relations
+  from bottom and require `Body_i(S) ⊑ S_i` simultaneously under each
+  declared precondition. Bind each recursive entry in a fresh frame,
+  check its prerequisites and compose the returning continuation including
+  cleanup. Retain the suspended caller's restrictions. A cycle that
+  reads before calling itself exposes a read even without a base case.
+  A read reachable only after an unconditionally non-returning call
+  need not occur. Adding a returning alternative changes that conclusion.
+* **Why the check works.** The entry case and preservation cover each
+  finite number of back edges by induction. Substitution for a recursive
+  call covers every finite returning derivation and every finite bad or
+  accessing prefix by the same reasoning. Infinite runs may have such
+  prefixes. No termination argument for the program follows.
+
+**Where the construction can fail.** It needs a sound local transfer for
+each operation, projection which overapproximates every represented
+world, checked responsibility routing and terminating implication checks.
+A finite dictionary alone proves none of these. In particular a clause
+about `d` cannot be proved by discarding the case where `d` was lost.
+
+#### Two discriminating derivations
+
+Take `read(p)` then replace through `q` in a loop. The condition may
+permit any number of visits. Start with a current observation `p`.
+The header relation includes zero visits. After a successful back edge
+it also includes a stale `p` when `p` and `q` observe the displaced
+incarnation and only the writing observation was renewed. The next
+read contributes a bad prefix under that relation. A break *after*
+the read cannot remove it. Bind the same summary to a proven disjoint
+pair. With no other invalidation, the frame preserves `current(p)`.
+The clause `disjoint(entry.p, entry.q) ⇒ current(p)` must survive to
+avoid rejecting both calls. Equality of symbolic names alone cannot do it.
+
+Now consider an arbitrary number of successful insertions and occasional
+failed reservations. At the header let `D` own all installed members,
+with no open position, and let every member carry its release operation
+and live captures required by its schema. A designated original obligation
+stays under `D` through a successful growth, including when its old physical
+range is retired. A fresh insertion may bring in the designated obligation
+for the first time. An unsuccessful reservation leaves that iteration's
+uninstalled value with its actual cleanup carrier. Only the success arm
+that changes shape invalidates a current view. An earlier invalidation
+survives a later failure. These facts are relations between entry and
+current roles. No append count appears in the invariant.
+
+A clause saying merely that the new domain contains *some* owner also
+holds after a faulty migration that duplicates the first owner and loses
+the second. It is insufficient. Opening the source has to split the
+actual identity, and a return claiming a completed migration must route
+every designation from the original population to the destination with
+the required captures. If the projection cannot express this, the proof
+fails even when the result graph is well typed.
+
+### Limits of the current reductions
 
 Only an exact singleton permits a strong update. Otherwise cover all
 consistent targets. Observing an older member requires independent

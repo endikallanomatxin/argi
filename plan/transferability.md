@@ -40,6 +40,14 @@ failure that would reactivate sender cleanup. The receipt retains execution
 loans until completion. Its lifetime and the actual result's transfer evidence
 are separate from ownership of the request input.
 
+In particular, an error from `submit` can follow acceptance and completion.
+The [example provider](examples/worker_owned_result/main.rg) can run the
+request inline, close its receipt and then report failure. The
+[execution rule](resource_authority.md#execution-and-publication) requires
+the disposition of an accepted result in that case. No pending execution
+remains, but the submitting scope cannot clean the input a second time.
+Keep that path separate from refusal before start.
+
 The worker's cleanup can end structural subobjects of its owned input.
 Following a stored reference crosses the boundary of that backing and
 still requires preservation of any external loan. Compare an exclusive
