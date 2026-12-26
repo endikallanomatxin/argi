@@ -4714,6 +4714,72 @@ test "production compositional safety preserves preparation order for owner repl
     });
 }
 
+test "compositional moves vacate plain subtrees and leave siblings independent" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Pair := (.first: Int32, .second: Int32)
+        \\identity := (.number: Int32) -> (.result: Int32) { result = number }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    value :: Pair = (.first = 21, .second = 2)
+        \\
+    ;
+    const take = "    a ::= identity(~value.first)\n";
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "reinitialize_moved_field",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ take ++
+            \\    value.first = a
+            \\    b ::= identity(~value.second)
+            \\    status_code = value.first * b
+            \\}
+        }},
+    }, .{}));
+    const empty = "cannot move a value from an empty slot";
+    inline for (.{
+        .{ take, "b ::= identity(~value.first)", empty, "first)\n}" },
+        .{ take, "b ::= identity(value.first)", "cannot read an uninitialized value", "first)\n}" },
+        .{ take, "rest ::= ~value", empty, "~value\n}" },
+        .{ "    all ::= ~value\n", "a ::= identity(~value.first)", empty, "first)\n}" },
+    }, 0..) |case, i| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("vacant_field_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ case[0] ++ "    " ++ case[1] ++ "\n}" }},
+            .diagnostic = .{ .message = case[2], .marker = case[3] },
+        });
+    }
+}
+
+test "compositional match consumes a plain binding independently of its discriminant" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Maybe := (..some Int32, ..none)
+        \\take := (.choice: Maybe) -> (.result: Int32) {
+        \\    match choice { ..some ~first { result = ~first } ..none { result = 0 } }
+        \\
+    ;
+    const suffix =
+        \\}
+        \\main := () -> (.status_code: Int32) { status_code = take(.choice = ..some 42) }
+    ;
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "plain_choice_move",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ suffix }},
+    }, .{}));
+    inline for (.{
+        .{ "match choice { ..some ~again {} ..none {} }", "choice { ..some ~again" },
+        .{ "if is(choice, ..some) { abort }", "choice, ..some)" },
+        .{ "copy ::= choice", "choice\n}" },
+        .{ "item ::= choice..some", "choice..some" },
+    }, 0..) |use, i| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("vacant_choice_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "    " ++ use[0] ++ "\n" ++ suffix }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = use[1] },
+        });
+    }
+}
+
 test "compositional foreign record results carry initialization without forging provenance" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

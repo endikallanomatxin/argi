@@ -1648,8 +1648,10 @@ const Context = struct {
                 );
                 try self.captureBindingCleanup(case_node, id);
                 payload_binding = id;
-                const name = self.graph.semantic.bindings.items[@intFromEnum(id)].name;
-                try self.bindings.append(.{ .name = name, .id = id, .ty = null });
+                if (!std.mem.eql(u8, text, "_")) {
+                    const name = self.graph.semantic.bindings.items[@intFromEnum(id)].name;
+                    try self.bindings.append(.{ .name = name, .id = id, .ty = null });
+                }
             }
             const body = try self.lowerBlock(case.body);
             self.popScope();

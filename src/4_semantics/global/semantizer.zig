@@ -1570,7 +1570,6 @@ fn diagnoseInvalidMatchPayloadCopies(
         const binding_id = case.payload_binding orelse continue;
         if (reachable) |set| if (!set.containsBinding(binding_id)) continue;
         const binding = graph.binding(binding_id);
-        if (std.mem.eql(u8, graph.text(binding.name), "_")) continue;
         if (graph.isTypeUnresolved(binding.ty) or try ownership.canImplicitlyCopy(binding.ty)) continue;
         try reportDeniedCopy(allocator, graph, diagnostics, binding.source, binding.ty);
         return true;

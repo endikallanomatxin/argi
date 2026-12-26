@@ -4024,7 +4024,7 @@ pub const Resolver = struct {
                     const payload = variant.variant.payload_type orelse return error.ParameterizedMatchPayloadOnPayloadlessVariant;
                     const binding = try self.instantiateBinding(local_binding);
                     try self.resolver.graph.resolveBindingType(self.resolver.allocator, binding, try self.matchBindingType(payload, case.mode));
-                    break :blk binding;
+                    break :blk self.resolver.graph.boundPayload(binding, case.mode);
                 } else null;
                 const body = try self.instantiateBlock(case.body);
                 const tag: global_sg.GlobalNodeId = @enumFromInt(@as(u32, @intCast(self.resolver.graph.nodes.items.len)));

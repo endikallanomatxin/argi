@@ -1272,6 +1272,14 @@ pub const GlobalSemanticGraph = struct {
         return self.bindings.items[@intFromEnum(id)];
     }
 
+    /// The parser records an explicit wildcard so the resolver can check
+    /// that the variant has a payload. Once resolved, ignoring that payload
+    /// neither copies it nor creates storage in the arm. An explicit move
+    /// still creates a lexical owner, even when it has no uses.
+    pub fn boundPayload(self: *const GlobalSemanticGraph, id: GlobalBindingId, mode: primitives.MatchCaseMode) ?GlobalBindingId {
+        return if (mode == .value and std.mem.eql(u8, self.text(self.binding(id).name), "_")) null else id;
+    }
+
     /// Root bindings have module storage, which outlives function calls.
     /// Codegen predeclares the same roots as LLVM globals.
     pub fn isModuleBinding(self: *const GlobalSemanticGraph, id: GlobalBindingId) bool {

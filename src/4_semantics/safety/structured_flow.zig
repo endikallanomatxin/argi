@@ -233,7 +233,8 @@ const Builder = struct {
     fn sequenceOperands(self: *Builder, demands: anytype, root: graph.GlobalNodeId, consumer: usize, tail: usize, use: Use) anyerror!usize {
         const sem = self.semantic;
         const node = sem.node(root).content;
-        const producer = sem.node(callProjection(sem, root).site).content;
+        const site = callProjection(sem, root).site;
+        const producer = sem.node(site).content;
         const callee = if (producer == .function_call and producer.function_call.callee_value == null and
             sem.function(producer.function_call.callee).safety_primitive == .none) producer.function_call.callee else null;
         const call = callee != null or producer == .virtual_call;
@@ -267,7 +268,7 @@ const Builder = struct {
             const input = sem.node(arguments).content;
             if (input != .struct_value_literal) return next;
             const fields = input.struct_value_literal.fields;
-            return self.ordered(demands, sem.value_fields.items[fields.start..][0..fields.len], target, next, callee);
+            return self.ordered(demands, sem.value_fields.items[fields.start..][0..fields.len], target, next, if (call) site else null);
         }
         return switch (node) {
             .dereference => |load| self.sequenceOperands(demands, load.pointer, target, next, if (place) .save else .operand),
@@ -287,14 +288,14 @@ const Builder = struct {
         };
     }
 
-    fn ordered(self: *Builder, demands: anytype, operands: anytype, consumer: usize, next: usize, callee: ?graph.GlobalFunctionId) !usize {
+    fn ordered(self: *Builder, demands: anytype, operands: anytype, consumer: usize, next: usize, call: ?graph.GlobalNodeId) !usize {
         var start = next;
         var i = operands.len;
         while (i != 0) {
             i -= 1;
             const operand = operands[i];
             const named = @TypeOf(operand) == graph.ValueField;
-            const capture = start != next or (named and @TypeOf(demands) != void and callee != null and try demands.captureArgument(callee.?, operand));
+            const capture = start != next or (named and @TypeOf(demands) != void and call != null and try demands.captureArgument(call.?, operand));
             start = try self.sequenceOperands(demands, if (named) operand.value else operand, consumer, start, if (capture) .save else .operand);
         }
         return start;
