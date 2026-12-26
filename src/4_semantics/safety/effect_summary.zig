@@ -1839,6 +1839,14 @@ pub const EffectSummary = struct {
                     const retire = instruction.operation == .retire_storage;
                     const region = if (retire) instruction.operation.retire_storage else instruction.operation.end_storage_lifetime.region;
                     const scope = !retire and instruction.operation.end_storage_lifetime.cause == .scope;
+                    // A later synchronization cannot make an earlier
+                    // end of storage safe, even on a path that diverges.
+                    for (Property.Kind.suspensions) |kind| {
+                        const loan = coordinates.get(.{ .region = region, .kind = kind }) orelse continue;
+                        const site = instruction.diagnostic orelse return error.InvalidProperty;
+                        if (!try builder.checkAvailable(allocator, loan, false, site))
+                            return builder.sealTerminal(allocator);
+                    }
                     if (scope) {
                         if (!Property.isLexicalRegion(region)) return error.InvalidProperty;
                     } else {
@@ -4768,7 +4776,7 @@ pub const EffectSummary = struct {
                 null
             else
                 error.OutstandingCustody,
-            .execution_receipt, .pending_execution => if (self.exitHasNoReceipt(port)) null else error.OutstandingExecution,
+            .execution_receipt, .pending_copy, .pending_execution => if (self.exitHasNoReceipt(port)) null else error.OutstandingExecution,
             .acquisition_receipt => if (self.exitHasNoReceipt(port)) null else error.OutstandingAcquisitionReceipt,
             else => null,
         };
@@ -11227,7 +11235,7 @@ test "compositional execution loan restores only the matching mode and receipt a
         const start = [_]I{
             .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
             .{ .operation = .{ .property = .{ .target = other, .action = .fresh } }, .diagnostic = denied },
-        } ++ try I.executionLoan(mode, 0, task, .lend, denied);
+        } ++ try I.executionLoan(mode, ports[2], task, .lend, denied);
         var begin: I.Cursor = .{ .remaining = &start };
         var lent = try EffectSummary.publishInstructions(a, &ports, &begin);
         defer lent.deinit(a);
@@ -11238,9 +11246,15 @@ test "compositional execution loan restores only the matching mode and receipt a
         try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try lent.executeChecked(a, &mapping, &input, &output, 1));
         try std.testing.expect(!output[3].boolean and output[4].boolean == (mode == .read));
         try std.testing.expectEqualDeep(output[0], output[2]);
+        const enter = try I.executionLoan(mode, ports[2], task, .enter_worker, denied);
+        var worker = try lent.thenAccessInstructions(a, &enter);
+        defer worker.deinit(a);
+        try std.testing.expect(try worker.executeChecked(a, &mapping, &input, &output, 1) == .normal);
+        try std.testing.expect(output[4].boolean);
+        try std.testing.expectEqual(mode == .exclusive, output[3].boolean);
         for (std.enums.values(I.LoanMode)) |restore_mode| {
             for ([_]Property{ task, other }, 0..) |token, index| {
-                const finish = try I.executionLoan(restore_mode, 0, token, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied }};
+                const finish = try I.executionLoan(restore_mode, ports[2], token, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied }};
                 var end: I.Cursor = .{ .remaining = &finish };
                 var restore = try EffectSummary.publishInstructions(a, &ports, &end);
                 defer restore.deinit(a);
@@ -11275,19 +11289,19 @@ test "compositional exclusive loan cannot escape a retired frame through its rec
         .{ .region = place, .kind = .authority }, .{ .region = place, .kind = .read_authority },
     };
     const denied: DiagnosticId = @enumFromInt(0);
-    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, place, .{ .region = 0, .kind = .acquisition_receipt }, .restore, denied));
+    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, ports[1], .{ .region = 0, .kind = .acquisition_receipt }, .restore, denied));
     const start = [_]I{
         .{ .operation = .{ .property = .{ .target = ports[1], .action = .clear_receipt } } },
         .{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = true } } } },
         .{ .operation = .{ .property = .{ .target = ports[3], .action = .{ .set = true } } } },
-    } ++ try I.executionLoan(.exclusive, place, task, .lend, denied);
+    } ++ try I.executionLoan(.exclusive, ports[1], task, .lend, denied);
     var flow: EffectSummary.Closure = .{};
     defer flow.deinit(a);
     try flow.effects.ensureUnusedCapacity(a, 1);
     var begin: I.Cursor = .{ .remaining = &start };
     flow.effects.appendAssumeCapacity(try EffectSummary.publishInstructions(a, &ports, &begin));
     try std.testing.expectError(error.OutstandingExecution, flow.projectBoundary(a, ports[0..1], 1, &.{}));
-    const end = try I.executionLoan(.exclusive, place, task, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied }};
+    const end = try I.executionLoan(.exclusive, ports[1], task, .restore, denied) ++ [_]I{.{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied }};
     var finish: I.Cursor = .{ .remaining = &end };
     var complete = try EffectSummary.publishInstructions(a, &ports, &finish);
     defer complete.deinit(a);

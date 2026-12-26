@@ -118,6 +118,7 @@ probe "$t/concurrency/468X_execution_witness_repeat" '-- repeated' 'cannot move 
 probe "$t/concurrency/469_execution_witness_library"
 probe "$t/concurrency/470X_execution_witness_fields" 'trusted_execution_complete(.storage = next' 'execution requires a matching live witness and storage authority'
 probe "$t/concurrency/471X_execution_witness_unspent" 'holder :: Holder' 'implicitly dropping an execution witness leaves its loan outstanding[.] Complete it before destroying its owner'
+probe "$t/concurrency/472X_execution_storage_expiry" 'cell :: Int32' 'storage cannot expire while an execution still borrows it'
 # A standalone witness cannot certify a callback or an erased submission.
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/05_failed_submit"

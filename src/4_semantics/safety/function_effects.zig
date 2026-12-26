@@ -243,6 +243,7 @@ pub const FunctionEffects = struct {
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
         pub const output_vacancy_step = std.math.maxInt(u32) - 30;
         pub const output_required_step = std.math.maxInt(u32) - 31;
+        pub const execution_expiry_step = std.math.maxInt(u32) - 38;
         pub const execution_disposal_step = std.math.maxInt(u32) - 37;
         pub const execution_required_step = std.math.maxInt(u32) - 29;
         pub const receipt_required_step = std.math.maxInt(u32) - 18;
@@ -376,6 +377,7 @@ pub const FunctionEffects = struct {
     /// consuming the provisional receipt. These transitions require evidence
     /// from the adapter, never just the existence of a loan.
     pub fn packetLoans(
+        graph: *const Graph.GlobalSemanticGraph,
         allocator: std.mem.Allocator,
         operations: *std.ArrayList(effect_instruction.Instruction),
         inputs: []const Port,
@@ -386,18 +388,28 @@ pub const FunctionEffects = struct {
     ) !void {
         var source_found = false;
         for (inputs) |port| {
-            if (port.property.kind != .pending_execution) continue;
+            if (!port.property.kind.isSuspension()) continue;
             const source = port.property.region == source_region;
+            // A wrapper can reflect both kinds of suspension onto other
+            // possibly aliasing inputs. Select the actual loan only.
+            if (source != (port.property.kind == .pending_copy)) continue;
             if (source) {
                 if (source_found) return error.InvalidInterface;
                 source_found = true;
             }
             if ((event == .copied and !source) or (event == .captures and source)) continue;
+            const shape = value_shape.describe(graph, try Publisher.portType(graph, port));
+            if (shape != .reference) return error.InvalidInterface;
+            const mode: effect_instruction.Instruction.LoanMode = if (source or shape.reference.mutability != .read_write) .read else .exclusive;
             try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(
-                if (source) .read else .exclusive,
-                port.property.region,
+                mode,
+                port.property,
                 receipt,
-                if (event == .lend) .lend else .restore,
+                switch (event) {
+                    .lend => .lend,
+                    .captures => .enter_worker,
+                    .copied, .refused => .restore,
+                },
                 diagnostic,
             ));
         }
@@ -615,7 +627,10 @@ pub const FunctionEffects = struct {
                             .diagnostic = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step),
                         });
                     }
-                    const pending: Property = .{ .region = region, .kind = .pending_execution };
+                    const pending: Property = .{
+                        .region = region,
+                        .kind = if (packet and leaf.projections.len == 0) .pending_copy else .pending_execution,
+                    };
                     try ports.append(allocator, pending);
                     try boundary.append(allocator, .{ .binding = leaf.binding, .projections = leaf.projections, .property = pending });
                 }
@@ -626,9 +641,9 @@ pub const FunctionEffects = struct {
                     try appendValuePorts(graph, allocator, paths.allocator(), input[1], graph.binding(input[1]).ty, &next_region, &ports, &boundary, .input);
                     const receipt = findValuePort(boundary.items, input[1], &.{}, .execution_receipt) orelse return error.InvalidInterface;
                     if (packet) {
-                        try packetLoans(allocator, &operations, boundary.items[count..], 0, receipt.property, .refused, denied);
+                        try packetLoans(graph, allocator, &operations, boundary.items[count..], 0, receipt.property, .refused, denied);
                     } else {
-                        try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, 0, receipt.property, .restore, denied));
+                        try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[count].property, receipt.property, .restore, denied));
                         try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
                     }
                     const custody = findValuePort(boundary.items, input[1], &.{}, .value_custody) orelse return error.InvalidInterface;
@@ -649,7 +664,7 @@ pub const FunctionEffects = struct {
                         };
                         try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
                     }
-                    if (packet) try packetLoans(allocator, &operations, boundary.items[count..], 0, receipt.property, .lend, denied) else try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, 0, receipt.property, .lend, denied));
+                    if (packet) try packetLoans(graph, allocator, &operations, boundary.items[count..], 0, receipt.property, .lend, denied) else try operations.appendSlice(allocator, &try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[count].property, receipt.property, .lend, denied));
                 }
                 const inputs = try boundary.toOwnedSlice(allocator);
                 errdefer allocator.free(inputs);
@@ -828,7 +843,7 @@ pub const FunctionEffects = struct {
             };
             var uses: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Uses) = .empty;
             defer uses.deinit(allocator);
-            var loans = false;
+            var loans = std.EnumSet(Property.Kind).initEmpty();
             var receipt_nodes = body_nodes.keyIterator();
             while (receipt_nodes.next()) |site| {
                 const node = graph.node(site.*).content;
@@ -858,13 +873,10 @@ pub const FunctionEffects = struct {
                     }
                     if (demand != null and demand.? != index) continue;
                     const ty = graph.node(argument.value).ty orelse continue;
-                    if (demand == null and !loans and value_shape.containsObservation(graph, ty)) {
+                    if (demand == null and loans.count() != Property.Kind.suspensions.len and value_shape.containsObservation(graph, ty)) {
                         if (publication == null) publication = try self.discoverFlow(call.callee) orelse break;
                         for (publication.?.inputs) |formal| {
-                            if (formal.property.kind == .pending_execution) {
-                                loans = true;
-                                break;
-                            }
+                            if (formal.property.kind.isSuspension()) loans.insert(formal.property.kind);
                         }
                     }
                     // Only bare addresses need acquisition demand propagated
@@ -886,13 +898,16 @@ pub const FunctionEffects = struct {
             // may arrive via a moved value or a conditional selection. Give
             // each possible input region a coordinate and let the graph
             // select it together with its authority and generation.
-            if (loans) for (0..boundary.items.len) |i| {
-                const port = boundary.items[i];
-                if (port.property.kind != .generation) continue;
-                const pending: Property = .{ .region = port.property.region, .kind = .pending_execution };
-                try ports.append(allocator, pending);
-                try boundary.append(allocator, .{ .binding = port.binding, .projections = port.projections, .property = pending });
-            };
+            var loan_kinds = loans.iterator();
+            while (loan_kinds.next()) |kind| {
+                for (0..boundary.items.len) |i| {
+                    const port = boundary.items[i];
+                    if (port.property.kind != .generation) continue;
+                    const pending: Property = .{ .region = port.property.region, .kind = kind };
+                    try ports.append(allocator, pending);
+                    try boundary.append(allocator, .{ .binding = port.binding, .projections = port.projections, .property = pending });
+                }
+            }
             const input_count = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer locals.deinit(allocator);
@@ -1370,12 +1385,13 @@ pub const FunctionEffects = struct {
             defer allocator.free(edges);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
-            if (loans) {
+            loan_kinds = loans.iterator();
+            while (loan_kinds.next()) |kind| {
                 const end = ports.items.len;
                 for (input_count..end) |i| {
                     const port = ports.items[i];
                     if (port.kind == .generation and Property.isLexicalRegion(port.region))
-                        try ports.append(allocator, .{ .region = port.region, .kind = .pending_execution });
+                        try ports.append(allocator, .{ .region = port.region, .kind = kind });
                 }
             }
             var identity = try EffectSummary.publishIdentity(allocator, ports.items);
@@ -1652,7 +1668,10 @@ pub const FunctionEffects = struct {
                                     // Stored references retain their own generations beyond it.
                                     try reads.appendSlice(allocator, &startLexicalStorage(borrow.region, true));
                                     try reads.append(allocator, booleanWrite(.{ .region = borrow.region, .kind = .occupancy }, true));
-                                    try close_borrows.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = borrow.region, .cause = .scope } } });
+                                    try close_borrows.append(allocator, .{
+                                        .operation = .{ .end_storage_lifetime = .{ .region = borrow.region, .cause = .scope } },
+                                        .diagnostic = try recordDiagnostic(allocator, &sites, argument.value, DiagnosticSite.execution_expiry_step),
+                                    });
                                     continue;
                                 }
                                 try self.lowerArgument(allocator, graph, argument.value, input, boundary.items, &snapshots, &locals, ports.items, &sites, &reads);
@@ -2221,11 +2240,15 @@ pub const FunctionEffects = struct {
                                 const node = graph.node(site).content;
                                 if (node != .binding_declaration) continue;
                                 for (local_places) |place| {
-                                    if (place.binding == node.binding_declaration) try operations.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = place.property.region, .cause = .scope } } });
+                                    if (place.binding == node.binding_declaration) try operations.append(allocator, .{
+                                        .operation = .{ .end_storage_lifetime = .{ .region = place.property.region, .cause = .scope } },
+                                        .diagnostic = try recordDiagnostic(allocator, &sites, site, DiagnosticSite.execution_expiry_step),
+                                    });
                                 }
                                 const region = lexicalBindingRegion(&snapshots, node.binding_declaration) orelse continue;
                                 try operations.append(allocator, .{
                                     .operation = .{ .end_storage_lifetime = .{ .region = region, .cause = .scope } },
+                                    .diagnostic = try recordDiagnostic(allocator, &sites, site, DiagnosticSite.execution_expiry_step),
                                 });
                             }
                             if (operations.items.len == 0) break :blk identity.share();
@@ -2957,7 +2980,7 @@ pub const FunctionEffects = struct {
                             .operation = .{ .property = .{ .target = property, .action = .name_lexical_storage } },
                         });
                     },
-                    .pending_execution, .acquisition_receipt, .execution_receipt => try entry_operations.append(allocator, .{
+                    .pending_copy, .pending_execution, .acquisition_receipt, .execution_receipt => try entry_operations.append(allocator, .{
                         .operation = .{ .property = .{ .target = property, .action = .clear_receipt } },
                     }),
                     .custody => if (Property.isLexicalRegion(property.region))
@@ -3003,7 +3026,10 @@ pub const FunctionEffects = struct {
                 try appendAccessCheck(allocator, &sites, &post, null, DiagnosticSite.result_required_step, booleanCheck(region, .occupancy));
                 if (place.property.kind == .generation) {
                     try requireObservationAccess(allocator, .current(region), null, .address, &sites, &post);
-                    try post.append(allocator, .{ .operation = .{ .end_storage_lifetime = .{ .region = region, .cause = .scope } } });
+                    try post.append(allocator, .{
+                        .operation = .{ .end_storage_lifetime = .{ .region = region, .cause = .scope } },
+                        .diagnostic = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_expiry_step),
+                    });
                 }
             }
             // All positions in the partition are now known occupied. Plain
@@ -3258,7 +3284,7 @@ pub const FunctionEffects = struct {
                 } } });
             }
             const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
-            try packetLoans(scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .captures, mismatch);
+            try packetLoans(self.graph, scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .captures, mismatch);
             var entry = try prior.thenAccessInstructions(allocator, grants.items);
             defer entry.deinit(allocator);
             for (worker.effects.effects.items) |*alternative| {
@@ -3961,8 +3987,8 @@ pub const FunctionEffects = struct {
                 pub fn visit(self: *@This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
                     const leaf = value_shape.Value.fromType(self.graph, leaf_ty);
                     if (self.side == .lend) {
-                        // Only unconditional exclusive leaves have a restoration
-                        // rule. Plain subtrees need no individual coordinates.
+                        // A readonly view has no write grant to lend. Keep it
+                        // closed until suspension can preserve that absence.
                         if (shape == .reference) {
                             if (shape.reference.mutability != .read_write or !value_shape.isPlainExecutionStorage(self.graph, shape.reference.child))
                                 return error.UnsupportedExecution;

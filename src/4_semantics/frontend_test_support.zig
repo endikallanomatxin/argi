@@ -7417,7 +7417,7 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                                 mapping[i] = if (field and scenario == .alias) 1 else property.region;
                                 entry[i] = switch (property.kind) {
                                     .execution_receipt => .absent_receipt,
-                                    .pending_execution => if (scenario == (if (field) Scenario.pending else Scenario.packet_pending)) .{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } } else .absent_receipt,
+                                    .pending_execution, .pending_copy => if (scenario == (if (field) Scenario.pending else Scenario.packet_pending)) .{ .acquisition_receipt = .{ .invocation = 0, .name = 7 } } else .absent_receipt,
                                     .generation, .generation_snapshot => .{ .generation = .{ .invocation = 0, .name = if (scenario == .expired and field and property.kind == .generation_snapshot) 99 else mapping[i] } },
                                     .custody, .value_custody => .{ .custody = null },
                                     .value_occupied => .{ .boolean = false },
@@ -7439,7 +7439,11 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             var suspended: usize = 0;
                             for (flow.inputs, 0..) |port, i| {
                                 switch (port.property.kind) {
-                                    .pending_execution => {
+                                    .pending_execution, .pending_copy => {
+                                        if ((port.projections.len == 0) != (port.property.kind == .pending_copy)) {
+                                            try std.testing.expectEqualDeep(entry[i], exit[i]);
+                                            continue;
+                                        }
                                         try std.testing.expectEqualDeep(exit[receipt], exit[i]);
                                         suspended += 1;
                                     },
@@ -7456,7 +7460,7 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             const packet = flow.inputs[0].property.region;
                             const token = effect.ports[receipt];
                             const denied = @as(@import("safety/effect_instruction.zig").DiagnosticId, @enumFromInt(0));
-                            try FunctionEffects.packetLoans(alloc, &actions, flow.inputs, packet, token, .copied, denied);
+                            try FunctionEffects.packetLoans(graph, alloc, &actions, flow.inputs, packet, token, .copied, denied);
                             var copied = try effect.thenAccessInstructions(alloc, actions.items);
                             defer copied.deinit(alloc);
                             try std.testing.expect(try copied.executeChecked(alloc, mapping, entry, exit, 1) == .normal);
@@ -7475,14 +7479,14 @@ test "compositional worker lend carries an exclusive capture through a wrapper" 
                             try std.testing.expect(try repeated.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
                             actions.clearRetainingCapacity();
                             const capture = for (flow.inputs) |port| {
-                                if (port.property.kind == .pending_execution and port.projections.len != 0) break port.property.region;
+                                if (port.property.kind == .pending_execution and port.projections.len != 0) break port.property;
                             } else return error.MissingCapture;
-                            try FunctionEffects.packetLoans(alloc, &actions, flow.inputs, capture, token, .copied, denied);
+                            try FunctionEffects.packetLoans(graph, alloc, &actions, flow.inputs, capture.region, token, .copied, denied);
                             var swapped = try effect.thenAccessInstructions(alloc, actions.items);
                             defer swapped.deinit(alloc);
                             try std.testing.expect(try swapped.executeChecked(alloc, mapping, entry, exit, 1) == .failure);
                             actions.clearRetainingCapacity();
-                            try FunctionEffects.packetLoans(alloc, &actions, flow.inputs, packet, token, .refused, denied);
+                            try FunctionEffects.packetLoans(graph, alloc, &actions, flow.inputs, packet, token, .refused, denied);
                             var refused = try effect.thenAccessInstructions(alloc, actions.items);
                             defer refused.deinit(alloc);
                             try std.testing.expect(try refused.executeChecked(alloc, mapping, entry, exit, 1) == .normal);

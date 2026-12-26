@@ -41,11 +41,13 @@ capture used by its destructor. An opaque member or a submitted worker
 still cannot complete the same lifecycle.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend worker
-and `--run-positives` executes 20 programs and rejects 30 at the
+and `--run-positives` executes 20 programs and rejects 31 at the
 intended use. Eighteen positives and six negatives stop at unsupported
-semantics across 74 controls. In 471X the destruction edge checks for
+semantics across 75 controls. In 471X the destruction edge checks for
 an outstanding receipt after composing the destructor. This check
 survives a wrapper and a later abort, and disappears on a moved leaf.
+472X rejects the end of the borrowed storage while the witness is still
+held in the outer frame. A later abort cannot erase that violation.
 The shared mode is local to a place. Sharing suspends both ordinary
 grants and recovery requires that mode. Each transition renews the
 generation. A denied grant alone cannot justify recovery.
@@ -370,7 +372,12 @@ establish the following parts of the protocol independently.
    original during recovery. The private adapter must establish that
    nothing started. A provisional offer cannot hold a native handle. Native event authentication through erased submission remains
    open.
-   A pending place cannot be projected out of a retiring frame.
+   Suspension duration belongs to the loan, separate from the mode of
+   access and the identity of the worker. `pending_copy` and
+   `pending_execution` name the same receipt. Check both obligations
+   before ending a storage lifetime, including lexical expiry before
+   divergence. Readonly captures still need to suspend other writers
+   without acquiring a write grant through a readonly reference.
 2. **Bind.** The checker verifies the typed worker input and output,
    including unused inputs and same-width signedness substitutions.
    The receipt names the selected worker independently of its signature.
