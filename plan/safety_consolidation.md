@@ -83,6 +83,30 @@ diagnostic mismatch from an accepted negative.
 
 ### What to change next
 
+The December 26 review reproduced the 74 controls at `9dd16b2da` with
+one frontend worker. Twenty executed, 29 failed at the intended use and
+25 stopped too soon. The first changes above close the disposal gap and
+add a separate scope-expiry control. Keep the matrix split by outcome.
+An unsupported positive and an unsafe use rejected before its critical
+operation are both open.
+
+* Keep one reduced graph for calls, cleanup and callbacks. Its normal
+  outputs and ordered obligations are the evidence. The old visitor is
+  still reachable from internal tests, outside the production path.
+* Stop growing separate operand interpreters. A borrowed field needs
+  access to the enclosing place and an exact binding for any stored
+  obligation. Treating the borrow as an overwrite requires a vacant
+  field just when its current contents are needed.
+* Close the delivery boundary first. Use the same input-relative release
+  evidence to check a destructor, an outcome guarantee and the caller's
+  resumed access. Require both a real provider and a substitution control.
+  No compiler recognition of a provider, its field names or its strategy.
+* Next separate the first blocked straight-line transfers from repeated
+  storage. Sixteen controls stop at outcome, storage or library boundaries.
+  A reduced DAG and deduplication do not imply a finite cyclic domain.
+  Recursion still encounters a pending publication. Require inclusion of
+  normal and violating effects for one more step before claiming closure.
+
 Use the [two-owner example](sparse_effect_graph.md#one-example-across-boundaries).
 Move one of two owners with distinct captures through a boundary. Retire
 one capture. Ask **which destructor can fail, and who still owes the other
@@ -329,9 +353,7 @@ an earlier access, revive a generation or hide a loan at scope exit.
 The [provider controls](safety_repros/check.sh) cover threaded execution
 (01), rejection (05), premature access (06X), reuse (21X), forwarding
 (115), inline execution (144) and a custom implementation (147).
-The audit at `9dd16b2da` reproduced 20 executable controls, 29
-intended diagnostics and 25 blocked cases. All seven provider controls
-were blocked before checking the relevant outcome. After sealing the
+All seven provider controls were blocked at baseline. After sealing the
 request, 01, 05, 06X, 21X and 144 reach Virtual verification. 115 still
 needs shared captures and 147 stops at worker invocation. Keep them
 blocked until the positives run or the intended violation is diagnosed.
@@ -364,14 +386,10 @@ establish the following parts of the protocol independently.
    Composing the copy event with an inferred wrapper releases the source
    alone. Refusal restores all grants and consumes the provisional token.
    A repeated copy, a capture substituted for the packet and a refusal
-   after acceptance fail. The typed refusal operation consumes a
-   provisional receipt and restores the original packet and captures.
-   The real-core test passes a request through a provider that returns
-   the offer. Returning it alone leaves the sender suspended. A copy
-   of the packet with identical reference fields cannot replace the
-   original during recovery. The private adapter must establish that
-   nothing started. A provisional offer cannot hold a native handle. Native event authentication through erased submission remains
-   open.
+   after acceptance fail in the typed control. Actual refusal consumes
+   the sealed obligation during ordinary cleanup. The caller cannot
+   choose a different packet during recovery. A callback or layout
+   cannot be replaced after preparation.
    Suspension duration belongs to the loan, separate from the mode of
    access and the identity of the worker. `pending_copy` and
    `pending_execution` name the same receipt. Check both obligations
@@ -432,16 +450,26 @@ checks snapshot isolation and duplicate submission to a reserved output.
 Borrowed requests have no output reservation. Their single submission
 depends on linear consumption of the request.
 
-The next proof is the transition from that offer to an authenticated
-native receipt, or to refusal. Resolve grants using the receipt identity
-when the lender becomes visible under composition. Check repeated
-submission and a join for another task. Refusal must preserve
-the sender unless an earlier operation already transferred responsibility.
-Until this holds, keep the standalone worker entry blocked. Checking the
-worker's graph inside a rejected program supplies no end-to-end handoff
-evidence. The current pairwise checks cost quadratic space in the number
-of captures. Shared, conditional and indexed loans, output with custody
-and borrowed receipt mutation remain open.
+The native start moves the same static receipt to the returned owner
+after the synchronous copy. A zero handle goes through explicit close
+on the library's error path. This avoids inferring any execution fact
+from a numeric handle test. A release of a symbolic input remains an
+ordered graph root until substitution finds the lender. The reducer
+can then remove it and return only the matching grants. The frontend
+test exercises the installed definitions of `execute_inline`, rejection,
+two distinct outstanding executions and a write before synchronization.
+A temporary core harness executed the same worker through both native
+start modes, joined by ordinary destruction and checked the worker write.
+It bypassed Virtual dispatch. Require a public program as well.
+
+The next proof is a guarded, caller-independent contract. A carried
+obligation must occur on the declared result. Completion requires an
+authenticated release of the source, even if the implementation returned
+no receipt. Test substitution, a wrong outcome, and a provider dropping
+an accepted result before returning failure. Access bounds, captures
+and ownership remain independent obligations. Pairwise loan separation
+still has quadratic space cost. Keep conditional and indexed loans,
+owned worker payloads and shared capture modes open until covered.
 
 ### Conservation after substitution
 
