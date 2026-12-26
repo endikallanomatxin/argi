@@ -350,7 +350,7 @@ pub const FunctionEffects = struct {
             }
         };
         values: std.AutoHashMapUnmanaged(Use, Value) = .empty,
-        consumer: usize = undefined,
+        consumer: ?usize = undefined,
         coordinates: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Slot) = .empty,
         virtual_descriptors: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Graph.GlobalVirtualizeId) = .empty,
         aggregate_ports: []const Port = &.{},
@@ -1166,8 +1166,10 @@ pub const FunctionEffects = struct {
                     const selected = callProjection(graph, use.expression);
                     const node = graph.node(selected.site).content;
                     if (use.consumer == null) {
-                        const kind: ValueFact = if (block.action == .choice_value) .choice_tag else .boolean;
-                        if (valueFact(graph, ty) != kind or node != .function_call) break :capture_result;
+                        if (node != .function_call and node != .virtual_call) break :capture_result;
+                        if (block.action == .choice_value) {
+                            if (variantCount(graph, ty) == 0) break :capture_result;
+                        } else if (valueFact(graph, ty) != .boolean) break :capture_result;
                     }
                     if (snapshots.values.contains(use)) {
                         if (use.consumer != null) return error.UnsupportedBody;
@@ -1186,8 +1188,8 @@ pub const FunctionEffects = struct {
                     if (start == ports.items.len) break :capture_result;
                     try snapshots.values.put(allocator, use, .{ .coordinate = @intCast(start), .property = ports.items[start], .layout = try edge_arena.allocator().dupe(OperandPort, leaves.items) });
                 }
-                if (block.action == .switch_case) {
-                    const arm = graph.switch_cases.items[@intFromEnum(block.action.switch_case.case)];
+                if (block.action == .select_variant) {
+                    const arm = block.action.select_variant;
                     if (arm.payload_binding) |binding| {
                         const ty = graph.binding(binding).ty;
                         if ((arm.payload_mode == .value or arm.payload_mode == .move) and !locals.contains(binding)) {
@@ -1470,7 +1472,7 @@ pub const FunctionEffects = struct {
                 if (seen.isSet(index)) continue;
                 seen.set(index);
                 const block = flow.blocks[index];
-                snapshots.consumer = index;
+                snapshots.consumer = if (block.action == .select_variant) null else index;
                 const row = &rows[index];
                 const out = &edges[index];
                 if (index == flow.return_exit) {
@@ -1489,8 +1491,8 @@ pub const FunctionEffects = struct {
                             .statement, .initialize_once => |statement| statement,
                             .produce => |value| value.expression,
                             .condition => |condition| condition.expression,
-                            .choice_value, .propagate => |site| site,
-                            .switch_case => |case| graph.switches.items[@intFromEnum(case.selection)].expression,
+                            .choice_value => |site| site,
+                            .select_variant => |arm| arm.expression,
                             else => null,
                         };
                         self.failure = .{ .function = function, .site = site };
@@ -2913,32 +2915,11 @@ pub const FunctionEffects = struct {
                             };
                             break :blk try publishGuard(allocator, &identity, property, expected);
                         },
-                        .propagate => |site| {
-                            const propagation = graph.error_propagations.items[@intFromEnum(graph.node(site).content.error_propagation)];
-                            const expression = propagation.errable_value;
-                            const ty = graph.node(expression).ty orelse return error.UnsupportedBody;
-                            // A tag alone transports the entire safety state only
-                            // when neither payload has observations or custody.
-                            if (results.len != 1 or valueFact(graph, ty) != .choice_tag or
-                                valueFact(graph, graph.binding(results[0]).ty) != .choice_tag) return error.UnsupportedBody;
-                            const failed = edge.outcome == .matched;
-                            const tag = try choiceTag(graph, ty, propagation.error_variant);
-                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                            defer operations.deinit(allocator);
-                            if (try choicePredicate(graph, expression, &snapshots, &locals, boundary.items, ports.items)) |predicate|
-                                try operations.append(allocator, guardInstruction(predicate, failed == tag));
-                            if (failed) {
-                                const target = ports.items[locals.get(results[0]) orelse return error.InvalidInterface];
-                                try operations.append(allocator, booleanWrite(target, try choiceTag(graph, propagation.propagated_errable_type, propagation.propagated_error_variant)));
-                            }
-                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
-                            continue;
-                        },
                         .choice_value => |expression| blk: {
-                            if (ownerSwitch(boundary.items, value_ports.items, graph, expression)) |choice| {
+                            if (choiceOwner(graph, boundary.items, &snapshots, expression)) |region| {
                                 const diagnostic = try recordDiagnostic(allocator, &sites, expression, DiagnosticSite.read_occupancy_step);
                                 var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
-                                    .operation = .{ .property = .{ .target = ownerPorts(choice.region)[1], .action = .{ .require = true } } },
+                                    .operation = .{ .property = .{ .target = ownerPorts(region)[1], .action = .{ .require = true } } },
                                     .diagnostic = diagnostic,
                                 }} };
                                 break :blk try identity.publishOnInterface(allocator, &stream);
@@ -2959,50 +2940,73 @@ pub const FunctionEffects = struct {
                             _ = try switchCoordinate(graph, expression, &locals, boundary.items);
                             break :blk identity.share();
                         },
-                        .switch_case => |selection_case| blk: {
-                            const selection = graph.switches.items[@intFromEnum(selection_case.selection)];
-                            const arm = graph.switch_cases.items[@intFromEnum(selection_case.case)];
-                            const owner = ownerSwitch(boundary.items, value_ports.items, graph, selection.expression);
-                            const ty = graph.node(selection.expression).ty orelse return error.UnsupportedBody;
+                        .select_variant => |arm| {
+                            const ty = graph.node(arm.expression).ty orelse return error.UnsupportedBody;
                             const variants = @import("../global/types.zig").variants(graph, ty) orelse return error.UnsupportedBody;
                             const variant = @intFromEnum(arm.variant) - variants.start;
-                            const selected = graph.node(selection.expression).content;
-                            const active = if (selected == .binding_use) variantTag(boundary.items, value_ports.items, selected.binding_use, variant) else null;
-                            const property: ?Property = if (active) |predicate|
-                                predicate
+                            const selected = graph.node(arm.expression).content;
+                            const capture = snapshots.evaluated(arm.expression);
+                            const active = if (capture) |value|
+                                value.leaf(&.{.{ .variant = variant }}, .variant_tag)
+                            else if (selected == .binding_use)
+                                variantTag(boundary.items, value_ports.items, selected.binding_use, variant)
                             else
-                                try choicePredicate(graph, selection.expression, &snapshots, &locals, boundary.items, ports.items);
-                            const tag = if (active != null) true else try choiceTag(graph, ty, arm.variant);
+                                null;
                             const matched = edge.outcome == .matched;
-                            if (matched) {
-                                if (arm.payload_binding) |binding| {
-                                    const moving = arm.payload_mode == .move;
-                                    if (!moving and arm.payload_mode != .value) return error.UnsupportedBody;
-                                    const payload_ty = graph.binding(binding).ty;
-                                    const target = locals.get(binding) orelse return error.UnsupportedBody;
-                                    var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
-                                    defer operations.deinit(allocator);
-                                    if (property) |guard| try operations.append(allocator, guardInstruction(guard, tag));
-                                    if (value_shape.transport(graph, payload_ty).carriesState()) {
-                                        if (active == null or variantCount(graph, payload_ty) != 0) return error.UnsupportedBody;
-                                        try transferValue(allocator, graph, boundary.items, &snapshots, value_ports.items, binding, selection.expression, .{ .source = &.{.{ .variant = variant }} }, &sites, &operations);
-                                    } else {
-                                        if (valueFact(graph, payload_ty) != .initialization) return error.UnsupportedBody;
-                                        try operations.append(allocator, booleanWrite(ports.items[target], true));
-                                    }
-                                    if (moving) {
-                                        const choice = owner orelse return error.UnsupportedBody;
-                                        const source = ownerPorts(choice.region);
-                                        if (ownerRegion(boundary.items, value_ports.items, binding)) |region| {
-                                            try operations.append(allocator, booleanWrite(ownerPorts(region)[1], true));
-                                        } else if (value_shape.containsCustody(graph, payload_ty)) return error.UnsupportedBody;
-                                        try clearOwner(allocator, &operations, source);
-                                    } else if (value_shape.containsCustody(graph, payload_ty)) return error.UnsupportedBody;
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
-                                    continue;
-                                }
+                            var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
+                            defer operations.deinit(allocator);
+                            if (active) |predicate| {
+                                try operations.append(allocator, guardInstruction(predicate, matched));
+                            } else if (try choicePredicate(graph, arm.expression, &snapshots, &locals, boundary.items, ports.items)) |tag| {
+                                try operations.append(allocator, guardInstruction(tag, matched == try choiceTag(graph, ty, arm.variant)));
                             }
-                            break :blk if (property) |guard| try publishGuard(allocator, &identity, guard, tag == matched) else identity.share();
+
+                            const owner = choiceOwner(graph, boundary.items, &snapshots, arm.expression);
+                            if (!matched) {
+                                if (arm.propagate) |id| {
+                                    if (results.len != 1) return error.UnsupportedBody;
+                                    const propagation = graph.error_propagations.items[@intFromEnum(id)];
+                                    // Propagating a reason may widen its type. Only
+                                    // a state-free payload can be elided during
+                                    // that conversion. Use the same empty leaves
+                                    // as a literal with an inactive owner.
+                                    const result_ty = propagation.propagated_errable_type;
+                                    if (variants.len != 2 or !value_shape.isPlainValue(graph, propagation.error_payload_type) or
+                                        !value_shape.isPlainValue(graph, propagation.propagated_error_payload_type) or
+                                        @import("../global/types.zig").hasDestructor(graph, result_ty)) return error.UnsupportedBody;
+                                    try transferValue(allocator, graph, boundary.items, &snapshots, value_ports.items, results[0], arm.expression, .{
+                                        .plain_variant = @intFromBool(try choiceTag(graph, result_ty, propagation.propagated_error_variant)),
+                                    }, &sites, &operations);
+                                    // A temporary error with plain payload has no
+                                    // active custody. Projection still checks every
+                                    // child and receipt before dropping the carrier.
+                                    if (capture != null and owner != null)
+                                        try vacate(allocator, &operations, ownerPorts(owner.?)[1]);
+                                }
+                            } else if (arm.payload_binding) |binding| {
+                                const moving = arm.payload_mode == .move;
+                                if (!moving and arm.payload_mode != .value) return error.UnsupportedBody;
+                                const payload_ty = graph.binding(binding).ty;
+                                const target = locals.get(binding) orelse return error.UnsupportedBody;
+                                if (value_shape.transport(graph, payload_ty).carriesState()) {
+                                    if (active == null) return error.UnsupportedBody;
+                                    var prefix = [_]Projection{ .{ .variant = variant }, .{ .field = arm.payload_field orelse 0 } };
+                                    try transferValue(allocator, graph, boundary.items, &snapshots, value_ports.items, binding, arm.expression, .{
+                                        .source = prefix[0 .. 1 + @as(usize, @intFromBool(arm.payload_field != null))],
+                                    }, &sites, &operations);
+                                } else {
+                                    if (valueFact(graph, payload_ty) != .initialization) return error.UnsupportedBody;
+                                    try operations.append(allocator, booleanWrite(ports.items[target], true));
+                                }
+                                if (moving and owner != null) {
+                                    if (ownerRegion(boundary.items, value_ports.items, binding)) |region| {
+                                        try operations.append(allocator, booleanWrite(ownerPorts(region)[1], true));
+                                    } else if (value_shape.containsCustody(graph, payload_ty)) return error.UnsupportedBody;
+                                    try clearOwner(allocator, &operations, ownerPorts(owner.?));
+                                } else if (value_shape.containsCustody(graph, payload_ty) or (moving and arm.propagate == null)) return error.UnsupportedBody;
+                            }
+                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                            continue;
                         },
                     };
                     row.transitions.appendAssumeCapacity(.{ .effect = effect, .target = edge.destination });
@@ -3838,11 +3842,10 @@ pub const FunctionEffects = struct {
             return if (shape == .choice) shape.choice.len else 0;
         }
 
-        fn ownerSwitch(inputs: []const Port, values: []const Port, graph: *const Graph.GlobalSemanticGraph, expression: Site) ?struct { region: u32, binding: Graph.GlobalBindingId } {
-            const node = graph.node(expression);
-            if (node.content != .binding_use or variantCount(graph, node.ty orelse return null) == 0) return null;
-            const binding = node.content.binding_use;
-            return .{ .region = ownerRegion(inputs, values, binding) orelse return null, .binding = binding };
+        fn choiceOwner(graph: *const Graph.GlobalSemanticGraph, inputs: []const Port, snapshots: *const Snapshots, expression: Site) ?u32 {
+            if (snapshots.evaluated(expression)) |value| return (value.leaf(&.{}, .value_custody) orelse return null).region;
+            const node = graph.node(expression).content;
+            return if (node == .binding_use) ownerRegion(inputs, snapshots.aggregate_ports, node.binding_use) else null;
         }
 
         fn appendVariantPorts(
@@ -4933,6 +4936,9 @@ pub const FunctionEffects = struct {
             pointee,
             subtree: []const Projection,
             source: []const Projection,
+            // Only the discriminant has a value. No payload leaf
+            // originates from the expression being tested.
+            plain_variant: u32,
         };
 
         fn transferValue(
@@ -4966,7 +4972,10 @@ pub const FunctionEffects = struct {
                     // Evaluation has checked the source once. Commit each
                     // destination leaf without evaluating its initializer again.
                     .value_occupied, .local_control => {
-                        if (route == .subtree and leaf.projections.len != 0 and
+                        if (route == .plain_variant) {
+                            const bit = if (target.kind == .local_control) route.plain_variant != 0 else true;
+                            try operations.append(allocator, booleanWrite(target, bit));
+                        } else if (route == .subtree and leaf.projections.len != 0 and
                             (target.kind == .local_control or route.subtree.len == 0))
                             try operations.append(allocator, booleanWrite(target, true));
                         continue;
@@ -4977,15 +4986,18 @@ pub const FunctionEffects = struct {
                 path.shrinkRetainingCapacity(prefix.len);
                 try path.appendSlice(allocator, member);
                 if (target.kind == .variant_tag) {
-                    const tag = try ValueSource.tag(graph, allocator, boundary, snapshots, root, path.items);
+                    const tag: ValueSource.Tag = if (route == .plain_variant)
+                        .{ .literal = member.len == 1 and member[0].variant == route.plain_variant }
+                    else
+                        try ValueSource.tag(graph, allocator, boundary, snapshots, root, path.items);
                     try operations.append(allocator, switch (tag) {
                         .literal => |active| booleanWrite(target, active),
                         .port => |property| .{ .operation = .{ .property = .{ .target = target, .source = property, .action = .copy } } },
                     });
                     continue;
                 }
-                var source = try ValueSource.project(graph, snapshots, root, path.items);
-                if (target.kind.isCustody() and path.items.len == 0 and snapshots.evaluated(root) == null and graph.node(root).content == .choice_literal) {
+                var source = if (route == .plain_variant) null else try ValueSource.project(graph, snapshots, root, path.items);
+                if (route != .plain_variant and target.kind.isCustody() and path.items.len == 0 and snapshots.evaluated(root) == null and graph.node(root).content == .choice_literal) {
                     // A choice with its own destructor owns the envelope
                     // even when the selected payload carries no custody.
                     if (!@import("../global/types.zig").hasDestructor(graph, ty)) source = null;

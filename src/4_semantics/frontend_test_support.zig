@@ -4494,6 +4494,77 @@ test "production compositional safety binds known Virtual receiver effects" {
     });
 }
 
+test "compositional propagation selects one owner and drops it exactly once" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Guard := (.counter: $&Int32)
+        \\implement Deinit#(Guard) (.deinit = (.self: $&Guard) -> () { self&.counter& = self&.counter& + 100 })
+        \\attempt := (.fail: Bool, .count: $&Int32) -> (.result: Errable#(Guard, (..denied))) {
+        \\    count& = count& + 1
+        \\    if fail {
+        \\        result = ..error(.reason = ..denied)
+        \\        return
+        \\    }
+        \\    result = ..ok(.counter = count)
+        \\}
+        \\forward := (.fail: Bool, .count: $&Int32) -> (.result: Errable#(Guard, (..denied, ..other))) {
+        \\    guard ::= attempt(.fail = fail, .count = count)!
+        \\    count& = count& + 10
+    ;
+    const suffix =
+        \\    result = ..ok ~guard
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    count :: Int32 = 0
+        \\    first ::= forward(.fail = true, .count = $&count)
+        \\    match first { ..error _ {} ..ok ~bad { abort } }
+        \\    {
+        \\        second ::= forward(.fail = false, .count = $&count)
+        \\        match second { ..error _ { abort } ..ok ~guard {} }
+        \\    }
+        \\    status_code = count
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 112), try environment.execute(.{
+        .name = "propagate_owner",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "propagate_spent_owner",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\ndeinit(.self = $&guard)\n" ++ suffix }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot" },
+    });
+}
+
+test "compositional propagation preserves the observation at the call site" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\attempt := (.ref: &Int32) -> (.result: Errable#(&Int32, (..denied))) { result = ..ok ref }
+        \\forward := (.ref: &Int32) -> (.result: Errable#(&Int32, (..denied))) {
+        \\    alias ::= attempt(.ref = ref)!
+        \\    result = ..ok alias
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    n :: Int32 = 7
+        \\    value ::= forward(&n)
+    ;
+    const suffix =
+        \\    match value { ..error _ { abort } ..ok p { status_code = p& } }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
+        .name = "propagate_reference",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ suffix }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "propagate_expired_reference",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\nto :: Int32\nrelocate($&n, $&to)\n" ++ suffix }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
+    });
+}
+
 test "production compositional safety propagates errors through cleanup and guards the continuation" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

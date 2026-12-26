@@ -54,8 +54,17 @@ pub const Flow = struct {
                 choice_test: ?primitives.ChoiceTagTest(graph.Ids) = null,
             },
             choice_value: graph.GlobalNodeId,
-            propagate: graph.GlobalNodeId,
-            switch_case: struct { selection: graph.GlobalSwitchId, case: graph.GlobalSwitchCaseId },
+            // Both a match arm and a fallible binding select one subtree
+            // of an already evaluated value. Only the failure edge of !
+            // additionally constructs a result before returning.
+            select_variant: struct {
+                expression: graph.GlobalNodeId,
+                variant: graph.GlobalVariantId,
+                payload_binding: ?graph.GlobalBindingId,
+                payload_mode: primitives.MatchCaseMode,
+                payload_field: ?u32 = null,
+                propagate: ?graph.GlobalErrorPropagationId = null,
+            },
         };
         action: Action,
         cleanup: union(enum) { whole, field: u32, variant: u32, finish, captured: graph.GlobalNodeId } = .whole,
@@ -113,7 +122,7 @@ pub const Flow = struct {
     pub fn edges(self: Flow, index: usize, buffer: *[2]Edge) []const Edge {
         const block = self.blocks[index];
         const conditional = block.cleanup == .variant or switch (block.action) {
-            .condition, .switch_case, .propagate => true,
+            .condition, .select_variant => true,
             else => false,
         };
         var len: usize = 0;
@@ -392,6 +401,8 @@ const Builder = struct {
                     const value = self.semantic.node(initializer).content;
                     if (value == .value_sequence)
                         return self.lowerBlockInto(value.value_sequence, next, on_return, parent, id);
+                    if (value == .error_propagation)
+                        return self.lowerPropagation(value.error_propagation, binding, next, on_return, parent);
                 }
                 return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } });
             },
@@ -478,16 +489,28 @@ const Builder = struct {
                     target = try self.lowerNode(expression, target, on_return, parent);
                 return target;
             },
-            .error_propagation => |index| {
-                const propagation = self.semantic.error_propagations.items[@intFromEnum(index)];
-                const failure = try self.returnCleanup(propagation.cleanup_nodes, on_return, parent);
-                const branch = try self.append(.{ .action = .{ .propagate = id }, .successors = .{ failure, next } });
-                return self.append(.{ .action = .{ .choice_value = propagation.errable_value }, .successors = .{ branch, null } });
-            },
+            .error_propagation => |index| return self.lowerPropagation(index, null, next, on_return, parent),
             .abort_statement => return self.append(.{ .action = .{ .statement = id }, .successors = .{ self.abort_exit, null } }),
             .switch_statement => |selection| return self.lowerSwitch(selection, next, on_return, parent),
             else => return self.append(.{ .action = .{ .statement = id }, .successors = .{ next, null } }),
         }
+    }
+
+    fn lowerPropagation(self: *Builder, id: graph.GlobalErrorPropagationId, binding: ?graph.GlobalBindingId, next: usize, on_return: usize, parent: ?LoopTargets) !usize {
+        const propagation = self.semantic.error_propagations.items[@intFromEnum(id)];
+        const failure = try self.returnCleanup(propagation.cleanup_nodes, on_return, parent);
+        const branch = try self.append(.{
+            .action = .{ .select_variant = .{
+                .expression = propagation.errable_value,
+                .variant = propagation.ok_variant,
+                .payload_binding = binding,
+                .payload_mode = .move,
+                .payload_field = propagation.ok_value_field_index,
+                .propagate = id,
+            } },
+            .successors = .{ next, failure },
+        });
+        return self.append(.{ .action = .{ .choice_value = propagation.errable_value }, .successors = .{ branch, null } });
     }
 
     fn lowerCondition(self: *Builder, expression: graph.GlobalNodeId, statement: graph.GlobalNodeId, take: usize, skip: usize) anyerror!usize {
@@ -583,7 +606,12 @@ const Builder = struct {
             const case = self.semantic.switch_cases.items[index];
             const matched = try self.lowerBlock(case.body, next, on_return, parent);
             unmatched = try self.append(.{
-                .action = .{ .switch_case = .{ .selection = id, .case = @enumFromInt(index) } },
+                .action = .{ .select_variant = .{
+                    .expression = selection.expression,
+                    .variant = case.variant,
+                    .payload_binding = case.payload_binding,
+                    .payload_mode = case.payload_mode,
+                } },
                 .successors = .{ matched, unmatched },
             });
         }
@@ -734,7 +762,8 @@ test "safety structured switch preserves case identity and evaluates its subject
     const entry = flow.blocks[flow.entry];
     const case = flow.blocks[entry.successors[0].?];
     try std.testing.expectEqual(@as(graph.GlobalNodeId, @enumFromInt(0)), entry.action.choice_value);
-    try std.testing.expectEqual(@as(graph.GlobalSwitchCaseId, @enumFromInt(0)), case.action.switch_case.case);
+    try std.testing.expectEqual(@as(graph.GlobalVariantId, @enumFromInt(0)), case.action.select_variant.variant);
+    try std.testing.expectEqual(@as(graph.GlobalBindingId, @enumFromInt(0)), case.action.select_variant.payload_binding.?);
     var edge_buffer: [2]Flow.Edge = undefined;
     const dispatch_edges = flow.edges(flow.entry, &edge_buffer);
     try std.testing.expectEqual(@as(usize, 1), dispatch_edges.len);
