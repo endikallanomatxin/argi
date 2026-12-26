@@ -41,7 +41,8 @@ capture used by its destructor. The public handoff now distinguishes
 refusal, submission and release by destructor. An opaque member still
 needs its full lifecycle checked.
 
-The Linux Debug [matrix](safety_repros/check.sh) with one frontend
+The Linux Debug [matrix](safety_repros/check.sh) before the receiver
+change in `e85a7b5c1`, with one frontend
 worker and `--run-positives` executed 30 programs and rejected 41 at the
 intended use across 90 controls. Fourteen positives and five negatives
 stopped at unsupported semantics. In particular, 477 executed and 478X
@@ -87,7 +88,7 @@ diagnostic mismatch from an accepted negative.
 
 ### What to change next
 
-**Audit at `3a78d7c52`.** At `9dd16b2da` the public provider controls
+**Audit at `e85a7b5c1`.** At `9dd16b2da` the public provider controls
 did not reach handoff. The current offer binds the worker, packet and
 execution identity. A suspended grant remembers its predecessor and its
 release condition. Refusal, copy completion and synchronization no longer
@@ -105,12 +106,14 @@ is lent. This distinction matters at all three boundaries.
 
 | Boundary | Demonstrated | First semantic limit |
 | --- | --- | --- |
-| Storage | A named slot receives a pair. Taking the left field preserves the right destructor. Either saved capture can expire | An anonymous selection carries a backing and a bound. It has no member with a transferable token, captures and remainder. Insertion stops in MaybeUninit before growth |
-| Virtual | Different providers prove an exact transfer under `no_access()`. The caller cannot dereference a transported observation without separate authority | Erased results handle one exact transfer or plain data. Factories, conditional ownership and general completion still need a projected contract. Selecting one known descriptor proves less |
+| Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. Expiring either capture or reading a destroyed child through a returned reference fails | Access through a stored observation still has its own instruction evaluator. Staged writes restrict which effects may run between selection and commit |
+| Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. Hidden owners and their captures have no residual carrier |
+| Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` stops at insertion in MaybeUninit. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
+| Virtual | Different providers prove an exact transfer under `no_access()`. A known method now reads the saved receiver even through a forwarded handle | `uniqueDescriptor` depends on the set of implementations. `erasedInterface` excludes guarded outcomes, ownership creation, general completion and named receiver domains. A single descriptor exercises a weaker case |
 | Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. Copying bytes or finding a type witness cannot establish either |
 | Cycles | One circulating owner can stabilize. Repeated pure lifetime bounds retain distinct origin and version pairs. A failed transfer keeps earlier checks even on divergence | Distinct retained resources, growing guards or independent selection events can keep adding terms. Recursive inference rejects a pending publication |
 
-**Elimination order.** See the [projection laws](sparse_effect_graph.md#projection-laws-and-refutation-cases).
+**What changed structurally.** See the [projection laws](sparse_effect_graph.md#projection-laws-and-refutation-cases).
 
 1. **One construction rule in use.** `Evaluation.assemble` consumes
    written fields in evaluation order for copies and moves. Captured
@@ -143,27 +146,78 @@ is lent. This distinction matters at all three boundaries.
    Remove sentinel comparison recognition only if the producer returns
    an authenticated outcome bound to the same receipt. An arbitrary
    integer or a Boolean supplied by a caller cannot issue one.
-3. Prove the [external owner interface](#external-owner-test) and the
-   selected member plus remainder before extending either opaque traversal
-   or worker payloads. Repeat the two-owner operation with selection
-   reversed, aliased captures, failure and a path with no normal return.
-   Require [closure](sparse_effect_graph.md#cyclic-boundaries-with-dynamic-storage)
-   before permitting growing populations or recursion. Stop if a new
-   proof needs the client's field order, provider name or index algorithm.
+3. **Two evaluators remain.** `publishStream` handles direct writes and
+   grants but rejects `access_observation`. `thenAccessInstructions`
+   splits the stream and `thenObservationAccess` imports the prefix again
+   and emits all outputs. The two must agree on pending writes, alias
+   decisions, retirement and grants. Eliminate the second evaluator before
+   adding another kind of selected value. A deferred edge can still be
+   necessary when the caller determines its target. Deferral determines
+   *when* to bind the operand, never *which* safety rules apply.
+
+**Design choice.** Keep selection, membership and authority separate.
+An index can be in bounds twice, with a different value in the slot each
+time. A borrow can expire before the bytes are freed. A value can change
+owner without its new owner gaining access in another execution.
+
+| Candidate | Benefit | Cost or missing guarantee |
+| --- | --- | --- |
+| Infer membership from addresses, counters or traversal patterns | Less explicit code in one collection | Requires reconstructing identities across calls, cannot distinguish zero-sized members by address, and makes each algorithm part of the proof |
+| Let a library assert the final state | Small checker | A false empty claim could erase known custody. A claimed result could invent an owner or revive stale captures |
+| Bind an explicit local premise to the selected endpoints | Compatible with outside implementations and ordinary summaries | The library owes occupancy, membership, separation and traversal. The graph must still account for each retained value and every failing path |
+
+Use the last option. There is a concrete information loss in
+[`_trusted_uninit_relocate`](../core/memory/MaybeUninit.rg). Both
+allocations are available. The [primitive](../core/memory/opaque_ownership.rg)
+receives two slots. Move-in and move-out also name a retention domain.
+The [registry](../src/4_semantics/primitives/registry.zig) has room for
+one such domain for the entire transfer. First compare relocation with
+extraction followed by insertion, and disposal with extraction followed
+by ordinary cleanup. Keep one physical move where required by the
+backends. A partial drop still owes the live children only. For a hidden
+payload bind the source and destination domains at the operation or on
+their selections. They may coincide during a shift, differ during growth,
+or outlive a backing. Do not equate either with an arbitrary lifetime
+anchor. Do not add a new public promise unless an existing operation
+cannot express the transition.
+
+**Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
+the selection, alias the captures, refuse the transfer and terminate
+after a failing use. Compare the selected and residual obligations across
+storage, erasure and execution. Keep the hidden-dependency rule until
+the implementation can prove the last use of a capture. A future choice
+to allow earlier expiry changes the language and requires its own review.
+Stop before growing the population if a single transfer needs the
+client's field order, provider name or index algorithm. Require
+[closure](sparse_effect_graph.md#cyclic-boundaries-with-dynamic-storage)
+before generalizing to unbounded populations or recursion.
 
 **Cost and predictability.** Lines before the first Zig test are a rough
 measure of change, including comments. They do not measure execution cost.
 
-| Production source | `9dd16b2da` | `1387dbe80` | `3a78d7c52` |
-| --- | ---: | ---: | ---: |
-| function_effects.zig | 6,780 | 7,114 | 7,239 |
-| effect_summary.zig | 5,164 | 5,491 | 5,504 |
+| Production source | `9dd16b2da` | `1387dbe80` | `d6b0a93d5` | `e85a7b5c1` |
+| --- | ---: | ---: | ---: | ---: |
+| function_effects.zig | 6,780 | 7,114 | 7,239 | 7,019 |
+| effect_summary.zig | 5,164 | 5,491 | 5,504 | 5,825 |
+| value_ports.zig | 0 | 0 | 0 | 234 |
+| Seven modules | 13,689 | 14,415 | 14,561 | 14,934 |
+
+The total also includes effect_instruction, value_shape, structured_flow
+and compositional_checker. Since the previous audit the lowering lost
+220 lines but the group gained 373, or 268 excluding blanks and full-line
+comments. `compileFlow` alone spans 2,727 lines. Syntax reconstruction
+has decreased. The cost of reaching a value has moved into path resolution
+and graph evaluation. Moving another switch into a new module does not
+count as eliminating it.
 
 On Linux Debug, one frontend worker, warm module snapshots and object
 emission, median GlobalSafety over three builds of the two-owner probes
 was 13.8 ms ordinary, 17.4 ms known receiver, 21.0 ms erased, 17.7 ms
 bounded loop and 35.6 ms refusal. Peak whole-process RSS was below
-112 MiB. These local probes detect gross changes only. Compare like
+112 MiB. Repeating the three builds at `e85a7b5c1` gave 12.0, 14.7,
+18.5, 15.4 and 32.0 ms respectively. The first run of each program
+could repopulate snapshots. Peak process RSS was 130 MiB or less.
+These local probes detect gross changes only. Compare like
 outcomes. Neither earlier rejection nor fewer published alternatives
 demonstrates cheaper inference.
 
