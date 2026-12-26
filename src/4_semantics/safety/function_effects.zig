@@ -264,6 +264,7 @@ pub const FunctionEffects = struct {
         pub const move_occupancy_step = std.math.maxInt(u32) - 14;
         pub const output_vacancy_step = std.math.maxInt(u32) - 30;
         pub const output_required_step = std.math.maxInt(u32) - 31;
+        pub const erased_dispatch_step = std.math.maxInt(u32) - 39;
         pub const execution_expiry_step = std.math.maxInt(u32) - 38;
         pub const execution_disposal_step = std.math.maxInt(u32) - 37;
         pub const execution_required_step = std.math.maxInt(u32) - 29;
@@ -439,7 +440,6 @@ pub const FunctionEffects = struct {
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
         failure: ?LoweringFailure = null,
         annotations: ?*@import("annotations.zig").Annotations = null,
-        erased_accesses: std.AutoHashMapUnmanaged(evidence.Operation, Graph.FieldRange) = .empty,
 
         pub const LoweringFailure = struct {
             function: Graph.GlobalFunctionId,
@@ -495,7 +495,6 @@ pub const FunctionEffects = struct {
                 publication.deinit(allocator);
                 allocator.destroy(publication);
             }
-            self.erased_accesses.deinit(allocator);
             self.flows.deinit(allocator);
         }
 
@@ -1667,6 +1666,13 @@ pub const FunctionEffects = struct {
                             const arguments = try selectedCallArguments(graph, dispatch.input, parameters);
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
+                            // Checking an implementation does not execute it.
+                            // Propagate the demand through the same reachable
+                            // paths as the dispatch and its argument accesses.
+                            try reads.append(allocator, .{
+                                .operation = .{ .require_entry = .{ .erased_dispatch = call_node.virtual_call } },
+                                .diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.erased_dispatch_step),
+                            });
                             const receiver = try resolveReference(graph, allocator, boundary.items, &snapshots, dispatch.handle, &.{.dereference});
                             try readHandle(allocator, graph, boundary.items, &snapshots, dispatch.handle, receiver, call_site, &sites, &reads);
                             if (!contract.bounded_access)
@@ -3513,7 +3519,7 @@ pub const FunctionEffects = struct {
 
         fn requireModuleAccess(allocator: std.mem.Allocator, operations: *std.ArrayList(effect_instruction.Instruction), sites: *Sites, site: Site, binding: Graph.GlobalBindingId, write: bool) !void {
             try operations.append(allocator, .{
-                .operation = .{ .require_module_access = .{ .region = @intFromEnum(binding), .kind = if (write) .authority else .read_authority } },
+                .operation = .{ .require_entry = .{ .module_access = .{ .region = @intFromEnum(binding), .kind = if (write) .authority else .read_authority } } },
                 .diagnostic = try recordDiagnostic(allocator, sites, site, if (write) DiagnosticSite.write_authority_step else DiagnosticSite.read_authority_step),
             });
         }
@@ -5915,11 +5921,6 @@ pub const FunctionEffects = struct {
             const receiver = value_shape.describe(graph, graph.fields.items[inputs.start + call.self_input_index].ty);
             if (receiver != .reference or receiver.reference.mutability != call.self_permission) return error.UnsupportedVirtual;
             if (!accessSignature(graph, inputs, inputs)) return error.UnsupportedVirtual;
-            const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
-            const requirement = try self.erased_accesses.getOrPut(self.allocator, operation);
-            if (requirement.found_existing) {
-                if (!accessSignature(graph, requirement.value_ptr.*, inputs)) return error.UnsupportedVirtual;
-            } else requirement.value_ptr.* = inputs;
             return .{ inputs, contract };
         }
 
@@ -5940,24 +5941,33 @@ pub const FunctionEffects = struct {
             return true;
         }
 
-        /// Link erased entry requirements once, after all roots have been
-        /// lowered. A concrete call still applies the full implementation.
-        pub fn checkErasedRequirements(self: *Publisher, descriptor: Graph.Virtualize) !void {
+        /// A reached erased call must cover every candidate in the unit.
+        /// Direct calls already compose the implementation's own checks.
+        pub fn checkErasedDispatch(self: *Publisher, call_id: Graph.GlobalVirtualCallId, unit: *const @import("../global/reachability.zig").FunctionSet) !void {
             const graph = self.graph;
-            for (0..descriptor.methods.len) |index| {
-                const contract = self.erased_accesses.get(.{ .contract = descriptor.contract_decl, .index = @intCast(index) }) orelse continue;
+            const call = graph.virtual_calls.items[@intFromEnum(call_id)];
+            const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
+            const contract = @import("../global/types.zig").fields(graph, call.input_type) orelse return error.UnsupportedVirtual;
+            const index = operation.index;
+            var found = false;
+            var descriptors = unit.virtualizes.keyIterator();
+            while (descriptors.next()) |id| {
+                const descriptor = graph.virtualizes.items[@intFromEnum(id.*)];
+                if (descriptor.contract_decl != operation.contract) continue;
+                if (index >= descriptor.methods.len or index >= descriptor.safety_methods.len) return error.InvalidInterface;
                 const implementation = graph.function_refs.items[descriptor.methods.start + index];
                 const entry = self.flows.get(implementation) orelse return error.UnsupportedVirtual;
                 if (entry != .published or descriptor.domains.len != 0) return error.UnsupportedVirtual;
                 const publication = entry.published;
                 const signature = graph.function(implementation);
                 if (!accessSignature(graph, contract, signature.input) or publication.outputs.len != signature.output.len) return error.UnsupportedVirtual;
-                if (index >= descriptor.safety_methods.len) return error.UnsupportedVirtual;
                 const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + index];
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const declared = method.safety_contract orelse return error.UnsupportedVirtual;
                 try self.verifyAccess(publication, signature, if (declared.bounded_access) declared.access_bounds else null, &.{}, true);
+                found = true;
             }
+            if (!found) return error.UnsupportedVirtual;
         }
 
         const MethodContract = @import("../primitives/schema.zig").MethodSafetyContract;

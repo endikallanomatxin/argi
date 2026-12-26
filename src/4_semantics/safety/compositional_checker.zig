@@ -105,17 +105,9 @@ pub const Checker = struct {
             const function = self.graph.function(id);
             if (uses.addresses == 0 or uses.handoffs > uses.addresses) return error.InvalidInterface;
             if (uses.handoffs != uses.addresses or function.flags.is_c_export or function.foreign_symbol != null)
-                try self.checkEntries(&.{id}, .isolated);
+                try self.checkEntries(&.{id}, .isolated, &unit);
         }
-        try self.checkEntries(roots, execution);
-        var descriptors = unit.virtualizes.keyIterator();
-        while (descriptors.next()) |id| {
-            const descriptor = self.graph.virtualizes.items[@intFromEnum(id.*)];
-            self.publisher.checkErasedRequirements(descriptor) catch |err| switch (err) {
-                error.OutOfMemory, error.InvalidInterface => return err,
-                error.UnsupportedVirtual, error.VirtualAccessNotProven => return self.reject(descriptor.source, "the hidden requirements of this Virtual implementation"),
-            };
-        }
+        try self.checkEntries(roots, execution, &unit);
     }
 
     fn infer(self: *Checker, id: Graph.GlobalFunctionId) !*const FunctionEffects {
@@ -262,7 +254,7 @@ pub const Checker = struct {
         return args[1].value;
     }
 
-    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {
+    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry, unit: *const reachability.FunctionSet) !void {
         for (roots) |id| {
             try self.cancellation.check();
             const function = self.graph.function(id);
@@ -305,7 +297,19 @@ pub const Checker = struct {
                 defer if (bound) |*owned| owned.deinit(self.allocator);
                 const effect = if (bound) |*owned| owned else published;
                 for (effect.checks.items) |check| {
-                    if (effect.moduleRequirement(check)) |permission| {
+                    if (effect.ambientRequirement(check)) |requirement| {
+                        if (requirement == .erased_dispatch) {
+                            const call = requirement.erased_dispatch;
+                            self.publisher.checkErasedDispatch(call, unit) catch |err| switch (err) {
+                                error.UnsupportedVirtual, error.VirtualAccessNotProven => {
+                                    const dispatch = self.graph.virtual_calls.items[@intFromEnum(call)];
+                                    return self.reject(self.graph.node(dispatch.handle).source, "the hidden requirements of this Virtual implementation");
+                                },
+                                else => return err,
+                            };
+                            continue;
+                        }
+                        const permission = requirement.module_access;
                         if (execution == .sequential) continue;
                         const global = self.graph.binding(@enumFromInt(permission.region));
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, source);

@@ -4215,6 +4215,47 @@ test "production compositional safety checks erased arguments through owner clea
     }
 }
 
+test "compositional Virtual dispatch requirements follow reached calls even before abort" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const program =
+        \\Reader#(.T: Type): Contract = (
+        \\    .read: (.self: &T) -> (.result: Int32) where {}
+        \\)
+        \\Cell := (.number: Int32)
+        \\implement Reader#(Cell) (
+        \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number }
+        \\)
+        \\Hidden := (.number: &Int32)
+        \\implement Reader#(Hidden) (
+        \\    .read = (.self: &Hidden) -> (.result: Int32) { result = self&.number& }
+        \\)
+        \\use := (.reader: &Virtual#(Reader)) -> () { ignored ::= read(reader) }
+        \\maybe := (.reader: &Virtual#(Reader), .run: Bool) -> () {
+        \\    if run {
+        \\        use(reader)
+        \\        abort
+        \\    }
+        \\}
+        \\main := () -> () {
+        \\    cell ::= Cell(1)
+        \\    plain := Virtual#(Reader)(&cell)
+        \\    number :: Int32 = 2
+        \\    hidden ::= Hidden(&number)
+        \\    captured := Virtual#(Reader)(&hidden)
+        \\    maybe(.reader = &captured, .run =
+    ;
+    _ = try environment.check(.{
+        .name = "unreached_erased_requirement",
+        .files = &.{.{ .path = "main.rg", .code = program ++ " false)\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "reached_erased_requirement",
+        .files = &.{.{ .path = "main.rg", .code = program ++ " true)\n}" }},
+        .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation", .marker = "reader) }" },
+    });
+}
+
 test "compositional Virtual access follows the captured receiver across distinct implementations" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

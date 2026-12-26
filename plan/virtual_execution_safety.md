@@ -43,6 +43,20 @@ need not conflict, while their destructors may conflict through that provider.
 Keep those relationships separate and retain the latent operation's connection to
 its exact captured capability.
 
+## Erasure at an execution boundary
+
+Checking a provider's body can discover calls its clients never execute.
+Keep the obligation to cover all candidate implementations on the actual
+dispatch in the effect graph. It composes like a module access requirement.
+A caller can eliminate it by proving an edge unreachable. An abort after
+dispatch still requires the proof. Constructing a handle still checks its
+implementation against the declared contract.
+
+At execution entry, check every remaining demand against the candidates in
+that unit. A missing candidate or a hidden requirement that erasure cannot
+transport is a failure. In particular, proving one receiver's authority
+does not authorize an arbitrary reference hidden in another receiver.
+
 ## Implementation map and confirmed gaps
 
 Start from descriptor validation in

@@ -192,6 +192,13 @@ pub const Action = union(enum) {
     require_location,
 };
 
+/// A condition supplied by the execution unit. Its identity belongs to
+/// the Semantic Graph and survives parameter binding unchanged.
+pub const EntryRequirement = union(enum) {
+    module_access: Property,
+    erased_dispatch: @import("../global/graph.zig").GlobalVirtualCallId,
+};
+
 pub const Instruction = struct {
     pub const Cursor = struct {
         remaining: []const Instruction,
@@ -334,8 +341,7 @@ pub const Instruction = struct {
 
     operation: union(enum) {
         property: PropertyOperation,
-        /// Execution-scoped permission on a stable module binding.
-        require_module_access: Property,
+        require_entry: EntryRequirement,
         stop,
         open_lexical_storage: struct { region: u32, writable: bool },
         establish_storage: struct {
