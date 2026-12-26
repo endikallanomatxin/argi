@@ -112,12 +112,15 @@ is lent. This distinction matters at all three boundaries.
 
 **Elimination order.** See the [projection laws](sparse_effect_graph.md#projection-laws-and-refutation-cases).
 
-1. Build each structural literal in written order from its evaluated
-   children. Eliminate the second walk from each destination leaf back
-   through the initializer in `ValueSource.project` and `writeExpression`.
-   Keep the distinction between reading a source and installing its
-   snapshot. A swap must read both old fields. A move consumes each
-   active token once. Compare constructed, named and returned values.
+1. **One construction rule in use.** `Evaluation.assemble` consumes
+   written fields in evaluation order for copies and moves. Captured
+   arguments transport a subtree. This removed `ValueSource.project`,
+   `writeExpression` and the separate owner literal scan. Keep source
+   checks ordered and stage only copyable installations. The structural
+   RHS test swaps two observations around a third read that needs live
+   custody. It independently expires each target and the source owner.
+   Stored values still require path resolution. Do not recover a current
+   target by reopening a literal.
 2. Keep the receiver's saved observation separate from method selection.
    Remove `handleSource` and reference copy chains only when current
    contents can be selected through the captured place with all traversal
@@ -148,6 +151,15 @@ bounded loop and 35.6 ms refusal. Peak whole-process RSS was below
 112 MiB. These local probes detect gross changes only. Compare like
 outcomes. Neither earlier rejection nor fewer published alternatives
 demonstrates cheaper inference.
+
+The same Debug build configuration on one, four, sixteen and thirty-two
+unrolled permutations of three reference fields gave 3.6, 3.9, 6.7 and
+10.7 ms in GlobalSafety with staged graph writes. A discarded design
+gave every assignment a separate temporary layout and took 3.7, 7.1,
+27.6 and 83.1 ms. These are individual runs. The relevant distinction
+is whether more assignments increase the number of ports carried through
+every edge. Stage old roots only within one write. Reserve a saved layout
+for values that actually survive another effect.
 
 For the next architecture checkpoint measure producer evaluations and
 path lookups per value, live ports, provisional and retained nodes and

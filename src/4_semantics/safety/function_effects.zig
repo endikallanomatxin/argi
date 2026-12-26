@@ -1906,20 +1906,11 @@ pub const FunctionEffects = struct {
                                     continue;
                                 }
                                 if (formal.property.kind == .variant_tag) {
-                                    const tag = try ValueSource.tag(graph, allocator, boundary.items, &snapshots, argument, formal.projections);
-                                    slot.* = switch (tag) {
-                                        .literal => |active| EffectSummary.literalControlBinding(active),
-                                        .port => |property| try propertyCoordinate(ports.items, property),
-                                    };
+                                    const source = ValueSource{ .site = argument, .path = formal.projections };
+                                    slot.* = try propertyCoordinate(ports.items, try source.property(allocator, graph, boundary.items, &snapshots, .variant_tag));
                                     continue;
                                 }
                                 const argument_node = graph.node(argument).content;
-                                if (formal.projections.len != 0 and formal.projections[0] == .variant and argument_node == .choice_literal and
-                                    formal.projections[0].variant != try literalVariant(graph, argument))
-                                {
-                                    slot.* = EffectSummary.absent_input;
-                                    continue;
-                                }
                                 const kind = formal.property.kind;
                                 if (kind.isValueProperty()) {
                                     const indirect = formal.projections.len != 0 and formal.projections[0] == .dereference;
@@ -2643,20 +2634,11 @@ pub const FunctionEffects = struct {
                                 if (update.kind == .reference) {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
-                                    const rhs = graph.node(update.operand).content;
-                                    const moving = rhs == .move_value;
-                                    const source = if (moving) rhs.move_value else update.operand;
-                                    const shape = value_shape.describe(graph, try update.valueType(graph));
-                                    if (moving or update.field != null or (shape != .record and shape != .choice))
-                                        try accessValue(allocator, graph, boundary.items, &snapshots, source, if (moving) .take else .read, &sites, &operations);
                                     if (update.field) |field| {
                                         if (findValuePort(value_ports.items, update.binding orelse return error.InvalidInterface, field, .value_occupied)) |occupied|
                                             try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(occupied.property.region, .value_occupied));
                                     }
                                     const prefix = update.field orelse &.{};
-                                    if (!moving and (shape == .record or shape == .choice) and
-                                        (update.field == null or target.kind == .generation or target.kind == .occupancy))
-                                        try evaluate.readArgument(source, &operations);
                                     const operand = graph.node(update.operand).content;
                                     if (update.field == null and operand == .virtualize) {
                                         const descriptor = graph.virtualizes.items[@intFromEnum(operand.virtualize)];
@@ -2665,15 +2647,15 @@ pub const FunctionEffects = struct {
                                         const property = update.output(value_ports.items, &.{}, .reference_origin) orelse return error.UnsupportedVirtual;
                                         try transportObservation(allocator, property.region, reference, update.operand, &sites, &operations);
                                     } else {
-                                        const first = operations.items.len;
-                                        try update.transfer(allocator, graph, boundary.items, &snapshots, source, &sites, &operations);
-                                        if (update.field != null or graph.node(statement).content == .assignment) {
-                                            for (operations.items[first..]) |*instruction| {
-                                                if (instruction.operation == .property and instruction.operation.property.target.kind.isReceipt())
-                                                    return error.UnsupportedAcquisition;
-                                                instruction.parallel_copy = true;
-                                            }
+                                        var pending_write: Instructions = .empty;
+                                        defer pending_write.deinit(allocator);
+                                        if (update.layout) |layout| {
+                                            try evaluate.assemble(OperandPort.view(layout, update.operand, &.{}), update.operand, &operations, &pending_write);
+                                        } else {
+                                            const into = Port.view(value_ports.items, update.binding orelse return error.UnsupportedBody, prefix);
+                                            try evaluate.assemble(into, update.operand, &operations, &pending_write);
                                         }
+                                        try commitSnapshot(allocator, &operations, pending_write.items);
                                     }
                                     if (update.binding) |binding| try commitPlaces(allocator, graph, write_places, binding, prefix, statement, &sites, &operations);
                                     if (update.field == null) if (update.binding) |binding| {
@@ -2839,8 +2821,10 @@ pub const FunctionEffects = struct {
                                     break :selected_place Port.view(layout, parent.binding, &.{.dereference});
                                 } else null;
                                 const initialize = target != null and value_shape.transport(graph, selected_type).movesOwner();
-                                var operands: std.ArrayList(effect_instruction.Instruction) = .empty;
+                                var operands: Instructions = .empty;
                                 defer operands.deinit(allocator);
+                                var pending_write: Instructions = .empty;
+                                defer pending_write.deinit(allocator);
                                 if (initialize) {
                                     // The RHS already owns all transferred leaves.
                                     if (snapshots.evaluated(store.value) == null) return error.UnsupportedProjection;
@@ -2851,20 +2835,18 @@ pub const FunctionEffects = struct {
                                         if (selection == .index)
                                             try evaluate.readPlain(selection.index, &operands);
                                     }
-                                    if (target != null) {
+                                    if (target) |destination| {
                                         if (!value_shape.supportsRecordStore(graph, selected_type)) return error.UnsupportedProjection;
-                                        try evaluate.readArgument(store.value, &operands);
+                                        try evaluate.assemble(destination, store.value, &operands, &pending_write);
+                                        if (pending_write.items.len == 0) return error.UnsupportedProjection;
                                     } else try evaluate.readPlain(store.value, &operands);
                                 }
                                 try operations.append(allocator, try storageWrite(allocator, &sites, statement, reference, if (initialize) .initialize else if (projected) .projected else .whole, operands.items));
                                 if (target) |destination| {
                                     if (initialize) {
-                                        try evaluate.assemble(destination, store.value, &operations);
+                                        try evaluate.assemble(destination, store.value, &operations, &operations);
                                     } else {
-                                        const first = operations.items.len;
-                                        try writeExpression(allocator, graph, boundary.items, &snapshots, destination, store.value, .pointee, &sites, &operations);
-                                        if (operations.items.len == first) return error.UnsupportedProjection;
-                                        for (operations.items[first..]) |*op| op.parallel_copy = true;
+                                        try commitSnapshot(allocator, &operations, pending_write.items);
                                         for (destination.layout) |leaf| {
                                             if (leaf.binding == destination.key and leaf.stored_observation)
                                                 try reflectProjection(allocator, graph, boundary.items, leaf, &operations);
@@ -3744,18 +3726,6 @@ pub const FunctionEffects = struct {
         // traversing the references stored inside it.
         const ReferenceBoundary = union(enum) { input, through: usize, contents, lend, result, local: enum { stable, movable } };
 
-        fn ownerRecordLiteral(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, initializer: Site) bool {
-            const literal = graph.node(initializer).content;
-            if (literal != .struct_value_literal) return false;
-            const fields = value_shape.describe(graph, ty).literalFields() orelse return false;
-            if (fields.len != literal.struct_value_literal.fields.len or !value_shape.independentFields(graph, ty)) return false;
-            for (graph.fields.items[fields.start..][0..fields.len]) |field| {
-                const part = value_shape.transport(graph, field.ty);
-                if (!part.copyable and !part.movesOwner()) return false;
-            }
-            return true;
-        }
-
         // A subtree loses its contents and field versions together.
         // References stored inside it do not own their referents.
         fn retireSubtree(allocator: std.mem.Allocator, inputs: []const Port, values: []const Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction), disposal: DiagnosticId) !void {
@@ -4360,8 +4330,20 @@ pub const FunctionEffects = struct {
             });
         }
 
-        // Evaluate against the current flow node and a fixed layout. All
-        // consumers emit ordered instructions and use the same site IDs.
+        const Instructions = std.ArrayList(effect_instruction.Instruction);
+
+        // Only the installations share the old memory version. Source
+        // validation can include a traversal, access or custody check.
+        fn commitSnapshot(allocator: std.mem.Allocator, operations: *Instructions, writes: []effect_instruction.Instruction) !void {
+            for (writes) |*write| {
+                if (write.operation == .property and write.operation.property.target.kind.requiresDisposition())
+                    return error.UnsupportedProjection;
+                write.parallel_copy = true;
+            }
+            try operations.appendSlice(allocator, writes);
+        }
+
+        // Evaluate against the current flow node and a fixed layout.
         const Evaluation = struct {
             allocator: std.mem.Allocator,
             graph: *const Graph.GlobalSemanticGraph,
@@ -4397,8 +4379,8 @@ pub const FunctionEffects = struct {
 
                 // Walk written fields in evaluation order. The first captured
                 // value supplies a whole subtree. Never reopen its initializer.
-                if (update.layout) |layout| return ev.assemble(OperandPort.view(layout, root, &.{}), root, operations);
-                return ev.assemble(Port.view(ev.snapshots.aggregate_ports, update.binding orelse return error.InvalidInterface, &.{}), root, operations);
+                if (update.layout) |layout| return ev.assemble(OperandPort.view(layout, root, &.{}), root, operations, operations);
+                return ev.assemble(Port.view(ev.snapshots.aggregate_ports, update.binding orelse return error.InvalidInterface, &.{}), root, operations, operations);
             }
 
             // Establish the discriminant without publishing a value. Even
@@ -4418,49 +4400,121 @@ pub const FunctionEffects = struct {
                 }
             }
 
-            fn assemble(ev: *const Evaluation, target: anytype, value: Site, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+            // A fresh owner is assembled directly into vacant storage.
+            // Copyable values can overlap their destination. Emit their
+            // reads in source order and commit their writes together.
+            fn assemble(ev: *const Evaluation, target: anytype, value: Site, reads: *Instructions, writes: *Instructions) anyerror!void {
                 const graph = ev.graph;
                 const types = @import("../global/types.zig");
                 const node = graph.node(value);
                 const ty = node.ty orelse return error.UnsupportedBody;
-                if (!value_shape.containsCustody(graph, ty)) {
-                    try ev.readArgument(value, operations);
-                    return writeExpression(ev.allocator, graph, ev.boundary, ev.snapshots, target, value, .value, ev.sites, operations);
-                }
+                const shape = value_shape.Value.fromType(graph, ty);
+                const owns = value_shape.containsCustody(graph, ty);
+                if (owns and reads != writes) return error.UnsupportedProjection;
+
                 if (ev.snapshots.evaluated(value)) |temporary| {
-                    const from = OperandPort.view(temporary.layout, value, &.{});
-                    return transferEvaluated(ev.allocator, from, target, .{
-                        .source = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.move_occupancy_step),
-                        .destination = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.cleanup_retirement_step),
-                        .carrier = .value,
-                    }, operations);
-                }
-                if (node.content == .choice_literal) {
+                    if (temporary.layout.len == 0) {
+                        // A scalar snapshot has one port. Packing a receipt
+                        // must still consume that port or reject the source.
+                        if (owns) return error.InvalidInterface;
+                        try ev.install(target, value, reads, writes);
+                    } else {
+                        try transferEvaluated(ev.allocator, OperandPort.view(temporary.layout, value, &.{}), target, .{
+                            .source = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.move_occupancy_step),
+                            .destination = try recordDiagnostic(ev.allocator, ev.sites, value, DiagnosticSite.cleanup_retirement_step),
+                            .carrier = if (owns) .value else .copy,
+                        }, writes);
+                    }
+                } else if (node.content == .choice_literal and (owns or value_shape.containsObservation(graph, ty))) {
                     const tag = try literalVariant(graph, value);
-                    try ev.selectVariant(target, tag, value, operations);
+                    try ev.selectVariant(target, tag, value, writes);
                     if (node.content.choice_literal.payload) |payload| {
-                        try ev.assemble(target.child(.{ .variant = tag }) orelse return error.InvalidInterface, payload, operations);
+                        try ev.assemble(target.child(.{ .variant = tag }) orelse return error.InvalidInterface, payload, reads, writes);
                         if (value_shape.containsCustody(graph, graph.node(payload).ty orelse return error.UnsupportedBody)) return;
                     }
-                    if (!types.hasDestructor(graph, ty)) return;
-                } else {
-                    if (!ownerRecordLiteral(graph, ty, value) or types.receiptKind(graph, ty) == .execution) return error.UnsupportedBody;
+                    if (types.hasDestructor(graph, ty)) try ev.claim(target, value, writes);
+                } else if (node.content == .struct_value_literal and !shape.carries_address) {
                     const literal = node.content.struct_value_literal;
+                    const fields = shape.shape.literalFields() orelse return error.UnsupportedBody;
+                    if (fields.len != literal.fields.len or !value_shape.independentFields(graph, ty)) return error.UnsupportedBody;
+                    if (owns and types.receiptKind(graph, ty) == .execution) return error.UnsupportedBody;
                     for (graph.value_fields.items[literal.fields.start..][0..literal.fields.len], 0..) |field, pos| {
                         const name = graph.text(field.name);
                         const index: u32 = if (pos < literal.dispatch_prefix_positional_count or name.len == 0) @intCast(pos) else (types.findField(graph, ty, name) orelse return error.InvalidInterface).index;
+                        if (owns) {
+                            const part = value_shape.transport(graph, graph.fields.items[fields.start + index].ty);
+                            if (!part.copyable and !part.movesOwner()) return error.UnsupportedBody;
+                        }
                         if (target.child(.{ .field = index })) |child| {
-                            try ev.assemble(child, field.value, operations);
+                            try ev.assemble(child, field.value, reads, writes);
                         } else {
                             if (value_shape.containsCustody(graph, graph.node(field.value).ty orelse return error.UnsupportedBody)) return error.UnsupportedProjection;
-                            try ev.readArgument(field.value, operations);
+                            try ev.readArgument(field.value, reads);
                         }
                     }
+                    if (owns) try ev.claim(target, value, writes);
+                } else {
+                    if (owns) return error.UnsupportedBody;
+                    try ev.readArgument(value, reads);
+                    const source = if (node.content == .move_value) node.content.move_value else value;
+                    try ev.install(target, source, reads, writes);
                 }
-                try appendAccessCheck(ev.allocator, ev.sites, operations, value, DiagnosticSite.result_vacancy_step, .{
+
+                // Occupancy belongs to the destination place, independently
+                // of the active tag, receipt or saved observation.
+                if (target.prefix.len == 0) {
+                    for (target.layout) |leaf| {
+                        const path = target.member(leaf) orelse continue;
+                        const kind = leaf.property.kind;
+                        if (path.len != 0 and (kind == .value_occupied or kind == .local_control))
+                            try writes.append(ev.allocator, booleanWrite(leaf.property, true));
+                    }
+                }
+            }
+
+            fn claim(ev: *const Evaluation, target: anytype, value: Site, writes: *Instructions) !void {
+                try appendAccessCheck(ev.allocator, ev.sites, writes, value, DiagnosticSite.result_vacancy_step, .{
                     .target = try target.custody(),
                     .action = .acquire_custody,
                 });
+            }
+
+            // Leaf values or a stored aggregate. Literal projections were
+            // consumed during construction, never searched by destination.
+            fn install(ev: *const Evaluation, destination: anytype, root: Site, reads: *Instructions, writes: *Instructions) !void {
+                for (destination.layout) |leaf| {
+                    const member = destination.member(leaf) orelse continue;
+                    const target = leaf.property;
+                    const source = ValueSource{ .site = root, .path = member };
+                    switch (target.kind) {
+                        .variant_tag => if (member.len != 0) {
+                            const tag = try source.property(ev.allocator, ev.graph, ev.boundary, ev.snapshots, .variant_tag);
+                            try writes.append(ev.allocator, .{ .operation = .{ .property = .{ .target = target, .source = tag, .action = .copy } } });
+                        },
+                        .reference_origin => {
+                            const reference = try resolveStoredObservation(ev.graph, ev.allocator, ev.boundary, ev.snapshots, root, member, .{ .read = .{ .sites = ev.sites, .operations = reads } });
+                            if (reference) |ref| try transportObservation(ev.allocator, target.region, ref, root, ev.sites, writes) else try clearObservation(ev.allocator, target.region, writes);
+                        },
+                        .acquisition_receipt => {
+                            // Only packing a genuine acquisition moves this
+                            // leaf. Transported aggregates keep inactive leaves.
+                            const receipt = try source.property(ev.allocator, ev.graph, ev.boundary, ev.snapshots, .acquisition_receipt);
+                            try appendAccessCheck(ev.allocator, ev.sites, reads, root, DiagnosticSite.receipt_required_step, .{
+                                .target = receipt,
+                                .action = .{ .require_available = true },
+                            });
+                            try appendAccessCheck(ev.allocator, ev.sites, writes, root, DiagnosticSite.receipt_vacancy_step, .{
+                                .target = target,
+                                .source = receipt,
+                                .action = .move_linear,
+                            });
+                        },
+                        // Only the value's tokens move. A reference field
+                        // can share its path with custody of the referent.
+                        .execution_receipt, .value_custody => return error.UnsupportedProjection,
+                        else => {},
+                    }
+                }
             }
 
             // Match has already checked the tag and the envelope. Read
@@ -4487,6 +4541,10 @@ pub const FunctionEffects = struct {
                 if (fact == .initialization or (fact == .choice_tag and operand.content == .choice_literal))
                     return ev.readPlain(expression, reads);
                 switch (operand.content) {
+                    .function_call => |call| {
+                        if (referenceCopyOperand(ev.graph, call)) |source| return ev.readArgument(source, reads);
+                        return ev.readPlain(expression, reads);
+                    },
                     .binding_use => try accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, expression, .read, ev.sites, reads),
                     .bool_literal, .int_literal, .float_literal, .char_literal => {},
                     .address_of => {
@@ -5265,30 +5323,6 @@ pub const FunctionEffects = struct {
                 };
             }
 
-            fn project(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, root: Site, path: []const Projection) !?ValueSource {
-                var current = root;
-                for (path, 0..) |step, index| {
-                    if (snapshots.evaluated(current) != null) return .{ .site = current, .path = path[index..] };
-                    switch (graph.node(current).content) {
-                        .choice_literal, .struct_value_literal => current = try child(graph, current, step) orelse return null,
-                        else => return .{ .site = current, .path = path[index..] },
-                    }
-                }
-                return .{ .site = current, .path = &.{} };
-            }
-
-            const Tag = union(enum) { literal: bool, port: Property };
-
-            // A tag belongs to the enclosing choice, even for an empty variant.
-            fn tag(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const Port, snapshots: *const Snapshots, root: Site, path: []const Projection) !Tag {
-                const last = path.len - 1;
-                const envelope = try project(graph, snapshots, root, path[0..last]) orelse return .{ .literal = false };
-                if (snapshots.evaluated(envelope.site) == null and graph.node(envelope.site).content == .choice_literal)
-                    return .{ .literal = path[last].variant == try literalVariant(graph, envelope.site) };
-                const source = ValueSource{ .site = envelope.site, .path = path[last - envelope.path.len ..] };
-                return .{ .port = try source.property(allocator, graph, boundary, snapshots, .variant_tag) };
-            }
-
             fn property(source: ValueSource, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, kind: Property.Kind) !Property {
                 var fields: std.ArrayList(Projection) = .empty;
                 defer fields.deinit(allocator);
@@ -5309,75 +5343,6 @@ pub const FunctionEffects = struct {
                 return place.property(boundary, snapshots.aggregate_ports, path, kind) orelse return unsupported;
             }
         };
-
-        // Copy non-owning fields and pack acquisition evidence.
-        // Owners and extracted payloads travel through evaluated views.
-        fn writeExpression(
-            allocator: std.mem.Allocator,
-            graph: *const Graph.GlobalSemanticGraph,
-            boundary: []const Port,
-            snapshots: *const Snapshots,
-            destination: anytype,
-            root: Site,
-            route: enum { value, pointee },
-            sites: *Sites,
-            operations: *std.ArrayList(effect_instruction.Instruction),
-        ) !void {
-            for (destination.layout) |leaf| {
-                const member = destination.member(leaf) orelse continue;
-                if (route == .pointee and !leaf.stored_observation) continue;
-                if (leaf.property.kind == .variant_tag and member.len == 0) continue;
-                const target = leaf.property;
-                switch (target.kind) {
-                    // Evaluation has checked the source once. Commit each
-                    // destination leaf without evaluating its initializer again.
-                    .value_occupied, .local_control => {
-                        if (route == .value and leaf.projections.len != 0 and
-                            (target.kind == .local_control or destination.prefix.len == 0))
-                            try operations.append(allocator, booleanWrite(target, true));
-                        continue;
-                    },
-                    .custody, .value_custody, .variant_tag, .acquisition_receipt, .execution_receipt, .reference_origin => {},
-                    else => continue,
-                }
-                if (target.kind == .variant_tag) {
-                    const tag = try ValueSource.tag(graph, allocator, boundary, snapshots, root, member);
-                    try operations.append(allocator, switch (tag) {
-                        .literal => |active| booleanWrite(target, active),
-                        .port => |property| .{ .operation = .{ .property = .{ .target = target, .source = property, .action = .copy } } },
-                    });
-                    continue;
-                }
-                const source = try ValueSource.project(graph, snapshots, root, member);
-                const node = if (source) |src| graph.node(src.site).content else null;
-                switch (target.kind) {
-                    .reference_origin => {
-                        const reference = if (source) |src| try resolveStoredObservation(graph, allocator, boundary, snapshots, src.site, src.path, .{ .read = .{ .sites = sites, .operations = operations } }) else null;
-                        if (reference) |ref| try transportObservation(allocator, target.region, ref, root, sites, operations) else try clearObservation(allocator, target.region, operations);
-                    },
-                    .custody, .value_custody => return error.UnsupportedProjection,
-                    .acquisition_receipt, .execution_receipt => {
-                        const receipt: ?Property = if (source) |src| receipt: {
-                            const origin = try src.property(allocator, graph, boundary, snapshots, target.kind);
-                            // Packing a bare address must present a live receipt.
-                            // Moving an aggregate may transport inactive leaves.
-                            if (target.kind == .acquisition_receipt and node.? == .binding_use and src.path.len == 0)
-                                try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_required_step, .{
-                                    .target = origin,
-                                    .action = .{ .require_available = true },
-                                });
-                            break :receipt origin;
-                        } else null;
-                        try appendAccessCheck(allocator, sites, operations, root, DiagnosticSite.receipt_vacancy_step, .{
-                            .target = target,
-                            .source = receipt,
-                            .action = if (receipt != null) .move_linear else .{ .require_available = false },
-                        });
-                    },
-                    else => unreachable,
-                }
-            }
-        }
 
         fn literalField(graph: *const Graph.GlobalSemanticGraph, site: Site, projection: Projection) !Site {
             const node = graph.node(site);
@@ -7081,12 +7046,6 @@ pub const FunctionEffects = struct {
                 } else {
                     try transferEvaluated(allocator, source, Port.view(values, self.binding.?, &.{}), move, operations);
                 }
-            }
-
-            fn transfer(self: ValueWrite, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, boundary: []const Port, snapshots: *const Snapshots, source: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-                if (self.layout) |layout| return writeExpression(allocator, graph, boundary, snapshots, OperandPort.view(layout, self.operand, &.{}), source, .value, sites, operations);
-                const to = Port.view(snapshots.aggregate_ports, self.binding orelse return error.UnsupportedBody, self.field orelse &.{});
-                return writeExpression(allocator, graph, boundary, snapshots, to, source, .value, sites, operations);
             }
         };
 

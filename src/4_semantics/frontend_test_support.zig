@@ -2755,6 +2755,45 @@ test "production compositional safety transports nested optional references thro
     }
 }
 
+test "compositional stores capture a structural RHS before installing any field" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.ref: &Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Box := (.a: &Int32, .b: &Int32, .c: &Int32)
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    p :: Int32 = 1
+        \\    q :: Int32 = 2
+        \\    r :: Int32 = 3
+        \\    x :: Item = (.ref = &r)
+        \\    box :: Box = (.a = &p, .b = &q, .c = &p)
+    ;
+    // Reading x.ref checks its owner's custody between the two swapped
+    // projections. No sibling may see an earlier field of the new box.
+    const swap = "\n    box = (.b = box.a, .c = x.ref, .a = box.b)\n";
+    const read =
+        \\    if box.a& != 2 or box.b& != 1 or box.c& != 3 { abort }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "capture_and_swap",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ swap ++ read }},
+    }, .{}));
+    inline for (.{ "p", "q", "r" }, .{ "b& != 1", "a& != 2", "c& != 3" }) |expired, marker| {
+        _ = try environment.check(.{
+            .name = "capture_and_swap_expired_" ++ expired,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ swap ++ "    dst :: Int32\n    relocate($&" ++ expired ++ ", $&dst)\n" ++ read }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = marker },
+        });
+    }
+    _ = try environment.check(.{
+        .name = "capture_and_swap_dead_source",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    deinit(.self = $&x)" ++ swap ++ read }},
+        .diagnostic = .{ .message = "cannot read an uninitialized value", .marker = "ref, .a = box.b)" },
+    });
+}
+
 test "production compositional safety replaces a record from a snapshot of its fields" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
