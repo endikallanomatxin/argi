@@ -561,13 +561,15 @@ pub const EffectSummary = struct {
         }
 
         // Earlier checks constrain only paths that reach this check.
-        fn recordCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
-            const operand = self.followKnownDecision(original.operand);
-            if (original.use.suspension() != null) {
-                try self.appendCheck(allocator, .{ .operand = operand, .origin = null, .expected = true, .use = original.use });
+        fn recordCheck(self: *Builder, allocator: std.mem.Allocator, incoming: Check) !bool {
+            if (incoming.use.suspension() != null) {
+                try self.appendCheck(allocator, .{ .operand = self.followKnownDecision(incoming.operand), .origin = null, .expected = true, .use = incoming.use });
                 self.returns_grants = true;
                 return true;
             }
+            var original = incoming;
+            const operand = try self.reachingGrant(allocator, self.followKnownDecision(incoming.operand));
+            original.operand = operand;
             switch (original.use) {
                 .unloaned, .holds_copy, .holds_execution => {
                     const grant = self.effect.nodes.items[@intFromEnum(operand)];
@@ -731,7 +733,12 @@ pub const EffectSummary = struct {
         }
 
         fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
-            const resolved = self.followKnownDecision(original);
+            const root = self.followKnownDecision(original);
+            const port = self.effect.outputs.items.len;
+            const resolved = if (self.returns_grants and self.effect.ports[port].kind.isGrant())
+                try self.reachingGrant(allocator, root)
+            else
+                root;
             var term = resolved;
             // Checked entry values are interchangeable on a normal exit.
             // Keep conditional updates in their storage coordinates so a
@@ -1494,34 +1501,39 @@ pub const EffectSummary = struct {
             }
         };
 
-        fn releaseGrants(self: *Builder, allocator: std.mem.Allocator, until: elementary.LoanEnd, token: Id) !void {
+        // A release can be bound to a concrete suspension here or much
+        // later when a caller supplies its grant. Only preceding returns
+        // can affect this use. The normal exit sees the entire sequence.
+        fn reachingGrant(self: *Builder, allocator: std.mem.Allocator, value: Id) !Id {
+            if (!self.returns_grants) return value;
+            var current = value;
+            const initial = self.effect.nodes.items[@intFromEnum(current)];
+            if (initial != .select and initial != .suspended) return current;
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
-            for (self.effect.ports, self.effect.outputs.items, 0..) |property, old, port| {
-                if (!property.kind.isGrant()) continue;
-                const node = self.effect.nodes.items[@intFromEnum(old)];
-                if (node != .select and node != .suspended) continue;
-                const value = try mapTerms(self, allocator, old, Resume{ .token = token, .until = until }, &resolved);
-                if (value == old) continue;
-                self.replaceOutput(port, value);
-                self.effect.checks_only = false;
+            for (self.effect.checks.items) |root| {
+                const until = root.use.suspension() orelse continue;
+                const token = self.followKnownDecision(root.operand);
+                if (self.effect.nodes.items[@intFromEnum(token)] == .absent_receipt) continue;
+                resolved.clearRetainingCapacity();
+                current = try mapTerms(self, allocator, current, Resume{ .token = token, .until = until }, &resolved);
             }
+            return current;
         }
 
-        fn reduceReturns(self: *Builder, allocator: std.mem.Allocator) !void {
+        fn projectReturns(self: *Builder) void {
             var kept: usize = 0;
             for (self.effect.checks.items) |root| {
-                if (root.use.suspension()) |kind| {
+                if (root.use.suspension() != null) {
                     const id = self.followKnownDecision(root.operand);
                     const value = self.effect.nodes.items[@intFromEnum(id)];
-                    if (self.effect.has_normal_exit and value != .absent_receipt)
-                        try self.releaseGrants(allocator, kind, id);
-                    if (!self.effect.has_normal_exit or value == .fresh_receipt or value == .absent_receipt) {
+                    if (value == .fresh_receipt or value == .absent_receipt) {
                         self.removeRoot(root.operand);
                         continue;
                     }
                     // An input names obligations in the caller's frame.
                     // Expose the return even if this frame mentions none.
+                    // A later check can still depend on it before divergence.
                     self.effect.checks_only = false;
                 }
                 self.effect.checks.items[kept] = root;
@@ -1531,7 +1543,7 @@ pub const EffectSummary = struct {
         }
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
-            if (self.returns_grants) try self.reduceReturns(allocator);
+            if (self.returns_grants) self.projectReturns();
             // On a terminal path only diagnostics are observable. Silent
             // checks after the last diagnostic cannot affect its reachability.
             if (!self.effect.has_normal_exit) {
@@ -1969,11 +1981,22 @@ pub const EffectSummary = struct {
             builder.entry = .{ .exits = prefix.?.outputs.items, .copy = &entry.terms };
         }
         const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
+        if (!try applyStream(&builder, allocator, coordinates, instructions)) return builder.sealTerminal(allocator);
+        for (ports, 0..) |_, port|
+            try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
+        builder.effect.checks_only = builder.writes.count() == 0 and (prefix == null or prefix.?.checks_only);
+        return builder.seal(allocator);
+    }
+
+    // All operations see the current definitions, including writes earlier
+    // in the same expression. Only the enclosing publisher closes the DAG.
+    fn applyStream(builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, instructions: anytype) anyerror!bool {
+        const ports = builder.effect.ports;
         var copies: ParallelCopy = .{};
         defer copies.pending.deinit(allocator);
         while (try instructions.next(allocator)) |instruction| {
             if (!instruction.parallel_copy) {
-                try copies.commit(allocator, &builder);
+                try copies.commit(allocator, builder);
             } else switch (instruction.operation) {
                 .observe => {},
                 .property => |op| switch (op.action) {
@@ -1998,7 +2021,7 @@ pub const EffectSummary = struct {
                         .operand = try builder.intern(allocator, .{ .ambient = permission }),
                         .origin = instruction.diagnostic orelse return error.InvalidProperty,
                         .expected = true,
-                    })) return builder.sealTerminal(allocator);
+                    })) return false;
                     continue;
                 },
                 .open_lexical_storage => |storage| {
@@ -2015,14 +2038,14 @@ pub const EffectSummary = struct {
                     const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse return error.InvalidInterface;
                     const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
                     if (!try builder.checkAvailable(allocator, receipt, true, instruction.diagnostic))
-                        return builder.sealTerminal(allocator);
+                        return false;
                     if (!try builder.requireVacantStorage(
                         allocator,
                         try builder.read(allocator, backing, ports),
                         try builder.read(allocator, occupancy, ports),
                         try builder.read(allocator, custody, ports),
                         storage.vacant,
-                    )) return builder.sealTerminal(allocator);
+                    )) return false;
 
                     // Retain the identity in a non-consumable property
                     // before clearing the slot that granted authorization.
@@ -2049,23 +2072,23 @@ pub const EffectSummary = struct {
                     const detached = !coordinates.contains(.{ .region = destination, .kind = .generation }) and
                         coordinates.contains(.{ .region = destination, .kind = .backing_valid });
                     const capture = source.observation.kind == .generation;
-                    const live = if (capture or detached) try Observation.component(&builder, allocator, coordinates, source, .backing_valid) else Id.no;
+                    const live = if (capture or detached) try Observation.component(builder, allocator, coordinates, source, .backing_valid) else Id.no;
                     if (capture and !try builder.recordCheck(allocator, .{
                         .operand = live,
                         .expected = true,
                         .origin = instruction.diagnostic,
-                    })) return builder.sealTerminal(allocator);
+                    })) return false;
 
                     // Read both complete terms before committing any component.
                     // Neither operand needs a separate slot to name its origin.
-                    var saved = try Observation.load(&builder, allocator, coordinates, source);
+                    var saved = try Observation.load(builder, allocator, coordinates, source);
                     if (bound) |anchor| {
                         if (!try builder.recordCheck(allocator, .{
-                            .operand = try Observation.component(&builder, allocator, coordinates, anchor, .backing_valid),
+                            .operand = try Observation.component(builder, allocator, coordinates, anchor, .backing_valid),
                             .expected = true,
                             .origin = instruction.diagnostic,
-                        })) return builder.sealTerminal(allocator);
-                        const other = try Observation.load(&builder, allocator, coordinates, anchor);
+                        })) return false;
+                        const other = try Observation.load(builder, allocator, coordinates, anchor);
                         const name = if (transfer.mode == .select_slot) try builder.freshName() else null;
                         for ([_]*Id{ &saved.origin, &saved.snapshot }, [_]Id{ other.origin, other.snapshot }) |target, dependency| {
                             const pair = [2]Id{ target.*, dependency };
@@ -2085,7 +2108,7 @@ pub const EffectSummary = struct {
                     for ([_]Property.Kind{ .reference_origin, .generation_snapshot, .backing_valid }, [_]Id{ saved.origin, saved.snapshot, if (capture) .yes else live }) |kind, value| {
                         if (kind == .backing_valid and !detached) continue;
                         const target = coordinates.get(.{ .region = destination, .kind = kind }) orelse return error.InvalidInterface;
-                        try copies.write(allocator, &builder, instruction.parallel_copy, target, kind, value);
+                        try copies.write(allocator, builder, instruction.parallel_copy, target, kind, value);
                     }
                     if (moving) {
                         const absent = try builder.intern(allocator, .absent_observation);
@@ -2100,7 +2123,7 @@ pub const EffectSummary = struct {
                     const receipt = coordinates.get(loan.receipt) orelse return error.InvalidInterface;
                     const site = instruction.diagnostic orelse return error.InvalidProperty;
                     if (!try builder.checkAvailable(allocator, receipt, true, site))
-                        return builder.sealTerminal(allocator);
+                        return false;
                     const token = try builder.read(allocator, receipt, ports);
                     for ([_]Property.Kind{ .read_authority, .authority }) |kind| {
                         const port = coordinates.get(.{ .region = loan.region, .kind = kind }) orelse return error.InvalidInterface;
@@ -2117,23 +2140,15 @@ pub const EffectSummary = struct {
                             .expected = true,
                             .origin = site,
                             .use = if (!claim) .predicate else if (loan.until == .copied) .holds_copy else .holds_execution,
-                        })) return builder.sealTerminal(allocator);
+                        })) return false;
                         if (shared) continue;
                         switch (loan.phase) {
                             .lend => try builder.write(allocator, port, kind, try builder.intern(allocator, .{
                                 .suspended = .{ .parts = .{ prior, token }, .until = loan.until },
                             })),
                             .enter_worker => try builder.write(allocator, port, kind, if (loan.mode == .exclusive) .yes else .no),
-                            .restore => {},
+                            .require => {},
                         }
-                    }
-                    if (loan.phase == .restore) {
-                        _ = try builder.recordCheck(allocator, .{
-                            .operand = token,
-                            .expected = true,
-                            .origin = null,
-                            .use = if (loan.until == .copied) .copied else .completed,
-                        });
                     }
                     continue;
                 },
@@ -2150,7 +2165,7 @@ pub const EffectSummary = struct {
                             .use = .unloaned,
                             .expected = true,
                             .origin = instruction.diagnostic,
-                        })) return builder.sealTerminal(allocator);
+                        })) return false;
                     }
                     if (scope) {
                         if (!Property.isLexicalRegion(region)) return error.InvalidProperty;
@@ -2163,14 +2178,14 @@ pub const EffectSummary = struct {
                             .other = vacant,
                             .expected = !retire,
                             .origin = instruction.diagnostic,
-                        })) return builder.sealTerminal(allocator);
+                        })) return false;
                         if (vacant) |value| {
                             const occupancy = coordinates.get(.{ .region = region, .kind = .occupancy }) orelse return error.InvalidInterface;
                             if (!try builder.recordCheck(allocator, .{
                                 .operand = try builder.read(allocator, occupancy, ports),
                                 .expected = false,
                                 .origin = instruction.diagnostic,
-                            })) return builder.sealTerminal(allocator);
+                            })) return false;
                             try builder.write(allocator, permission, .custody, value);
                         }
                     }
@@ -2187,14 +2202,17 @@ pub const EffectSummary = struct {
                     }
                     continue;
                 },
-                .access_observation => return error.UnsupportedBody,
+                .access_observation => |access| {
+                    if (!try applyObservation(builder, allocator, coordinates, access)) return false;
+                    continue;
+                },
                 .stop => {
                     _ = try builder.recordCheck(allocator, .{
                         .operand = .no,
                         .expected = true,
                         .origin = instruction.diagnostic,
                     });
-                    return builder.sealTerminal(allocator);
+                    return false;
                 },
                 .reflect_projection => |projection| {
                     const left = coordinates.get(projection.containers[0]) orelse return error.InvalidInterface;
@@ -2214,7 +2232,7 @@ pub const EffectSummary = struct {
                     continue;
                 },
                 .require_separation => |separation| {
-                    if (!try builder.requireSeparate(allocator, coordinates, separation.operands, separation.relation, instruction.diagnostic)) return builder.sealTerminal(allocator);
+                    if (!try builder.requireSeparate(allocator, coordinates, separation.operands, separation.relation, instruction.diagnostic)) return false;
                     continue;
                 },
             };
@@ -2228,13 +2246,13 @@ pub const EffectSummary = struct {
                         .fresh => fresh: {
                             if (!property.kind.isReceipt()) break :fresh try builder.fresh(allocator);
                             if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
-                                return builder.sealTerminal(allocator);
+                                return false;
                             break :fresh try builder.intern(allocator, .{ .fresh_receipt = .{ .name = try builder.freshName() } });
                         },
                         .acquire_custody => acquire: {
                             const diagnostic = instruction.diagnostic orelse return error.InvalidProperty;
                             if (!try builder.checkAvailable(allocator, port, false, diagnostic))
-                                return builder.sealTerminal(allocator);
+                                return false;
                             break :acquire try builder.freshIdentity(allocator, .fresh_custody);
                         },
                         .clear_custody => try builder.intern(allocator, .vacant_custody),
@@ -2257,7 +2275,7 @@ pub const EffectSummary = struct {
                         },
                         else => unreachable,
                     };
-                    try copies.write(allocator, &builder, instruction.parallel_copy, port, property.kind, value);
+                    try copies.write(allocator, builder, instruction.parallel_copy, port, property.kind, value);
                 },
                 .require, .authorize => {
                     if (!std.meta.eql(property, operation.operand())) return error.UnsupportedProjection;
@@ -2267,12 +2285,12 @@ pub const EffectSummary = struct {
                         .expected = if (operation.action == .authorize) true else operation.action.require,
                         .origin = instruction.diagnostic,
                         .use = if (operation.action == .authorize) .authorization else .predicate,
-                    })) return builder.sealTerminal(allocator);
+                    })) return false;
                 },
                 .issue_receipt_if => {
                     const success = coordinates.get(operation.operand()) orelse return error.InvalidInterface;
                     if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
-                        return builder.sealTerminal(allocator);
+                        return false;
                     const value = try builder.intern(allocator, .{ .select = .{
                         .control = true,
                         .read = success,
@@ -2288,7 +2306,7 @@ pub const EffectSummary = struct {
                     const value = try builder.read(allocator, source, ports);
                     const absent = try builder.intern(allocator, if (property.kind.isCustody()) .vacant_custody else .absent_receipt);
                     if (!try builder.checkAvailable(allocator, port, false, instruction.diagnostic))
-                        return builder.sealTerminal(allocator);
+                        return false;
                     try builder.write(allocator, source, operation.operand().kind, absent);
                     try builder.write(allocator, port, property.kind, value);
                 },
@@ -2300,7 +2318,7 @@ pub const EffectSummary = struct {
                         .other = vacant,
                         .origin = instruction.diagnostic,
                         .use = .destroy,
-                    })) return builder.sealTerminal(allocator);
+                    })) return false;
                     try builder.write(allocator, port, property.kind, vacant);
                 },
                 .release_loan => |event| {
@@ -2321,7 +2339,7 @@ pub const EffectSummary = struct {
                         else => unreachable,
                     };
                     if (!try builder.checkAvailable(allocator, port, available, instruction.diagnostic))
-                        return builder.sealTerminal(allocator);
+                        return false;
                     if (operation.action == .consume_receipt)
                         try builder.write(allocator, port, property.kind, try builder.intern(allocator, .absent_receipt));
                 },
@@ -2335,15 +2353,12 @@ pub const EffectSummary = struct {
                         .expected = expected,
                         .origin = instruction.diagnostic,
                         .other = if (location) try builder.intern(allocator, .{ .storage_identity = other }) else try builder.read(allocator, other, ports),
-                    })) return builder.sealTerminal(allocator);
+                    })) return false;
                 },
             }
         }
-        try copies.commit(allocator, &builder);
-        for (ports, 0..) |_, port|
-            try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
-        builder.effect.checks_only = builder.writes.count() == 0 and (prefix == null or prefix.?.checks_only);
-        return builder.seal(allocator);
+        try copies.commit(allocator, builder);
+        return true;
     }
 
     fn acquireOnInterface(self: *const EffectSummary, allocator: std.mem.Allocator, outcome: Property, receipt: Property, diagnostic: DiagnosticId) ![2]EffectSummary {
@@ -2939,7 +2954,10 @@ pub const EffectSummary = struct {
             owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
         const coordinates = &owner.coordinates.?;
         const port = coordinates.get(origin) orelse return error.InvalidInterface;
-        const root = self.outputs.items[port];
+        return self.uniqueTarget(allocator, coordinates, self.outputs.items[port]);
+    }
+
+    fn uniqueTarget(self: *const EffectSummary, allocator: std.mem.Allocator, coordinates: *const Coordinates, root: Id) !?Target {
         const target = self.contentsTarget(root);
         const node = self.nodes.items[@intFromEnum(target)];
         if (node != .select) {
@@ -3221,9 +3239,11 @@ pub const EffectSummary = struct {
                 .write => |write| {
                     const destination = write.destination;
                     if (cell == destination) return write.value;
-                    // Independent value slots include saved observations.
-                    // Reflecting a write onto them would refresh stale copies.
-                    if (!kind.followsStorageAlias()) return missing.?;
+                    // In a live stream, write the selected definitions. The
+                    // ordinary write frontier already propagates them to
+                    // aliases. Only a frozen call exit needs the reflection
+                    // here. Saved observations never follow an alias write.
+                    if (self.versions == null or !kind.followsStorageAlias()) return missing.?;
                     const overlaps = builder.known_alias.get(
                         builder.effect.ports[destination].region,
                         region,
@@ -3374,14 +3394,13 @@ pub const EffectSummary = struct {
             return .{ .target = pair[0], .bound = pair[1], .names = names };
         }
 
-        fn validate(self: Observation, builder: *Builder, allocator: std.mem.Allocator, versions: StorageVersions, coordinates: *const Coordinates, checked_inputs: ?[]const u32, diagnostics: elementary.Instruction.ObservationAccess.Validation) !bool {
+        fn validate(self: Observation, builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, checked_inputs: ?[]const u32, diagnostics: elementary.Instruction.ObservationAccess.Validation) !bool {
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
             for ([_]Property.Kind{ .backing_valid, .generation }, [_]DiagnosticId{ diagnostics.backing, diagnostics.temporal }) |kind, diagnostic| {
                 const temporal = kind != .backing_valid;
                 const value = try mapTerms(builder, allocator, self.origin, StorageSelection{
                     .selection = .{ .read = kind },
-                    .versions = versions,
                     .coordinates = coordinates,
                     .checked_inputs = checked_inputs,
                     .missing = if (!temporal) .no else try builder.intern(allocator, .absent_observation),
@@ -3441,30 +3460,15 @@ pub const EffectSummary = struct {
         }
     };
 
-    fn thenObservationAccess(self: *const EffectSummary, allocator: std.mem.Allocator, access: elementary.Instruction.ObservationAccess, phase: enum { complete, validate, commit }) !EffectSummary {
-        if (!self.has_normal_exit) return self.share();
-
-        var builder = try Builder.init(allocator, self.ports, self);
-        errdefer builder.effect.deinit(allocator);
-        defer builder.deinitScratch(allocator);
-        var imported = try builder.importPrefix(allocator, self);
-        const copied = &imported.terms;
-        defer copied.deinit(allocator);
-        if (!imported.passes) return builder.sealTerminal(allocator);
-
-        const owner = builder.effect.interface_owner.?;
-        if (owner.coordinates == null)
-            owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
-        const coordinates = &owner.coordinates.?;
-        const versions: StorageVersions = .{ .exits = self.outputs.items, .copy = copied };
-        builder.entry = versions;
+    fn applyObservation(builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, access: elementary.Instruction.ObservationAccess) anyerror!bool {
+        const ports = builder.effect.ports;
         var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer resolved.deinit(allocator);
         // Only a value access needs the saved generation. An availability
         // query or a post-cleanup commit follows an already checked place.
-        const position_only = access.use == .available or access.use == .commit or phase == .commit;
-        const loaded = if (position_only) null else try Observation.load(&builder, allocator, coordinates, access.source);
-        var location = if (loaded) |saved| saved.origin else try Observation.component(&builder, allocator, coordinates, access.source, .reference_origin);
+        const position_only = access.use == .available or access.use == .commit;
+        const loaded = if (position_only) null else try Observation.load(builder, allocator, coordinates, access.source);
+        var location = if (loaded) |saved| saved.origin else try Observation.component(builder, allocator, coordinates, access.source, .reference_origin);
         var consumed: ?ConsumeSelection = null;
         const slot = if (access.use == .read and access.use.read.consume == .slot) access.use.read.consume.slot else null;
         if (access.use == .read and access.use.read.consume != .none) {
@@ -3474,18 +3478,17 @@ pub const EffectSummary = struct {
         }
         const update_writer = access.use == .commit;
         const move = if (update_writer) access.use.commit else null;
-        var prepared: ?struct { source: u32, generation: Id } = null;
+        var prepared: ?struct { source: u32, generation: Id, token: Id } = null;
         var writer: ?struct { port: u32, snapshot: Id } = null;
         if (access.use == .available or update_writer) {
             const kind: Property.Kind = if (update_writer) .value_custody else access.use.available.kind;
             const member = if (update_writer) null else access.use.available.member;
-            if (phase != .complete or (update_writer and (access.source.through != null or access.source.originProperty() == null)) or
+            if ((update_writer and (access.source.through != null or access.source.originProperty() == null)) or
                 !kind.isCustody()) return error.InvalidProperty;
             // An unknown selection proves neither vacancy nor responsibility.
-            const value = try mapTerms(&builder, allocator, location, StorageSelection{
+            const value = try mapTerms(builder, allocator, location, StorageSelection{
                 .member = member,
                 .selection = .{ .read = kind },
-                .versions = versions,
                 .coordinates = coordinates,
                 .missing = null,
             }, &resolved);
@@ -3493,20 +3496,20 @@ pub const EffectSummary = struct {
             if (move) |transfer| {
                 if (transfer.source.kind != .value_custody and !(transfer.source.kind == .custody and Property.isLexicalRegion(transfer.source.region))) return error.InvalidProperty;
                 const source = coordinates.get(transfer.source) orelse return error.InvalidInterface;
+                const token = try builder.read(allocator, source, ports);
                 if (!try builder.checkAvailability(allocator, value, kind, false, transfer.occupied) or
-                    !try builder.checkAvailability(allocator, versions.at(source), kind, true, transfer.empty_source))
-                    return builder.sealTerminal(allocator);
-                prepared = .{ .source = source, .generation = try builder.fresh(allocator) };
+                    !try builder.checkAvailability(allocator, token, kind, true, transfer.empty_source))
+                    return false;
+                prepared = .{ .source = source, .token = token, .generation = try builder.fresh(allocator) };
             } else if (access.use == .available and !try builder.checkAvailability(allocator, value, kind, access.use.available.expected, access.use.available.diagnostic))
-                return builder.sealTerminal(allocator);
+                return false;
             if (update_writer) {
                 // Commit only the selected version. Re-reading the parent
                 // here would revive a loan invalidated by the RHS or cleanup.
                 const port = coordinates.get(.{ .region = access.source.selection().region, .kind = .generation_snapshot }) orelse return error.InvalidInterface;
-                const parent = try Projection.component(&builder, allocator, versions.at(port), .projected, 1);
-                const generation = if (prepared) |transfer| transfer.generation else try mapTerms(&builder, allocator, location, StorageSelection{
+                const parent = try Projection.component(builder, allocator, try builder.read(allocator, port, ports), .projected, 1);
+                const generation = if (prepared) |transfer| transfer.generation else try mapTerms(builder, allocator, location, StorageSelection{
                     .selection = .{ .read = .value_generation },
-                    .versions = versions,
                     .coordinates = coordinates,
                     .missing = null,
                 }, &resolved);
@@ -3522,27 +3525,47 @@ pub const EffectSummary = struct {
                 .write => |write| write.validation,
             };
             if (slot) |unavailable| {
-                if (!try observation.requirePresent(&builder, allocator, unavailable, &resolved))
-                    return builder.sealTerminal(allocator);
+                if (!try observation.requirePresent(builder, allocator, unavailable, &resolved))
+                    return false;
                 // Restrictions add obligations without changing the selection.
                 // A borrow grants read access only and cannot be peeled here.
-                while (Projection.shape(&builder, observation.origin) == .restricted) {
-                    const pair = try observation.split(&builder, allocator, .restricted);
-                    if (!try pair.bound.validate(&builder, allocator, versions, coordinates, null, validation)) return builder.sealTerminal(allocator);
+                while (Projection.shape(builder, observation.origin) == .restricted) {
+                    const pair = try observation.split(builder, allocator, .restricted);
+                    if (!try pair.bound.validate(builder, allocator, coordinates, null, validation)) return false;
                     observation = pair.target;
                 }
-                const selection = try observation.split(&builder, allocator, .dependent);
+                const selection = try observation.split(builder, allocator, .dependent);
                 consumed = .{ .names = selection.names.? };
-                if (!try selection.bound.validate(&builder, allocator, versions, coordinates, null, validation)) return builder.sealTerminal(allocator);
+                if (!try selection.bound.validate(builder, allocator, coordinates, null, validation)) return false;
                 observation = selection.target;
                 location = observation.origin;
             }
-            if (!try observation.validate(&builder, allocator, versions, coordinates, access.checked_inputs, validation)) return builder.sealTerminal(allocator);
+            if (!try observation.validate(builder, allocator, coordinates, access.checked_inputs, validation)) return false;
         }
 
-        const commit = phase != .validate and access.use == .write;
+        const commit = access.use == .write;
+        if (commit and access.use.write.operands.len != 0) {
+            // Keep the evaluated location while checking the RHS. These
+            // operations cannot retire its backing or consume its grant.
+            for (access.use.write.operands) |operand| switch (operand.operation) {
+                .property => |property| switch (property.action) {
+                    .require, .authorize, .require_identity, .require_location, .require_available => {},
+                    .set, .copy => if (!property.target.kind.isControl()) return error.UnsupportedProjection,
+                    else => return error.UnsupportedProjection,
+                },
+                .require_entry => {},
+                .access_observation => |nested| switch (nested.use) {
+                    .observe, .available => {},
+                    .read => |read| if (read.consume != .none) return error.UnsupportedProjection,
+                    .write, .commit => return error.UnsupportedProjection,
+                },
+                else => return error.UnsupportedProjection,
+            };
+            var rhs: elementary.Instruction.Cursor = .{ .remaining = access.use.write.operands };
+            if (!try applyStream(builder, allocator, coordinates, &rhs)) return false;
+        }
         const initialize = commit and access.use.write.mode != .projected;
-        if (phase != .validate and (access.use == .read or access.use == .write)) {
+        if (access.use == .read or access.use == .write) {
             const vacancy = commit and access.use.write.mode == .initialize;
             const requirements = [_]struct { kind: Property.Kind, diagnostic: ?DiagnosticId }{
                 .{ .kind = .read_authority, .diagnostic = if (commit) access.use.write.read_authority else access.use.read.authority },
@@ -3554,115 +3577,56 @@ pub const EffectSummary = struct {
             };
             for (requirements) |requirement| {
                 const diagnostic = requirement.diagnostic orelse continue;
-                const value = try mapTerms(&builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .versions = versions, .coordinates = coordinates, .missing = if (vacancy and requirement.kind == .occupancy) .yes else .no }, &resolved);
+                const value = try mapTerms(builder, allocator, location, StorageSelection{ .selection = .{ .read = requirement.kind }, .coordinates = coordinates, .missing = if (vacancy and requirement.kind == .occupancy) .yes else .no }, &resolved);
                 resolved.clearRetainingCapacity();
                 if (!try builder.recordCheck(allocator, .{ .operand = value, .expected = !(vacancy and requirement.kind == .occupancy), .origin = diagnostic }))
-                    return builder.sealTerminal(allocator);
+                    return false;
             }
         }
-        for (self.ports, 0..) |property, port| {
-            const value = versions.at(port);
+        if (access.use == .read and access.use.read.consume == .storage) {
+            const target = try builder.effect.uniqueTarget(allocator, coordinates, builder.followKnownDecision(location)) orelse return error.UnsupportedStorageEstablishment;
+            if (target.kind != .generation) return error.UnsupportedStorageEstablishment;
+            var retire: elementary.Instruction.Cursor = .{ .remaining = &.{.{
+                .operation = .{ .retire_storage = target.region },
+                .diagnostic = access.use.read.consume.storage,
+            }} };
+            return applyStream(builder, allocator, coordinates, &retire);
+        }
+        if (writer) |updated| try builder.write(allocator, updated.port, .generation_snapshot, updated.snapshot);
+        if (prepared) |transfer| try builder.write(allocator, transfer.source, ports[transfer.source].kind, try builder.intern(allocator, .vacant_custody));
+        if (prepared == null and consumed == null and !initialize) return true;
+        for (ports, 0..) |property, index| {
+            const port: u32 = @intCast(index);
+            const kind = property.kind;
             if (consumed) |selection| {
-                if (property.kind == .reference_origin or property.kind == .generation_snapshot) {
-                    const node = builder.effect.nodes.items[@intFromEnum(value)];
-                    if (node.operands()[0] != null) {
-                        try builder.appendOutput(allocator, try mapTerms(&builder, allocator, value, selection, &resolved));
-                        continue;
-                    }
-                }
+                if (kind != .reference_origin and kind != .generation_snapshot) continue;
+                const value = try builder.read(allocator, port, ports);
+                if (builder.effect.nodes.items[@intFromEnum(value)].operands()[0] == null) continue;
+                const next = try mapTerms(builder, allocator, value, selection, &resolved);
+                if (next != value) try builder.write(allocator, port, kind, next);
+                continue;
             }
-            if (writer) |updated| {
-                if (port == updated.port) {
-                    try builder.appendOutput(allocator, updated.snapshot);
-                    continue;
-                }
-            }
-            if (prepared) |transfer| {
-                if (port == transfer.source) {
-                    try builder.appendOutput(allocator, try builder.intern(allocator, .vacant_custody));
-                    continue;
-                }
-            }
-            const update: ?Id = if (prepared) |transfer| switch (property.kind) {
-                .value_custody => versions.at(transfer.source),
+            const replacement: Id = if (prepared) |transfer| switch (kind) {
+                .value_custody => transfer.token,
                 .value_generation => transfer.generation,
-                else => null,
-            } else if (initialize and property.kind == .occupancy) .yes else null;
-            const output = if (update) |replacement| updated: {
-                const selected = try mapTerms(&builder, allocator, location, StorageSelection{
-                    .selection = .{ .write = .{ .destination = @intCast(port), .value = replacement } },
-                    .versions = versions,
-                    .coordinates = coordinates,
-                    .missing = value,
-                }, &resolved);
-                resolved.clearRetainingCapacity();
-                break :updated selected;
-            } else value;
-            try builder.appendOutput(allocator, output);
+                else => continue,
+            } else if (kind == .occupancy) .yes else continue;
+            const value = try builder.read(allocator, port, ports);
+            const next = try mapTerms(builder, allocator, location, StorageSelection{
+                .selection = .{ .write = .{ .destination = port, .value = replacement } },
+                .coordinates = coordinates,
+                .missing = value,
+            }, &resolved);
+            resolved.clearRetainingCapacity();
+            if (next != value) try builder.write(allocator, port, kind, next);
         }
-        builder.effect.checks_only = self.checks_only and !initialize and !update_writer and consumed == null;
-        return builder.seal(allocator);
+        return true;
     }
 
-    pub fn thenAccessInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) anyerror!EffectSummary {
-        var current = self.share();
-        defer current.deinit(allocator);
-        var start: usize = 0;
-        for (operations, 0..) |instruction, position| {
-            if (instruction.operation != .access_observation) continue;
-            try current.applyInstructionSegment(allocator, operations[start..position]);
-            start = position + 1;
-            const access = instruction.operation.access_observation;
-            const staged = access.use == .write and access.use.write.operands.len != 0;
-            const checked = try current.thenObservationAccess(allocator, access, if (staged) .validate else .complete);
-            current.deinit(allocator);
-            current = checked;
-            if (current.has_normal_exit and access.use == .read and access.use.read.consume == .storage) {
-                const region = if (access.source.originProperty()) |origin| region: {
-                    const target = try current.selectedStorage(allocator, origin) orelse return error.UnsupportedStorageEstablishment;
-                    if (target.kind != .generation) return error.UnsupportedStorageEstablishment;
-                    break :region target.region;
-                } else access.source.region;
-                try current.applyInstructionSegment(allocator, &.{.{
-                    .operation = .{ .retire_storage = region },
-                    .diagnostic = access.use.read.consume.storage,
-                }});
-            }
-            if (staged and current.has_normal_exit) {
-                // Commit follows the evaluated pointer. Private control and
-                // initialization bits may change without retargeting it or
-                // retiring storage. Consuming a selection can clear aliases.
-                for (access.use.write.operands) |operand| switch (operand.operation) {
-                    .property => |property| switch (property.action) {
-                        .require, .authorize, .require_identity, .require_location, .require_available => {},
-                        .set, .copy => if (!property.target.kind.isControl()) return error.UnsupportedProjection,
-                        else => return error.UnsupportedProjection,
-                    },
-                    .require_entry => {},
-                    .access_observation => |nested| switch (nested.use) {
-                        .observe, .available => {},
-                        .read => |read| if (read.consume != .none) return error.UnsupportedProjection,
-                        .write, .commit => return error.UnsupportedProjection,
-                    },
-                    else => return error.UnsupportedProjection,
-                };
-                var evaluated = try current.thenAccessInstructions(allocator, access.use.write.operands);
-                defer evaluated.deinit(allocator);
-                const committed = try evaluated.thenObservationAccess(allocator, access, .commit);
-                current.deinit(allocator);
-                current = committed;
-            }
-        }
-        try current.applyInstructionSegment(allocator, operations[start..]);
-        return current.share();
-    }
-
-    fn applyInstructionSegment(self: *EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) !void {
-        if (operations.len == 0) return;
+    pub fn thenInstructions(self: *const EffectSummary, allocator: std.mem.Allocator, operations: []const elementary.Instruction) !EffectSummary {
+        if (operations.len == 0) return self.share();
         var stream: elementary.Instruction.Cursor = .{ .remaining = operations };
-        const next = try publishStream(allocator, self.ports, self, self, &stream);
-        self.deinit(allocator);
-        self.* = next;
+        return publishStream(allocator, self.ports, self, self, &stream);
     }
 
     pub const Closure = struct {
@@ -4380,7 +4344,7 @@ pub const EffectSummary = struct {
         fn apply(call: CallTransition, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
             if (call.input_count > callee.ports.len or (call.origins.len != 0 and call.origins.len != call.input_count) or call.coordinates.len != callee.ports.len)
                 return error.InvalidInterface;
-            var evaluated = if (call.arguments.len == 0) incoming.share() else try incoming.thenAccessInstructions(allocator, call.arguments);
+            var evaluated = if (call.arguments.len == 0) incoming.share() else try incoming.thenInstructions(allocator, call.arguments);
             defer evaluated.deinit(allocator);
             if (!evaluated.has_normal_exit) return evaluated.share();
             const prefix = &evaluated;
@@ -4508,7 +4472,7 @@ pub const EffectSummary = struct {
                 }
             };
             if (!bound.has_normal_exit or call.continuation.len == 0) return bound.share();
-            return bound.thenAccessInstructions(allocator, call.continuation);
+            return bound.thenInstructions(allocator, call.continuation);
         }
     };
 
@@ -4616,7 +4580,7 @@ pub const EffectSummary = struct {
                     if (edge.call_transition) |call| break :next try call.apply(allocator, &prefix, effect);
                     if (prefix.excludesSuccessor(effect)) continue;
                     break :next try prefix.thenCompatible(allocator, effect, null);
-                } else try prefix.thenAccessInstructions(allocator, edge.accesses);
+                } else try prefix.thenInstructions(allocator, edge.accesses);
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
                     try result.appendDistinct(allocator, &results, next.share());
@@ -9939,15 +9903,15 @@ test "compositional storage selection uses current versions and preserves the fr
     const vacancy: DiagnosticId = @enumFromInt(22);
     var initialize = write;
     initialize.operation.access_observation.use.write.mode = .{ .initialize = vacancy };
-    var published = try chosen.thenAccessInstructions(allocator, &.{initialize});
+    var published = try chosen.thenInstructions(allocator, &.{initialize});
     defer published.deinit(allocator);
-    var duplicate = try published.thenAccessInstructions(allocator, &.{initialize});
+    var duplicate = try published.thenInstructions(allocator, &.{initialize});
     defer duplicate.deinit(allocator);
     var borrow = read;
     borrow.operation.access_observation.use.read.write_authority = @enumFromInt(21);
-    var borrowed = try chosen.thenAccessInstructions(allocator, &.{borrow});
+    var borrowed = try chosen.thenInstructions(allocator, &.{borrow});
     defer borrowed.deinit(allocator);
-    var written = try chosen.thenAccessInstructions(allocator, &.{
+    var written = try chosen.thenInstructions(allocator, &.{
         write,
         read,
         .{ .operation = .{ .property = .{ .target = saved, .source = observed, .action = .copy } } },
@@ -9992,16 +9956,21 @@ test "compositional storage selection uses current versions and preserves the fr
     };
     var retired = try retire_call.apply(allocator, chosen, &retirement);
     defer retired.deinit(allocator);
-    var retired_access = try retired.thenAccessInstructions(allocator, &.{read});
+    var retired_access = try retired.thenInstructions(allocator, &.{read});
     defer retired_access.deinit(allocator);
-    var stale = try written.thenAccessInstructions(allocator, &.{
+    const empty_right: elementary.Instruction = .{ .operation = .{ .property = .{ .target = ports[14], .action = .{ .set = false } } } };
+    var mixed = try chosen.thenInstructions(allocator, &.{ write, empty_right, read });
+    defer mixed.deinit(allocator);
+    var separated = try written.thenInstructions(allocator, &.{ empty_right, read });
+    defer separated.deinit(allocator);
+    var stale = try written.thenInstructions(allocator, &.{
         .{ .operation = .{ .property = .{ .target = right_generation, .action = .fresh } } },
         read,
     });
     defer stale.deinit(allocator);
     var identity = try EffectSummary.publishIdentity(allocator, &ports);
     defer identity.deinit(allocator);
-    var unknown = try identity.thenAccessInstructions(allocator, &.{read});
+    var unknown = try identity.thenInstructions(allocator, &.{read});
     defer unknown.deinit(allocator);
 
     const iteration = [_]elementary.Instruction{
@@ -10030,6 +9999,25 @@ test "compositional storage selection uses current versions and preserves the fr
             .absent_observation,        .{ .custody = 42 },         .{ .custody = 43 },
         };
         var output: [ports.len]EffectSummary.Value = undefined;
+        // A selected write and a later direct one use the same frontier.
+        // Discover aliasing only after publication. Both schedules must
+        // reject the read exactly when the selected place was emptied.
+        for ([_]bool{ false, true }) |alias| {
+            var actual = mapping;
+            var state = input;
+            if (alias) {
+                for (&actual) |*region| if (region.* == 2) {
+                    region.* = 1;
+                };
+                state[4] = state[3];
+                state[17] = state[16];
+            }
+            const result: EffectSummary.Outcome = if (alias or !takes_left) .{ .failure = @enumFromInt(20) } else .normal;
+            for ([_]*const EffectSummary{ &mixed, &separated }) |summary| {
+                try std.testing.expectEqualDeep(result, try summary.executeChecked(allocator, &actual, &state, &output, 1));
+                if (result == .normal) try std.testing.expect(output[13].boolean and !output[14].boolean);
+            }
+        }
         try std.testing.expectEqual(.normal, try retired.executeChecked(allocator, &mapping, &input, &output, 1));
         const retired_custody: usize = if (takes_left) 16 else 17;
         const remaining_custody: usize = if (takes_left) 17 else 16;
@@ -10284,14 +10272,14 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
             .occupancy = missing,
         } },
     } } };
-    var uninitialized = try effect.thenAccessInstructions(allocator, &.{access});
+    var uninitialized = try effect.thenInstructions(allocator, &.{access});
     defer uninitialized.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = missing }, try uninitialized.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     var observe = access;
     observe.operation.access_observation.use = .{ .observe = access.operation.access_observation.use.read.validation };
     // A lifetime dependency can be captured before the backing bytes are
     // initialized, and does not change any reaching storage version.
-    var observed = try effect.thenAccessInstructions(allocator, &.{observe});
+    var observed = try effect.thenInstructions(allocator, &.{observe});
     defer observed.deinit(allocator);
     try std.testing.expectEqual(.normal, try observed.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     try std.testing.expect(!outputs[4].boolean);
@@ -10307,7 +10295,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     demand.use.read.consume = .{ .storage = occupied };
     var entry = try EffectSummary.publishIdentity(allocator, &ports);
     defer entry.deinit(allocator);
-    var checked_release = try entry.thenAccessInstructions(allocator, &.{release_access});
+    var checked_release = try entry.thenInstructions(allocator, &.{release_access});
     defer checked_release.deinit(allocator);
     var live_input = outputs;
     for ([_]bool{ false, true }) |writable| {
@@ -10324,7 +10312,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     defer initialization.deinit(allocator);
     var initialized = try effect.then(allocator, &initialization);
     defer initialized.deinit(allocator);
-    var live = try initialized.thenAccessInstructions(allocator, &.{access});
+    var live = try initialized.thenInstructions(allocator, &.{access});
     defer live.deinit(allocator);
     try std.testing.expectEqual(.normal, try live.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
@@ -10355,7 +10343,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(EffectSummary.Target{ .region = 10, .bounded = false }, (try caller.selectedStorage(allocator, caller_ports[binding[9]])).?);
     var caller_access = access;
     caller_access.operation.access_observation.source = .stored(caller_ports[binding[9]].region);
-    var caller_live = try caller.thenAccessInstructions(allocator, &.{caller_access});
+    var caller_live = try caller.thenInstructions(allocator, &.{caller_access});
     defer caller_live.deinit(allocator);
     try std.testing.expectEqual(.normal, try caller_live.executeChecked(allocator, &caller_mapping, &caller_input, &outputs, 1));
     try std.testing.expectEqualDeep(EffectSummary.Value{ .reference_origin = 10 }, outputs[binding[9]]);
@@ -10387,11 +10375,11 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     defer renewal.deinit(allocator);
     var renewed = try effect.then(allocator, &renewal);
     defer renewed.deinit(allocator);
-    var stale = try renewed.thenAccessInstructions(allocator, &.{access});
+    var stale = try renewed.thenInstructions(allocator, &.{access});
     defer stale.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
-    var stale_dependency = try renewed.thenAccessInstructions(allocator, &.{observe});
+    var stale_dependency = try renewed.thenInstructions(allocator, &.{observe});
     defer stale_dependency.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale_dependency.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
@@ -10425,7 +10413,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expect(outputs[1].custody != null and outputs[4].boolean);
     try std.testing.expect(!outputs[3].boolean and !outputs[5].boolean and !outputs[6].boolean);
     try std.testing.expect(ended.outstandingDisposition(1).? == error.OutstandingCustody);
-    var ended_observation = try ended.thenAccessInstructions(allocator, &.{observe});
+    var ended_observation = try ended.thenInstructions(allocator, &.{observe});
     defer ended_observation.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try ended_observation.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     var end_empty = try effect.then(allocator, &end);
@@ -10437,7 +10425,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     var capture_after_release = try retired.then(allocator, &capture);
     defer capture_after_release.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = unavailable }, try capture_after_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
-    var after_release = try retired.thenAccessInstructions(allocator, &.{access});
+    var after_release = try retired.thenInstructions(allocator, &.{access});
     defer after_release.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = occupied }, try after_release.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
     var double_release = try retired.then(allocator, &release);
@@ -10490,13 +10478,13 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
     try std.testing.expectEqualDeep(outputs[9], outputs[9]);
     try std.testing.expect(!std.meta.eql(outputs[2], outputs[10]));
 
-    var stale_after_reuse = try reused.thenAccessInstructions(allocator, &.{observe});
+    var stale_after_reuse = try reused.thenInstructions(allocator, &.{observe});
     defer stale_after_reuse.deinit(allocator);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = temporal }, try stale_after_reuse.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
     var recaptured = try reused.then(allocator, &capture);
     defer recaptured.deinit(allocator);
-    var live_after_reuse = try recaptured.thenAccessInstructions(allocator, &.{observe});
+    var live_after_reuse = try recaptured.thenInstructions(allocator, &.{observe});
     defer live_after_reuse.deinit(allocator);
     try std.testing.expectEqual(.normal, try live_after_reuse.executeChecked(allocator, &mapping, &inputs, &outputs, 1));
 
@@ -10856,9 +10844,9 @@ test "compositional storage scope exit closes access before lexical reuse" {
         .source = .stored(ports[6].region),
         .use = .{ .observe = .{ .backing = inactive, .temporal = expired } },
     } } };
-    var inactive_use = try closed.thenAccessInstructions(allocator, &.{observe});
+    var inactive_use = try closed.thenInstructions(allocator, &.{observe});
     defer inactive_use.deinit(allocator);
-    var renewed_use = try closed.thenAccessInstructions(allocator, &.{ open, observe });
+    var renewed_use = try closed.thenInstructions(allocator, &.{ open, observe });
     defer renewed_use.deinit(allocator);
     const initial: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
     const input = [_]EffectSummary.Value{
@@ -10934,7 +10922,7 @@ test "compositional backing follows conditional parent snapshots without joining
     defer prefix.deinit(a);
     const stale: DiagnosticId = @enumFromInt(1);
     const dead: DiagnosticId = @enumFromInt(2);
-    var effect = try prefix.thenAccessInstructions(a, &.{.{ .operation = .{ .access_observation = .{
+    var effect = try prefix.thenInstructions(a, &.{.{ .operation = .{ .access_observation = .{
         .checked_inputs = &.{},
         .source = .stored(ports[1].region),
         .use = .{ .observe = .{ .backing = dead, .temporal = stale } },
@@ -11015,16 +11003,16 @@ test "compositional subplace dependencies survive rebinding but prove no element
     } } };
     var copy = move;
     copy.operation.observe.mode = .copy;
-    var moved = try rebound.thenAccessInstructions(a, &.{move});
+    var moved = try rebound.thenInstructions(a, &.{move});
     defer moved.deinit(a);
-    var expected = try rebound.thenAccessInstructions(a, &([_]elementary.Instruction{copy} ++ clear));
+    var expected = try rebound.thenInstructions(a, &([_]elementary.Instruction{copy} ++ clear));
     defer expected.deinit(a);
     try std.testing.expect(try moved.sameEffect(a, &expected));
     for (0..2) |index| {
         try std.testing.expect(moved.exitIsAbsentObservation(index));
         try std.testing.expect(moved.nodes.items[@intFromEnum(moved.outputs.items[index + 2])] == .dependent);
     }
-    var cleared = try rebound.thenAccessInstructions(a, &clear);
+    var cleared = try rebound.thenInstructions(a, &clear);
     defer cleared.deinit(a);
     for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
 }
@@ -11043,7 +11031,7 @@ test "compositional lifetime support closes over paired observations and distinc
     };
     var identity = try EffectSummary.publishIdentity(a, &ports);
     defer identity.deinit(a);
-    var initial = try identity.thenAccessInstructions(a, &.{.{
+    var initial = try identity.thenInstructions(a, &.{.{
         .operation = .{ .observe = .{ .source = .current(0), .destination = 3 } },
         .diagnostic = dead,
     }});
@@ -11060,13 +11048,13 @@ test "compositional lifetime support closes over paired observations and distinc
     var other = bound;
     other.operation.observe.mode.restrict.region = 2;
     // A common snapshot does not imply a common place.
-    var step = try identity.thenAccessInstructions(a, &.{ bound, other, bound });
+    var step = try identity.thenInstructions(a, &.{ bound, other, bound });
     defer step.deinit(a);
     const stable = [_]*const EffectSummary{ &identity, &step };
     try std.testing.expect(try EffectSummary.coversIterations(a, &.{&step}, &stable));
     var anchored = try initial.then(a, &step);
     defer anchored.deinit(a);
-    var checked = try anchored.thenAccessInstructions(a, &.{access});
+    var checked = try anchored.thenInstructions(a, &.{access});
     defer checked.deinit(a);
     const yes: EffectSummary.Value = .{ .boolean = true };
     const saved: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
@@ -11085,7 +11073,7 @@ test "compositional lifetime support closes over paired observations and distinc
     // incompatible pair makes later use impossible, but not carriage.
     bound.operation.observe.mode.restrict = .current(1);
     const renew: elementary.Instruction = .{ .operation = .{ .property = .{ .target = ports[3], .action = .fresh } } };
-    var once = try identity.thenAccessInstructions(a, &.{ renew, bound });
+    var once = try identity.thenInstructions(a, &.{ renew, bound });
     defer once.deinit(a);
     var twice = try once.then(a, &once);
     defer twice.deinit(a);
@@ -11096,7 +11084,7 @@ test "compositional lifetime support closes over paired observations and distinc
     var carried = try initial.then(a, &thrice);
     defer carried.deinit(a);
     try std.testing.expect(carried.has_normal_exit);
-    var invalid = try carried.thenAccessInstructions(a, &.{access});
+    var invalid = try carried.thenInstructions(a, &.{access});
     defer invalid.deinit(a);
     try std.testing.expect(!invalid.has_normal_exit);
 }
@@ -11149,7 +11137,7 @@ test "compositional opaque slot access retains independent snapshots and backing
             .consume = .{ .slot = @enumFromInt(3) },
         } },
     } } };
-    var checked = try selected.thenAccessInstructions(a, &.{consume});
+    var checked = try selected.thenInstructions(a, &.{consume});
     defer checked.deinit(a);
     // Keep an alias in another bundle. Repeating the same derivation
     // creates a new selection even when both dependency pairs coincide.
@@ -11157,9 +11145,9 @@ test "compositional opaque slot access retains independent snapshots and backing
         .source = .{ .region = 3, .bundle_region = 3, .observation = ports[11] },
         .destination = 4,
     } } };
-    var aliased = try selected.thenAccessInstructions(a, &.{save});
+    var aliased = try selected.thenInstructions(a, &.{save});
     defer aliased.deinit(a);
-    var cleared = try aliased.thenAccessInstructions(a, &.{consume});
+    var cleared = try aliased.thenInstructions(a, &.{consume});
     defer cleared.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(cleared.exitIsAbsentObservation(port));
     for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
@@ -11173,16 +11161,16 @@ test "compositional opaque slot access retains independent snapshots and backing
     } }, .diagnostic = dead };
     var extra = restrict;
     extra.operation.observe.mode.restrict = .{ .region = 5, .observation = ports[18] };
-    var bounded = try aliased.thenAccessInstructions(a, &.{ extra, restrict });
+    var bounded = try aliased.thenInstructions(a, &.{ extra, restrict });
     defer bounded.deinit(a);
-    var exhausted = try bounded.thenAccessInstructions(a, &.{consume});
+    var exhausted = try bounded.thenInstructions(a, &.{consume});
     defer exhausted.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(exhausted.exitIsAbsentObservation(port));
     for (exhausted.nodes.items) |node| try std.testing.expect(node != .dependent and node != .restricted);
 
     var borrow = restrict;
     borrow.operation.observe.mode = .{ .borrow = restrict.operation.observe.mode.restrict };
-    var loan = try aliased.thenAccessInstructions(a, &.{borrow});
+    var loan = try aliased.thenInstructions(a, &.{borrow});
     defer loan.deinit(a);
     var read = consume;
     read.operation.access_observation.source = .stored(ports[14].region);
@@ -11190,32 +11178,32 @@ test "compositional opaque slot access retains independent snapshots and backing
     read.operation.access_observation.checked_inputs = null;
     request.consume = .none;
     request.occupancy = denied;
-    try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenAccessInstructions(a, &.{read}));
+    try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenInstructions(a, &.{read}));
     request.write_authority = null;
-    try std.testing.expectError(error.UnsupportedInheritedAccess, bounded.thenAccessInstructions(a, &.{read}));
-    var readable = try loan.thenAccessInstructions(a, &.{read});
+    try std.testing.expectError(error.UnsupportedInheritedAccess, bounded.thenInstructions(a, &.{read}));
+    var readable = try loan.thenInstructions(a, &.{read});
     defer readable.deinit(a);
     // Adding a temporal bound before the occupancy promise has the same
     // obligations as adding it afterwards. Neither order grants writes.
-    var before = try aliased.thenAccessInstructions(a, &.{ extra, borrow });
+    var before = try aliased.thenInstructions(a, &.{ extra, borrow });
     defer before.deinit(a);
-    var after = try loan.thenAccessInstructions(a, &.{extra});
+    var after = try loan.thenInstructions(a, &.{extra});
     defer after.deinit(a);
-    var read_before = try before.thenAccessInstructions(a, &.{read});
+    var read_before = try before.thenInstructions(a, &.{read});
     defer read_before.deinit(a);
-    var read_after = try after.thenAccessInstructions(a, &.{read});
+    var read_after = try after.thenInstructions(a, &.{read});
     defer read_after.deinit(a);
     var write = read;
     write.operation.access_observation.use.read.write_authority = denied;
-    try std.testing.expectError(error.UnsupportedInheritedAccess, before.thenAccessInstructions(a, &.{write}));
-    try std.testing.expectError(error.UnsupportedInheritedAccess, after.thenAccessInstructions(a, &.{write}));
-    var retired = try loan.thenAccessInstructions(a, &.{consume});
+    try std.testing.expectError(error.UnsupportedInheritedAccess, before.thenInstructions(a, &.{write}));
+    try std.testing.expectError(error.UnsupportedInheritedAccess, after.thenInstructions(a, &.{write}));
+    var retired = try loan.thenInstructions(a, &.{consume});
     defer retired.deinit(a);
     for ([_]usize{ 14, 15 }) |port| try std.testing.expect(retired.exitIsAbsentObservation(port));
 
     var reselected = try bounded.then(a, &selected);
     defer reselected.deinit(a);
-    var kept = try reselected.thenAccessInstructions(a, &.{consume});
+    var kept = try reselected.thenInstructions(a, &.{consume});
     defer kept.deinit(a);
     for ([_]usize{ 14, 15 }) |port| {
         const node = kept.nodes.items[@intFromEnum(kept.outputs.items[port])];
@@ -11231,15 +11219,15 @@ test "compositional opaque slot access retains independent snapshots and backing
     var repeated = try independent.then(a, &selected);
     defer repeated.deinit(a);
     try std.testing.expect(try repeated.sameEffect(a, &independent));
-    var remaining = try repeated.thenAccessInstructions(a, &.{consume});
+    var remaining = try repeated.thenInstructions(a, &.{consume});
     defer remaining.deinit(a);
     var use_saved = consume;
     use_saved.operation.access_observation.source = .stored(ports[14].region);
-    var through_bounds = try bounded.thenAccessInstructions(a, &.{use_saved});
+    var through_bounds = try bounded.thenInstructions(a, &.{use_saved});
     defer through_bounds.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(through_bounds.exitIsAbsentObservation(port));
-    try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenAccessInstructions(a, &.{use_saved}));
-    var emptied = try remaining.thenAccessInstructions(a, &.{use_saved});
+    try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenInstructions(a, &.{use_saved}));
+    var emptied = try remaining.thenInstructions(a, &.{use_saved});
     defer emptied.deinit(a);
     try std.testing.expect(emptied.has_normal_exit);
     for (emptied.nodes.items) |node| try std.testing.expect(node != .dependent);
@@ -11261,10 +11249,10 @@ test "compositional opaque slot access retains independent snapshots and backing
         }
         var merged = (try EffectSummary.Closure.factorPair(a, &branches[0], &branches[1], aliased.checks.items.len)).?;
         defer merged.deinit(a);
-        var used = try merged.thenAccessInstructions(a, &.{consume});
+        var used = try merged.thenInstructions(a, &.{consume});
         defer used.deinit(a);
         for ([_]usize{ 10, 11 }) |port| try std.testing.expect(used.exitIsAbsentObservation(port));
-        var result = try used.thenAccessInstructions(a, &.{use_saved});
+        var result = try used.thenInstructions(a, &.{use_saved});
         errdefer result.deinit(a);
         try std.testing.expect(result.has_normal_exit);
         for (result.nodes.items) |node| try std.testing.expect(node != .dependent);
@@ -11285,16 +11273,16 @@ test "compositional opaque slot access retains independent snapshots and backing
         defer guard.deinit(a);
         var branch = try aliased.then(a, &guard);
         defer branch.deinit(a);
-        arm.* = if (early) try branch.thenAccessInstructions(a, &.{consume}) else branch.share();
+        arm.* = if (early) try branch.thenInstructions(a, &.{consume}) else branch.share();
         count += 1;
     }
-    var late = try arms[0].thenAccessInstructions(a, &.{use_saved});
+    var late = try arms[0].thenInstructions(a, &.{use_saved});
     defer late.deinit(a);
-    var twice = try arms[1].thenAccessInstructions(a, &.{use_saved});
+    var twice = try arms[1].thenInstructions(a, &.{use_saved});
     defer twice.deinit(a);
     var joined = (try EffectSummary.Closure.factorPair(a, &arms[0], &arms[1], aliased.checks.items.len)).?;
     defer joined.deinit(a);
-    var final = try joined.thenAccessInstructions(a, &.{use_saved});
+    var final = try joined.thenInstructions(a, &.{use_saved});
     defer final.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(final.exitIsAbsentObservation(port));
 
@@ -11429,7 +11417,7 @@ test "compositional projected observations distinguish position from version acr
         defer producer.deinit(a);
         var captured = try producer.then(a, &consumer);
         defer captured.deinit(a);
-        var effect = try captured.thenAccessInstructions(a, &.{
+        var effect = try captured.thenInstructions(a, &.{
             .{ .operation = .{ .access_observation = .{ .source = .stored(ports[8].region), .use = .{ .observe = .{ .backing = stale, .temporal = stale } } } } },
         });
         defer effect.deinit(a);
@@ -11487,7 +11475,7 @@ test "compositional indirect loads select the slot and the target under the same
     } } };
     var callee = try EffectSummary.publishIdentity(a, &.{ snapshot, ports[6], ports[7], ports[8] });
     defer callee.deinit(a);
-    var check = try callee.thenAccessInstructions(a, &.{use});
+    var check = try callee.thenInstructions(a, &.{use});
     defer check.deinit(a);
     const referent: Selection = .{ .origin = ports[13], .through = &member };
     const call: EffectSummary.CallTransition = .{
@@ -11499,7 +11487,7 @@ test "compositional indirect loads select the slot and the target under the same
     defer composed.deinit(a);
     use.operation.access_observation.source = .stored(7);
     use.operation.access_observation.source.through = &member;
-    var local = try caller.thenAccessInstructions(a, &.{use});
+    var local = try caller.thenInstructions(a, &.{use});
     defer local.deinit(a);
     // A selected result backing must be separate from both containers.
     // The last field is irrelevant to separation. The intervening load is
@@ -11574,7 +11562,7 @@ test "compositional members follow a single guarded origin in local and called r
     builder.effect = .{};
     defer caller.deinit(a);
     const missing: DiagnosticId = @enumFromInt(17);
-    var local = try caller.thenAccessInstructions(a, &.{
+    var local = try caller.thenInstructions(a, &.{
         .{ .operation = .{ .access_observation = .{ .source = .stored(ports[5].region), .use = .{ .available = .{ .member = &member, .kind = .value_custody, .expected = true, .diagnostic = missing } } } } },
     });
     defer local.deinit(a);
@@ -11642,7 +11630,7 @@ test "compositional version and custody checks follow only the selected field af
     const mapping = [_]u32{ 0, 0, 1, 2, 3, 3, 3, 0, 0, 1, 2, 4, 5, 5, 5 };
     const initial = [_]EffectSummary.Value{ left, yes, left, right, .absent_observation, left, yes, left, yes, .{ .custody = null }, .{ .custody = null }, .{ .custody = 33 }, .absent_observation, left, yes };
     for (0..2) |renew| for ([_]bool{ false, true }) |required| {
-        var checked = try joined.effects.items[0].thenAccessInstructions(a, &.{
+        var checked = try joined.effects.items[0].thenInstructions(a, &.{
             .{ .operation = .{ .property = .{ .target = ports[2 + renew], .action = .fresh } } },
             .{ .operation = .{ .access_observation = .{ .source = .stored(ports[4].region), .use = .{ .observe = .{ .backing = stale, .temporal = stale } } } } },
             .{ .operation = .{ .access_observation = .{ .source = .stored(ports[4].region), .use = .{ .available = .{ .kind = .value_custody, .expected = required, .diagnostic = missing } } } } },
@@ -11661,7 +11649,7 @@ test "compositional version and custody checks follow only the selected field af
     };
 
     const occupied: DiagnosticId = @enumFromInt(9);
-    var moved = try joined.effects.items[0].thenAccessInstructions(a, &.{
+    var moved = try joined.effects.items[0].thenInstructions(a, &.{
         .{ .operation = .{ .observe = .{ .source = .stored(3), .destination = 5 } } },
         .{ .operation = .{ .access_observation = .{ .source = .stored(ports[4].region), .use = .{ .commit = .{
             .source = ports[11],
@@ -11671,14 +11659,14 @@ test "compositional version and custody checks follow only the selected field af
         .{ .operation = .{ .access_observation = .{ .source = .stored(ports[4].region), .use = .{ .observe = .{ .backing = stale, .temporal = stale } } } } },
     });
     defer moved.deinit(a);
-    var old = try moved.thenAccessInstructions(a, &.{
+    var old = try moved.thenInstructions(a, &.{
         .{ .operation = .{ .access_observation = .{ .source = .stored(ports[12].region), .use = .{ .observe = .{ .backing = stale, .temporal = stale } } } } },
     });
     defer old.deinit(a);
     // Renewal follows the writer only. Its enclosing observation
     // remains the one captured before either commitment.
     const expired: DiagnosticId = @enumFromInt(10);
-    var parent = try moved.thenAccessInstructions(a, &.{
+    var parent = try moved.thenInstructions(a, &.{
         .{ .operation = .{ .property = .{ .target = ports[7], .action = .fresh } } },
         .{ .operation = .{ .access_observation = .{ .source = .stored(ports[4].region), .use = .{ .commit = null } } } },
         .{ .operation = .{ .access_observation = .{ .source = .stored(ports[4].region), .use = .{ .observe = .{ .backing = expired, .temporal = expired } } } } },
@@ -11736,7 +11724,7 @@ test "compositional structural copies retain the field and parent observations i
     const input = [_]EffectSummary.Value{ token, token, live, token, token, .absent_observation, token, live, .absent_observation, token, live };
     var output: [ports.len]EffectSummary.Value = undefined;
     for ([_]usize{ 0, 3, 4, 2 }) |changed| {
-        var checked = try captured.thenAccessInstructions(a, &.{
+        var checked = try captured.thenInstructions(a, &.{
             .{ .operation = .{ .property = .{ .target = ports[changed], .action = if (changed == 2) .{ .set = false } else .fresh } } },
             .{ .operation = .{ .observe = .{ .source = .stored(3), .destination = 4 } } },
             .{ .operation = .{ .access_observation = .{ .source = .stored(ports[8].region), .use = .{ .observe = .{ .backing = dead, .temporal = stale } } } } },
@@ -12030,7 +12018,7 @@ test "compositional access bounds never confuse entitlement with the actual writ
     const retained: EffectSummary.AccessBounds = .{ .writable = &none, .retains_checks = true };
     var identity = try EffectSummary.publishIdentity(a, &.{port});
     defer identity.deinit(a);
-    var authorization = try identity.thenAccessInstructions(a, &.{.{
+    var authorization = try identity.thenInstructions(a, &.{.{
         .operation = .{ .property = .{ .target = port, .action = .authorize } },
         .diagnostic = @enumFromInt(0),
     }});
@@ -12038,7 +12026,7 @@ test "compositional access bounds never confuse entitlement with the actual writ
     try std.testing.expect(authorization.requiresOnlyAccess(retained));
     try std.testing.expect(!authorization.requiresOnlyAccess(.{ .writable = &none }));
     try std.testing.expect(authorization.checkEntry(&.{0}, &[_]bool{false}, 1, null) == .failure);
-    var write = try identity.thenAccessInstructions(a, &.{.{
+    var write = try identity.thenInstructions(a, &.{.{
         .operation = .{ .property = .{ .target = port, .action = .{ .require = true } } },
         .diagnostic = @enumFromInt(1),
     }});
@@ -12073,7 +12061,7 @@ test "compositional access bounds cannot erase a capture validation with its own
         .{ .target = ports[2], .other = ports[3], .action = .{ .require_identity = true } },
     };
     for (checks) |check| {
-        var checked = try transported.thenAccessInstructions(a, &.{.{
+        var checked = try transported.thenInstructions(a, &.{.{
             .operation = .{ .property = check },
             .diagnostic = @enumFromInt(1),
         }});
@@ -12144,7 +12132,7 @@ test "compositional module authority survives calls, deduplication and divergenc
     var twice = try access.then(a, &access);
     defer twice.deinit(a);
     try std.testing.expect(try access.sameEffect(a, &twice));
-    var terminal = try twice.thenAccessInstructions(a, &.{.{ .operation = .stop }});
+    var terminal = try twice.thenInstructions(a, &.{.{ .operation = .stop }});
     defer terminal.deinit(a);
     try std.testing.expectEqualDeep(EffectSummary.Outcome.disabled, terminal.checkEntry(&.{}, Entry{ .grant = read }, 0, null));
     for ([_]Property{ write, unrelated }) |grant| {
@@ -12291,14 +12279,18 @@ test "compositional execution loan restores only the matching mode and receipt a
         const held = lent.nodes.items[@intFromEnum(lent.outputs.items[2])].suspended;
         try std.testing.expectEqual(lent.outputs.items[0], held.parts[1]);
         const enter = try I.executionLoan(mode, 0, task, .completed, .enter_worker, denied);
-        var worker = try lent.thenAccessInstructions(a, &.{enter});
+        var worker = try lent.thenInstructions(a, &.{enter});
         defer worker.deinit(a);
         try std.testing.expect(try worker.executeChecked(a, &mapping, &input, &output, 1) == .normal);
         try std.testing.expect(output[3].boolean);
         try std.testing.expectEqual(mode == .exclusive, output[2].boolean);
         for (std.enums.values(I.LoanMode)) |restore_mode| {
             for ([_]Property{ task, other }, 0..) |token, index| {
-                const finish = [_]I{ try I.executionLoan(restore_mode, 0, token, .completed, .restore, denied), .{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied } };
+                const finish = [_]I{
+                    try I.executionLoan(restore_mode, 0, token, .completed, .require, denied),
+                    I.releaseLoan(token, .completed),
+                    .{ .operation = .{ .property = .{ .target = token, .action = .consume_receipt } }, .diagnostic = denied },
+                };
                 var end: I.Cursor = .{ .remaining = &finish };
                 var restore = try EffectSummary.publishInstructions(a, &ports, &end);
                 defer restore.deinit(a);
@@ -12334,7 +12326,7 @@ test "compositional exclusive loan cannot escape a retired frame through its rec
         .{ .region = place, .kind = .read_authority },
     };
     const denied: DiagnosticId = @enumFromInt(0);
-    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, place, .{ .region = 0, .kind = .acquisition_receipt }, .completed, .restore, denied));
+    try std.testing.expectError(error.InvalidProperty, I.executionLoan(.exclusive, place, .{ .region = 0, .kind = .acquisition_receipt }, .completed, .require, denied));
     const start = [_]I{
         .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .set = true } } } },
         .{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = true } } } },
@@ -12346,7 +12338,11 @@ test "compositional exclusive loan cannot escape a retired frame through its rec
     var begin: I.Cursor = .{ .remaining = &start };
     flow.effects.appendAssumeCapacity(try EffectSummary.publishInstructions(a, &ports, &begin));
     try std.testing.expectError(error.OutstandingExecution, flow.projectBoundary(a, ports[0..1], 1, &.{}));
-    const end = [_]I{ try I.executionLoan(.exclusive, place, task, .completed, .restore, denied), .{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied } };
+    const end = [_]I{
+        try I.executionLoan(.exclusive, place, task, .completed, .require, denied),
+        I.releaseLoan(task, .completed),
+        .{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied },
+    };
     var finish: I.Cursor = .{ .remaining = &end };
     var complete = try EffectSummary.publishInstructions(a, &ports, &finish);
     defer complete.deinit(a);
@@ -12581,11 +12577,11 @@ test "compositional release resolves only the matching suspension on the lender 
     defer lent.deinit(a);
 
     // Neither helper knows which places the opaque carrier keeps suspended.
-    var copy: I.Cursor = .{ .remaining = &.{.{ .operation = .{ .property = .{ .target = task, .action = .{ .release_loan = .copied } } } }} };
+    var copy: I.Cursor = .{ .remaining = &.{I.releaseLoan(task, .copied)} };
     var copied = try EffectSummary.publishInstructions(a, &.{task}, &copy);
     defer copied.deinit(a);
     var finish: I.Cursor = .{ .remaining = &.{
-        .{ .operation = .{ .property = .{ .target = task, .action = .{ .release_loan = .completed } } } },
+        I.releaseLoan(task, .completed),
         .{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied },
     } };
     var completed = try EffectSummary.publishInstructions(a, &.{task}, &finish);
@@ -12642,7 +12638,7 @@ test "compositional release removes exactly one reader and never creates authori
     defer both.deinit(a);
     try std.testing.expect(try both.onlySuspendsWrite(a, 2));
     var finish: I.Cursor = .{ .remaining = &.{
-        .{ .operation = .{ .property = .{ .target = ports[0], .action = .{ .release_loan = .completed } } } },
+        I.releaseLoan(ports[0], .completed),
         .{ .operation = .{ .property = .{ .target = ports[0], .action = .consume_receipt } }, .diagnostic = denied },
     } };
     var complete = try EffectSummary.publishInstructions(a, ports[0..1], &finish);
@@ -12653,7 +12649,7 @@ test "compositional release removes exactly one reader and never creates authori
         var none = try one.thenBound(a, &complete, &.{1 - first});
         defer none.deinit(a);
         // An independent revocation cannot be undone by completion.
-        var revoked = try one.thenAccessInstructions(a, &.{.{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = false } } } }});
+        var revoked = try one.thenInstructions(a, &.{.{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = false } } } }});
         defer revoked.deinit(a);
         var finished = try revoked.thenBound(a, &complete, &.{1 - first});
         defer finished.deinit(a);
@@ -12667,5 +12663,63 @@ test "compositional release removes exactly one reader and never creates authori
             }
         }
         for (none.nodes.items) |node| try std.testing.expect(node != .suspended and node != .fresh_receipt);
+    }
+}
+
+test "compositional stream applies a return before the next use in any grouping" {
+    const a = std.testing.allocator;
+    const I = elementary.Instruction;
+    const denied: DiagnosticId = @enumFromInt(0);
+    const read_denied: DiagnosticId = @enumFromInt(1);
+    const task: Property = .{ .region = 1, .kind = .execution_receipt };
+    const ports = [_]Property{
+        task,
+        .{ .region = 0, .kind = .authority },
+        .{ .region = 0, .kind = .read_authority },
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 0, .kind = .occupancy },
+    };
+    const start = [_]I{
+        .{ .operation = .{ .property = .{ .target = task, .action = .fresh } }, .diagnostic = denied },
+        try I.executionLoan(.exclusive, 0, task, .completed, .lend, denied),
+    };
+    const release: I = I.releaseLoan(task, .completed);
+    const consume: I = .{ .operation = .{ .property = .{ .target = task, .action = .consume_receipt } }, .diagnostic = denied };
+    const read: I = .{ .operation = .{ .access_observation = .{
+        .source = .{ .region = 0, .observation = ports[3] },
+        .use = .{ .read = .{ .validation = .{ .backing = denied, .temporal = denied }, .authority = read_denied, .occupancy = denied } },
+    } } };
+    const input = [_]EffectSummary.Value{
+        .absent_receipt,                                    .{ .boolean = true }, .{ .boolean = true },
+        .{ .generation = .{ .invocation = 0, .name = 7 } }, .{ .boolean = true }, .{ .boolean = true },
+    };
+    const mapping = [_]u32{ 1, 0, 0, 0, 0, 0 };
+    const copied = I.releaseLoan(task, .copied);
+    const stop: I = .{ .operation = .stop };
+    for ([_]bool{ false, true }) |early| {
+        // Returning the packet alone cannot release a borrowed capture.
+        const actions = start ++ (if (early) [_]I{ copied, read, release, consume, stop } else [_]I{ copied, release, consume, read, stop });
+        for ([_]bool{ false, true }) |terminal| {
+            const operations = actions[0 .. actions.len - @intFromBool(!terminal)];
+            const expected: EffectSummary.Outcome = if (early) .{ .failure = read_denied } else if (terminal) .disabled else .normal;
+            for (0..operations.len + 1) |split| {
+                var left: I.Cursor = .{ .remaining = operations[0..split] };
+                var prefix = try EffectSummary.publishInstructions(a, &ports, &left);
+                defer prefix.deinit(a);
+                var right: I.Cursor = .{ .remaining = operations[split..] };
+                var suffix = try EffectSummary.publishInstructions(a, &ports, &right);
+                defer suffix.deinit(a);
+                var stitched = try prefix.then(a, &suffix);
+                defer stitched.deinit(a);
+                var connected = try prefix.thenInstructions(a, operations[split..]);
+                defer connected.deinit(a);
+                for ([_]*const EffectSummary{ &stitched, &connected }) |effect| {
+                    var output: [ports.len]EffectSummary.Value = undefined;
+                    try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &mapping, &input, &output, 1));
+                    if (expected == .normal) try std.testing.expectEqualDeep(input, output);
+                }
+            }
+        }
     }
 }

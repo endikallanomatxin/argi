@@ -587,7 +587,7 @@ pub const FunctionEffects = struct {
                 defer outputs.deinit(allocator);
                 // The native copy and a refusal both end packet access. Only
                 // refusal or synchronization ends the worker's grants.
-                if (!join) try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .copied } } } });
+                if (!join) try operations.append(allocator, effect_instruction.Instruction.releaseLoan(leaf.property, .copied));
                 if (start) {
                     const denied = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_required_step);
                     try appendValuePorts(graph, allocator, paths.allocator(), results[0], graph.binding(results[0]).ty, &next_region, &ports, &outputs, .result);
@@ -603,7 +603,7 @@ pub const FunctionEffects = struct {
                         .carrier = .value,
                     }, &operations);
                 } else {
-                    try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .{ .release_loan = .completed } } } });
+                    try operations.append(allocator, effect_instruction.Instruction.releaseLoan(leaf.property, .completed));
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = leaf.property, .action = .clear_receipt } } });
                 }
                 const inputs = try boundary.toOwnedSlice(allocator);
@@ -650,7 +650,8 @@ pub const FunctionEffects = struct {
                 if (restore) {
                     try appendValuePorts(graph, allocator, paths.allocator(), input[1], graph.binding(input[1]).ty, &next_region, &ports, &boundary, .input);
                     const receipt = findValuePort(boundary.items, input[1], &.{}, .execution_receipt) orelse return error.InvalidInterface;
-                    try operations.append(allocator, try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[0].property.region, receipt.property, .completed, .restore, denied));
+                    try operations.append(allocator, try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[0].property.region, receipt.property, .completed, .require, denied));
+                    try operations.append(allocator, effect_instruction.Instruction.releaseLoan(receipt.property, .completed));
                     try operations.append(allocator, .{ .operation = .{ .property = .{ .target = receipt.property, .action = .consume_receipt } }, .diagnostic = denied });
                     const custody = findValuePort(boundary.items, input[1], &.{}, .value_custody) orelse return error.InvalidInterface;
                     try clearOwner(allocator, &operations, ownerPorts(custody.property.region));
@@ -1697,7 +1698,7 @@ pub const FunctionEffects = struct {
                                 }
                                 if (updates.items.len != 0) {
                                     try contracted.ensureTotalCapacity(allocator, alternatives.len);
-                                    for (alternatives) |*effect| contracted.appendAssumeCapacity(try effect.thenAccessInstructions(allocator, updates.items));
+                                    for (alternatives) |*effect| contracted.appendAssumeCapacity(try effect.thenInstructions(allocator, updates.items));
                                     alternatives = contracted.items;
                                 }
                             }
@@ -3289,7 +3290,7 @@ pub const FunctionEffects = struct {
             }
             const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
             try packetLoans(self.graph, scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .enter_worker, mismatch);
-            var entry = try prior.thenAccessInstructions(allocator, grants.items);
+            var entry = try prior.thenInstructions(allocator, grants.items);
             defer entry.deinit(allocator);
             for (worker.effects.effects.items) |*alternative| {
                 var bound = try entry.thenBound(allocator, alternative, binding);
@@ -3372,9 +3373,8 @@ pub const FunctionEffects = struct {
         }
 
         fn publishInstructions(allocator: std.mem.Allocator, ports: []const Property, inputs: []const Port, results: []const Graph.GlobalBindingId, outputs: []const Port, paths: std.heap.ArenaAllocator, sites: []const DiagnosticSite, operations: []const effect_instruction.Instruction) !FunctionEffects {
-            var identity = try EffectSummary.publishIdentity(allocator, ports);
-            defer identity.deinit(allocator);
-            var effect = try identity.thenAccessInstructions(allocator, operations);
+            var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations };
+            var effect = try EffectSummary.publishInstructions(allocator, ports, &stream);
             errdefer effect.deinit(allocator);
             var effects: EffectSummary.Closure = .{};
             try effects.effects.ensureUnusedCapacity(allocator, 1);

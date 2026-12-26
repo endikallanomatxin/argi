@@ -106,7 +106,7 @@ is lent. This distinction matters at all three boundaries.
 
 | Boundary | Demonstrated | First semantic limit |
 | --- | --- | --- |
-| Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. Expiring either capture or reading a destroyed child through a returned reference fails | Access through a stored observation still has its own instruction evaluator. Staged writes restrict which effects may run between selection and commit |
+| Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. Expiring either capture or reading a destroyed child through a returned reference fails | Staged writes restrict which effects may run between selection and commit. A retargeting or retiring RHS needs a saved selection and revalidation |
 | Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. Hidden owners and their captures have no residual carrier |
 | Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` stops at insertion in MaybeUninit. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
 | Virtual | Different providers prove an exact transfer under `no_access()`. A known method now reads the saved receiver even through a forwarded handle | `uniqueDescriptor` depends on the set of implementations. `erasedInterface` excludes guarded outcomes, ownership creation, general completion and named receiver domains. A single descriptor exercises a weaker case |
@@ -146,14 +146,15 @@ is lent. This distinction matters at all three boundaries.
    Remove sentinel comparison recognition only if the producer returns
    an authenticated outcome bound to the same receipt. An arbitrary
    integer or a Boolean supplied by a caller cannot issue one.
-3. **Two evaluators remain.** `publishStream` handles direct writes and
-   grants but rejects `access_observation`. `thenAccessInstructions`
-   splits the stream and `thenObservationAccess` imports the prefix again
-   and emits all outputs. The two must agree on pending writes, alias
-   decisions, retirement and grants. Eliminate the second evaluator before
-   adding another kind of selected value. A deferred edge can still be
-   necessary when the caller determines its target. Deferral determines
-   *when* to bind the operand, never *which* safety rules apply.
+3. **One publication per stream.** The audit found that indirect
+   accesses imported and republished a prefix at every use. They now
+   read and update the same definitions as direct operations. Keep
+   the late-alias test mixing a selected and a direct write. The
+   `compositional stream` control cuts a loan, copy, completion and
+   access at every boundary. It compares applying the suffix directly
+   with composing its publication, including a failure before divergence.
+   Deferral determines *when* to bind the operand, never *which* safety
+   rules apply.
 
 **Design choice.** Keep selection, membership and authority separate.
 An index can be in bounds twice, with a different value in the slot each

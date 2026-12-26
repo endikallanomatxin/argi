@@ -66,6 +66,15 @@ preserve the selection and cannot invalidate its backing. A future operand
 that can revoke the target needs a frozen selection and revalidation at
 commit. Never reload the pointer to approximate that proof.
 
+Open instructions and instructions connected to a prefix both enter
+`applyStream`. The latter imports that prefix once. Reads see prior
+definitions through the builder's pending writes. A selected store emits
+the definitions for its possible targets. The same write order as a direct
+store reflects them onto later aliases. A frozen call exit already needs
+the final value at each port, so it includes the reflection there. Applying
+both reflections would replay a conditional store. Only the publisher
+projects the final definitions and removes dead terms.
+
 Instruction producers submit the same ordered obligations for constructor
 payloads, extracted variants, acquisition arguments and erased receiver
 access. Only the instruction stream determines whether evaluation needs
@@ -74,6 +83,15 @@ success and require vacancy on failure. The success bit outlives receipt
 consumption.
 
 ### Execution permissions
+
+Checking that a place is lent under a particular receipt is a predicate.
+Returning the grants for that receipt is one ordered event, even when
+several places are lent. Check all named participants before returning
+any of them. Each use sees only preceding events. The exit sees all
+events. A release of a formal receipt can affect an incoming suspended
+grant after binding. Keep that event even on a terminal path if a later
+diagnostic can observe it. End of packet copy and worker completion have
+different sets of grants. Neither event changes the observed generations.
 
 A closed Virtual access bound has two obligations. Compare the implementation's
 reachable graph checks with the readable and writable inputs, including checks

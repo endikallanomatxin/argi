@@ -266,7 +266,7 @@ pub const Instruction = struct {
         receipt: Property,
         mode: LoanMode,
         until: LoanEnd,
-        phase: enum { lend, enter_worker, restore },
+        phase: enum { lend, enter_worker, require },
     };
 
     pub fn executionLoan(mode: LoanMode, region: u32, receipt: Property, until: LoanEnd, phase: @FieldType(Loan, "phase"), diagnostic: DiagnosticId) !Instruction {
@@ -276,6 +276,12 @@ pub const Instruction = struct {
             .operation = .{ .loan = .{ .region = region, .mode = mode, .receipt = receipt, .until = until, .phase = phase } },
             .diagnostic = diagnostic,
         };
+    }
+
+    /// One receipt can suspend several grants. Check every named
+    /// participant before returning all matching grants in one step.
+    pub fn releaseLoan(receipt: Property, until: LoanEnd) Instruction {
+        return .{ .operation = .{ .property = .{ .target = receipt, .action = .{ .release_loan = until } } } };
     }
 
     /// One possible outcome of an acquisition. The outcome remains
