@@ -457,6 +457,17 @@ A saved argument's own version and the version in a replaceable pointer
 field are different operands. Only the former needs renewal together
 with the selected place. The latter follows the installed value.
 
+For `p&.field&`, first check access through `p`. Load the observation
+stored in the selected field, including its **saved** version. Use this
+observation for the second access. Copying that field detaches it from
+the container. Any lifetime bound on its target remains in the copy.
+The same selection binds a called function. Its slot inputs refer to
+the field, while its referent inputs follow the field's observed origin.
+Neither the containing place's generation nor its grant can stand in for
+the target's. A conditional selection uses the same decision for all
+components. Resolution can stop at an exact slot even when its contents
+are conditional.
+
 Only the builder needs these paths. A connected instruction stream reads
 the incoming definitions beneath its own pending writes. The reduced
 result keeps terms and checks, without retaining the caller's layout,

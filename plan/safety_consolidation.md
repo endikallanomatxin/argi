@@ -128,10 +128,15 @@ is lent. This distinction matters at all three boundaries.
    The regression reads both siblings and checks for failure even before
    an abort. An older view expires, while a fresh view of the same empty
    position still lacks an initialized value.
-2. Keep the receiver's saved observation separate from method selection.
-   Remove `handleSource` and reference copy chains only when current
-   contents can be selected through the captured place with all traversal
-   checks. A globally unique method layout cannot recover an origin.
+2. **Select contents at their use.** A reference held in a field now
+   loads from the reached place in both the instruction stream and a
+   call. The same selection supplies its identity and saved generation.
+   The member-load controls change the field after copying it, then end
+   the target or its former container independently. A Virtual method
+   sees the current field of its saved receiver through a forwarded
+   handle. Following the initializer to load a field is gone. Static
+   method selection still follows a handle copy chain. Remove that
+   path when the type or verified contract suffices for dispatch.
    Remove sentinel comparison recognition only if the producer returns
    an authenticated outcome bound to the same receipt. An arbitrary
    integer or a Boolean supplied by a caller cannot issue one.

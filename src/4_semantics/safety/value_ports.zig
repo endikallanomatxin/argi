@@ -128,22 +128,49 @@ pub const Member = struct {
     inputs: []const Port,
     values: []const Port,
     path: []const Projection,
+    next: ?*const Member = null,
 
     pub fn create(arena: std.mem.Allocator, inputs: []const Port, values: []const Port, path: []const Projection) !*const Member {
-        if (path.len == 0) return error.UnsupportedProjection;
-        const member = try arena.create(Member);
-        member.* = .{ .inputs = inputs, .values = values, .path = try arena.dupe(Projection, path) };
-        return member;
+        // A dereference separates two contiguous paths. Only this edge
+        // reads a new origin. Empty segments address the whole value.
+        const fields = try arena.dupe(Projection, path);
+        var next: ?*const Member = null;
+        var end = fields.len;
+        while (true) {
+            var start = end;
+            while (start != 0 and fields[start - 1] != .dereference) start -= 1;
+            const member = try arena.create(Member);
+            member.* = .{ .inputs = inputs, .values = values, .path = fields[start..end], .next = next };
+            if (start == 0) return member;
+            next = member;
+            end = start - 1;
+        }
+    }
+
+    fn formal(self: Member, view: Port.View, kind: Property.Kind) ?Property {
+        if (view.property(self.path, kind)) |field| return field;
+        // An immutable input may name its target directly. The port's
+        // identity then supplies the origin, never its reaching version.
+        return if (kind == .reference_origin) view.property(self.path, .generation) else null;
     }
 
     pub fn resolve(self: Member, location: Property, kind: Property.Kind) ?Property {
         switch (location.kind) {
             .generation => {
-                const lexical = Property.isLexicalRegion(location.region);
-                const layout = if (lexical) self.values else self.inputs;
-                const root = Port.placeRoot(layout, location.region) orelse return null;
-                const contents = Port.view(layout, root.binding, if (lexical) &.{} else &.{.dereference});
-                return contents.property(self.path, kind);
+                if (Property.isLexicalRegion(location.region)) {
+                    // A separately addressable subobject has an explicit
+                    // position in the layout. Whole bindings already use
+                    // their binding ordinal, with or without a destructor.
+                    for (self.values) |port| {
+                        if (port.property.region != location.region or port.property.kind != .generation) continue;
+                        return Port.view(self.values, port.binding, port.projections).property(self.path, kind);
+                    }
+                    const key: GlobalBindingId = @enumFromInt(Property.lexicalOrdinal(location.region));
+                    if (Port.view(self.values, key, &.{}).property(self.path, kind)) |field| return field;
+                    return self.formal(Port.view(self.inputs, key, &.{}), kind);
+                }
+                const root = Port.placeRoot(self.inputs, location.region) orelse return null;
+                return self.formal(Port.view(self.inputs, root.binding, &.{.dereference}), kind);
             },
             .value_generation => {
                 for ([_][]const Port{ self.inputs, self.values }) |layout| {
@@ -164,8 +191,22 @@ pub const Member = struct {
 /// selects a component of that place at the same memory version.
 pub const Selection = struct {
     origin: Property,
+    /// Read a stored observation before selecting a property of its referent.
+    through: ?*const Member = null,
     member: ?*const Member = null,
     /// The callee's own saved version, if this binding can renew it.
     /// A snapshot held in a replaceable field travels with its contents.
     snapshot: ?u32 = null,
+
+    /// Advance across exactly one load. A known slot can be bound now.
+    /// A conditional slot leaves the same suffix for graph substitution.
+    pub fn nextLoad(self: *Selection) ?*const Member {
+        if (self.through) |load| {
+            self.through = load.next;
+            return load;
+        }
+        const field = self.member orelse return null;
+        self.member = field.next orelse return null;
+        return field;
+    }
 };

@@ -1496,7 +1496,7 @@ pub const FunctionEffects = struct {
                                 if (port.property.kind == .value_generation and port.property.region == field) break port;
                             } else return error.UnsupportedReplacement;
                             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                                .origin = .{ .region = slot.region, .kind = .reference_origin },
+                                .source = .stored(slot.region),
                                 .use = .{ .commit = .{
                                     .source = source[0],
                                     .occupied = try recordDiagnostic(allocator, &sites, write_site, DiagnosticSite.cleanup_retirement_step),
@@ -1797,19 +1797,23 @@ pub const FunctionEffects = struct {
                                 if (kind.isValueProperty()) {
                                     const indirect = formal.projections.len != 0 and formal.projections[0] == .dereference;
                                     if (!kind.isReceipt() and !indirect and argument_node != .move_value and snapshots.evaluated(argument) == null) return error.UnsupportedBody;
-                                    if (indirect and (kind == .value_custody or kind == .value_generation)) {
+                                    const actual = if (indirect) actual: {
                                         const receiver = try ownerBorrow(graph, &snapshots, boundary.items, argument) orelse
-                                            try resolveReferenceValue(graph, allocator, boundary.items, &snapshots, argument, &.{}, .checked);
+                                            try resolveStoredObservation(graph, allocator, boundary.items, &snapshots, argument, &.{}, .checked) orelse return error.UnsupportedProjection;
+                                        const member = try relativeMember(&snapshots, boundary.items, receiver, formal.projections[1..]);
                                         if (receiver.originProperty()) |origin| {
                                             slot.* = try bindSelected(allocator, &selected_origins, formal_inputs.len, port_index, .{
                                                 .origin = origin,
-                                                .member = try layout_ports.Member.create(snapshots.arena, boundary.items, value_ports.items, formal.projections[1..]),
+                                                .through = receiver.through,
+                                                .member = member,
                                             });
                                             continue;
                                         }
-                                    }
-                                    const source: ValueSource = .{ .site = argument, .path = formal.projections };
-                                    const actual = try source.property(allocator, graph, boundary.items, &snapshots, kind);
+                                        break :actual member.resolve(receiver.selection(), kind) orelse return error.UnsupportedProjection;
+                                    } else actual: {
+                                        const source: ValueSource = .{ .site = argument, .path = formal.projections };
+                                        break :actual try source.property(allocator, graph, boundary.items, &snapshots, kind);
+                                    };
                                     slot.* = try propertyCoordinate(ports.items, actual);
                                     // Account for an evaluated owner in the same partition
                                     // as the slots to which the callee can transfer it.
@@ -2077,7 +2081,7 @@ pub const FunctionEffects = struct {
                                 const field = writer.selection.?.owner orelse return error.UnsupportedProjection;
                                 if (field.region != custody.region) return error.UnsupportedProjection;
                                 try retirement.append(arena, .{ .operation = .{ .access_observation = .{
-                                    .origin = .{ .region = writer.region, .kind = .reference_origin },
+                                    .source = .stored(writer.region),
                                     .use = .{ .commit = null },
                                 } } });
                             };
@@ -2309,9 +2313,9 @@ pub const FunctionEffects = struct {
                                             .observation = .{ .region = region, .kind = .generation_snapshot },
                                         };
                                         try reads.append(allocator, .{ .operation = .{ .access_observation = .{
-                                            .origin = destination.selection(),
+                                            .source = destination,
                                             .use = .{ .write = .{
-                                                .validation = try observationValidation(allocator, destination, statement, .write, &sites),
+                                                .validation = try observationValidation(allocator, statement, .write, &sites),
                                                 .operands = &.{},
                                                 .read_authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_authority_step),
                                                 .authority = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.write_authority_step),
@@ -4827,7 +4831,11 @@ pub const FunctionEffects = struct {
         }
 
         fn resolveArgumentReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, boundary: []const Port, snapshots: *const Snapshots, argument: Site, formal: Port, borrow: ?ReferenceOperand) !ReferenceOperand {
-            if (borrow) |reference| if (formal.projections.len == 0) return reference;
+            if (borrow) |reference| {
+                if (formal.projections.len == 0) return reference;
+                if (formal.projections[0] == .dereference)
+                    return throughMember(snapshots, boundary, reference, formal.projections[1..]);
+            }
             if (snapshots.evaluated(argument) == null and formal.projections.len == 0 and graph.node(argument).content == .address_of and
                 graph.node(graph.node(argument).content.address_of).content == .struct_field_access)
             {
@@ -4871,27 +4879,36 @@ pub const FunctionEffects = struct {
             };
         }
 
-        // A saved argument owns its value, including any observations.
-        // Traversal, however, reads the selected place at the time of use.
-        // Reuse a direct path only when its selection cannot have changed.
-        fn savedValue(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, site: Site, first: ?Projection) !?Snapshots.Value {
-            const value = snapshots.evaluated(site) orelse return null;
-            if (first == null or first.? != .dereference) return value;
-            const pointer = switch (graph.node(site).content) {
-                .address_of => |target| switch (try StorageOperand.resolvePlace(graph, target, null)) {
-                    .direct => return null,
-                    .indirect => |base| base,
-                },
-                else => site,
-            };
-            const source = graph.node(pointer).content;
-            if (source != .binding_use) return error.UnsupportedProjection;
-            if (graph.binding(source.binding_use).mutability == .constant) return null;
-            // A stable local already names an observation. A lexical
-            // storage coordinate, by contrast, can be written through.
-            const slot = snapshots.coordinates.get(source.binding_use) orelse return error.UnsupportedProjection;
-            if (Property.isLexicalRegion(slot.region)) return error.UnsupportedProjection;
-            return null;
+        // A projected address names a subtree. Only an exact projection
+        // can supply its contents. An interior footprint grants access only.
+        fn relativeMember(snapshots: *const Snapshots, boundary: []const Port, root: ReferenceOperand, path: []const Projection) !*const layout_ports.Member {
+            const relative = if (root.projection) |projection| blk: {
+                if (!projection.exact) return error.UnsupportedProjection;
+                const parent = projection.member orelse return error.InvalidInterface;
+                if (path.len == 0) return parent;
+                break :blk try std.mem.concat(snapshots.arena, Projection, &.{ parent.path, path });
+            } else path;
+            return layout_ports.Member.create(snapshots.arena, boundary, snapshots.aggregate_ports, relative);
+        }
+
+        // A path through an evaluated reference reads the reaching field
+        // of its target. It never follows the initializer of the pointer.
+        fn throughMember(snapshots: *const Snapshots, boundary: []const Port, root: ReferenceOperand, path: []const Projection) !ReferenceOperand {
+            if (root.through != null) return error.UnsupportedProjection;
+            const member = try relativeMember(snapshots, boundary, root, path);
+            if (root.originProperty() == null) {
+                // Use the same exact place as the disposition proof. The
+                // identity of the field's own referent is still symbolic.
+                const slot = member.resolve(root.selection(), .reference_origin) orelse return error.UnsupportedProjection;
+                if (slot.kind != .reference_origin) return error.UnsupportedProjection;
+                var loaded = ReferenceOperand.stored(slot.region);
+                loaded.through = member.next;
+                return loaded;
+            }
+            var result = root;
+            result.projection = null;
+            result.through = member;
+            return result;
         }
 
         // A physical address literal initializes bytes but carries no proof
@@ -4904,10 +4921,14 @@ pub const FunctionEffects = struct {
             // Formal and expression projections form one path to the leaf.
             try reverse.appendSlice(allocator, fields);
             std.mem.reverse(Projection, reverse.items);
-            while (true) if (try savedValue(graph, snapshots, current, reverse.getLastOrNull())) |value| {
+            while (true) if (snapshots.evaluated(current)) |value| {
                 std.mem.reverse(Projection, reverse.items);
-                const origin = value.leaf(reverse.items, .reference_origin) orelse return error.UnsupportedBody;
-                return ReferenceOperand.stored(origin.region);
+                if (value.leaf(reverse.items, .reference_origin)) |origin| return ReferenceOperand.stored(origin.region);
+                for (reverse.items, 0..) |step, index| if (step == .dereference) {
+                    const source = value.leaf(reverse.items[0..index], .reference_origin) orelse return error.UnsupportedProjection;
+                    return try throughMember(snapshots, boundary, .stored(source.region), reverse.items[index + 1 ..]);
+                };
+                return error.UnsupportedBody;
             } else switch (graph.node(current).content) {
                 .address_of => |target| {
                     // A callee's first dereference of an explicit address
@@ -4992,33 +5013,10 @@ pub const FunctionEffects = struct {
                         },
                     };
                     if (storedReference(boundary, snapshots, binding, reverse.items)) |reference| return reference;
-                    std.mem.reverse(Projection, reverse.items);
-                    if (reverse.items.len != 0 and reverse.getLast() == .dereference and value_shape.describe(graph, graph.binding(binding).ty) == .reference) {
-                        // Reuse the carrier selected by the observation. Its
-                        // snapshot validates traversal, while the remaining
-                        // path reads the current contents of that place.
-                        const slot = snapshots.coordinates.get(binding) orelse return error.UnsupportedProjection;
-                        _ = reverse.pop();
-                        const place = try Place.fromView(boundary, snapshots, try slot.observed(), slot, .{ .allocator = allocator, .reverse = &reverse });
-                        return storedReference(boundary, snapshots, place.binding, place.path) orelse error.UnsupportedProjection;
-                    }
-                    if (reverse.items.len != 0) {
-                        if (value_shape.describe(graph, graph.binding(binding).ty) != .virtual or
-                            reverse.items[reverse.items.len - 1] != .dereference or !snapshots.coordinates.contains(binding))
-                            return error.UnsupportedBody;
-                        const source = snapshots.coordinates.get(binding).?.handle_source orelse return error.UnsupportedVirtual;
-                        current = switch (graph.node(source).content) {
-                            .virtualize => |id| place: {
-                                const receiver = graph.virtualizes.items[@intFromEnum(id)].value;
-                                const pointer = graph.node(receiver).content;
-                                if (pointer != .address_of or graph.node(pointer.address_of).content != .binding_use) return error.UnsupportedVirtual;
-                                break :place receiver;
-                            },
-                            .binding_use => source,
-                            else => return error.InvalidInterface,
-                        };
-                        continue;
-                    }
+                    for (reverse.items, 0..) |step, index| if (step == .dereference) {
+                        const root = storedReference(boundary, snapshots, binding, reverse.items[0..index]) orelse return error.UnsupportedProjection;
+                        return try throughMember(snapshots, boundary, root, reverse.items[index + 1 ..]);
+                    };
                     return error.UnsupportedBody;
                 },
                 else => return error.UnsupportedBody,
@@ -5177,7 +5175,10 @@ pub const FunctionEffects = struct {
                 defer fields.deinit(allocator);
                 var path = if (kind.isCustody()) custodyPath(source.path) else source.path;
                 const unsupported = if (kind == .acquisition_receipt) error.UnsupportedAcquisition else error.UnsupportedBody;
-                if (try savedValue(graph, snapshots, source.site, if (path.len == 0) null else path[0])) |value| return value.leaf(path, kind.valueKind()) orelse unsupported;
+                if (snapshots.evaluated(source.site)) |value| {
+                    if (path.len != 0 and path[0] == .dereference) return error.UnsupportedProjection;
+                    return value.leaf(path, kind.valueKind()) orelse unsupported;
+                }
                 const selected = if (path.len != 0 and path[0] == .dereference) Place.indirect(graph, snapshots, source.site) else null;
                 const place: Place = if (graph.node(source.site).content == .move_value)
                     try Place.moved(graph, snapshots, source.site)
@@ -5287,7 +5288,7 @@ pub const FunctionEffects = struct {
             if (selected) |slot| if (slot.selection) |selection| if (selection.owner) |owner| {
                 if (owner.region == property.region) {
                     return operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                        .origin = .{ .region = slot.region, .kind = .reference_origin },
+                        .source = .stored(slot.region),
                         .use = .{ .available = .{
                             .kind = property.kind,
                             .expected = expected,
@@ -5312,7 +5313,7 @@ pub const FunctionEffects = struct {
             allocator: std.mem.Allocator,
             snapshots: *const Snapshots,
             boundary: []const Port,
-            origin: Property,
+            source: ReferenceOperand,
             ty: Graph.GlobalTypeId,
             access: []const Projection,
             scope: Scope,
@@ -5327,7 +5328,7 @@ pub const FunctionEffects = struct {
                 if (path.len != 0 and path[path.len - 1] == .field and value_shape.containsCustody(d.graph, ty)) {
                     const member = try layout_ports.Member.create(d.snapshots.arena, d.boundary, d.snapshots.aggregate_ports, path);
                     try d.operations.append(d.allocator, .{ .operation = .{ .access_observation = .{
-                        .origin = d.origin,
+                        .source = d.source,
                         .use = .{ .available = .{
                             .kind = .value_custody,
                             .member = member,
@@ -5374,9 +5375,9 @@ pub const FunctionEffects = struct {
 
         fn storageWrite(allocator: std.mem.Allocator, sites: *Sites, site: Site, reference: ReferenceOperand, kind: enum { whole, projected, initialize }, operands: []const effect_instruction.Instruction) !effect_instruction.Instruction {
             return .{ .operation = .{ .access_observation = .{
-                .origin = reference.selection(),
+                .source = reference,
                 .use = .{ .write = .{
-                    .validation = try observationValidation(allocator, reference, site, .write, sites),
+                    .validation = try observationValidation(allocator, site, .write, sites),
                     .operands = operands,
                     .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.write_authority_step),
                     .mode = switch (kind) {
@@ -5515,7 +5516,7 @@ pub const FunctionEffects = struct {
                 // Its children may already have moved out.
                 if (value_shape.containsCustody(graph, child)) try operations.append(allocator, .{
                     .operation = .{ .access_observation = .{
-                        .origin = reference.selection(),
+                        .source = reference,
                         .use = .{ .available = .{
                             .kind = .custody,
                             .expected = true,
@@ -5538,7 +5539,7 @@ pub const FunctionEffects = struct {
                     .graph = graph,
                     .snapshots = snapshots,
                     .boundary = boundary,
-                    .origin = reference.selection(),
+                    .source = reference,
                     .access = path.items,
                     .ty = child,
                     .scope = scope,
@@ -5563,14 +5564,14 @@ pub const FunctionEffects = struct {
                 .backing_write, .retire, .opaque_slot => true,
             };
             const requires_value = demand == .value;
-            const validation = try observationValidation(allocator, reference, site, if (writable and !requires_value) .write else .read, sites);
+            const validation = try observationValidation(allocator, site, if (writable and !requires_value) .write else .read, sites);
             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                 .checked_inputs = switch (demand) {
                     .opaque_slot => |inputs| inputs,
                     .retire => if (reference.originProperty() != null) &.{} else null,
                     else => null,
                 },
-                .origin = reference.selection(),
+                .source = reference,
                 .use = .{ .read = .{
                     .validation = validation,
                     .authority = try recordDiagnostic(allocator, sites, site, DiagnosticSite.read_authority_step),
@@ -5587,13 +5588,11 @@ pub const FunctionEffects = struct {
 
         fn observationValidation(
             allocator: std.mem.Allocator,
-            reference: ReferenceOperand,
             site: ?Site,
             mode: StorageAccess,
             sites: *Sites,
         ) !effect_instruction.Instruction.ObservationAccess.Validation {
             return .{
-                .generation = reference.observation,
                 .backing = try recordDiagnostic(allocator, sites, site, if (mode == .write) DiagnosticSite.write_backing_step else DiagnosticSite.read_backing_step),
                 .temporal = try recordDiagnostic(allocator, sites, site, if (mode == .write) DiagnosticSite.write_generation_step else DiagnosticSite.read_generation_step),
             };
@@ -5714,8 +5713,8 @@ pub const FunctionEffects = struct {
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
-                .origin = reference.selection(),
-                .use = .{ .observe = try observationValidation(allocator, reference, site, .observe, sites) },
+                .source = reference,
+                .use = .{ .observe = try observationValidation(allocator, site, .observe, sites) },
             } } });
         }
 
@@ -6630,11 +6629,11 @@ pub const FunctionEffects = struct {
         }
 
         fn validateBacking(inputs: []const u32, allocator: std.mem.Allocator, arena: std.mem.Allocator, reference: ReferenceOperand, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-            const origin = reference.originProperty() orelse return requireFormalBacking(inputs, reference);
+            if (reference.originProperty() == null) return requireFormalBacking(inputs, reference);
             try operations.append(arena, .{ .operation = .{ .access_observation = .{
-                .origin = origin,
+                .source = reference,
                 .checked_inputs = inputs,
-                .use = .{ .observe = try observationValidation(allocator, reference, site, .observe, sites) },
+                .use = .{ .observe = try observationValidation(allocator, site, .observe, sites) },
             } } });
         }
 
@@ -6692,7 +6691,7 @@ pub const FunctionEffects = struct {
             if (reference.originProperty()) |origin| {
                 if (formal.kind != .generation_snapshot and !inputs[ordinal].stored_observation) {
                     var has_place = false;
-                    var selected: layout_ports.Selection = .{ .origin = origin };
+                    var selected: layout_ports.Selection = .{ .origin = origin, .through = reference.through };
                     for (inputs, 0..) |other, index| {
                         if (other.property.region != formal.region) continue;
                         if (other.property.kind == .generation) has_place = true;
@@ -6701,11 +6700,16 @@ pub const FunctionEffects = struct {
                     }
                     if (has_place) return bindSelected(allocator, origins, inputs.len, ordinal, selected);
                 }
+                // A pointer field stores an origin and a snapshot. These
+                // two ports belong to the slot, not to the pointee above.
+                if (reference.through) |member|
+                    return bindSelected(allocator, origins, inputs.len, ordinal, .{ .origin = origin, .member = member });
             }
             return referenceCoordinate(ports, reference, formal.kind);
         }
 
         fn referenceCoordinate(ports: []const Property, reference: ReferenceOperand, kind: Property.Kind) !u32 {
+            if (reference.through != null) return error.UnsupportedProjection;
             const property: Property = switch (kind) {
                 .generation_snapshot => reference.observation,
                 .reference_origin, .backing_valid => .{ .kind = kind, .region = reference.bundle_region orelse reference.region },

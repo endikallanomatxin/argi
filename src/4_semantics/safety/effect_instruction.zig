@@ -137,13 +137,16 @@ pub const ObservationSource = struct {
     region: u32,
     observation: Property,
     bundle_region: ?u32 = null,
+    /// Load the observation held at this path in the selected container.
+    /// Traversal checks belong to the load. A copy retains only its value.
+    through: ?*const Member = null,
     /// Only for a new selection. Copies inherit both identity and version.
     /// From the outermost owned field to the innermost. A plain
     /// descendant needs their lifetimes but owns none of their tokens.
     projection: ?struct { member: ?*const Member, exact: bool = true } = null,
 
     fn selectsContents(self: ObservationSource) bool {
-        return self.originProperty() != null and self.projection != null and self.projection.?.member != null;
+        return self.through != null or (self.originProperty() != null and self.projection != null and self.projection.?.member != null);
     }
 
     pub fn originProperty(self: ObservationSource) ?Property {
@@ -290,7 +293,7 @@ pub const Instruction = struct {
     }
 
     pub const ObservationAccess = struct {
-        origin: Property,
+        source: ObservationSource,
         /// Require an acquired target. Formal inputs in this set carry
         /// the provenance obligation to their callers. Lifetime bounds
         /// belong to the observation and are checked on every use.
@@ -331,7 +334,6 @@ pub const Instruction = struct {
         },
 
         pub const Validation = struct {
-            generation: Property,
             backing: DiagnosticId,
             temporal: DiagnosticId,
         };

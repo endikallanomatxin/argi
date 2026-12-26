@@ -7236,6 +7236,106 @@ test "compositional reference copies retain the target before local or field rea
     }
 }
 
+test "compositional member loads validate traversal without rebinding the captured reference" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.ptr: &Int32, .tag: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\Holder := (.view: &Item)
+        \\choose := (.a: &Item, .b: &Item, .first: Bool) -> (.p: &Item) {
+        \\    if first { p = a } else { p = b }
+        \\}
+        \\extract := (.a: &Item, .b: &Item, .first: Bool) -> (.p: &Int32) {
+        \\    selected ::= choose(.a = a, .b = b, .first = first).p
+        \\    p = selected&.ptr
+        \\}
+        \\read := (.p: &Item) -> (.n: Int32) { n = p&.ptr& }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x :: Int32 = 7
+        \\    y :: Int32 = 42
+        \\    vacant :: Int32
+        \\    a :: Item = (.ptr = &x, .tag = 1)
+        \\    b :: Item = (.ptr = &y, .tag = 2)
+        \\    record :: Holder = (.view = &a)
+        \\    record.view = &b
+    ;
+    const load =
+        \\
+        \\    saved ::= record.view&.ptr
+        \\    returned ::= extract(.a = &a, .b = record.view, .first = false).p
+        \\    b.ptr = &x
+    ;
+    const drop = "\n    deinit(.self = $&b)";
+    const use = "\n    if returned& != saved& { abort }\n    status_code = saved&\n}";
+    // The slot no longer contains either copy. Its destruction cannot
+    // retire y. Both snapshots must remain tied to y, even after a call.
+    try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+        .name = "detached_snapshots",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ load ++ drop ++ "\n    relocate($&x, $&vacant)" ++ use }},
+    }, .{}));
+    const expired = "reference observes an expired storage generation";
+    _ = try environment.check(.{
+        .name = "detached_snapshot_expired",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ load ++ drop ++ "\n    relocate($&y, $&vacant)" ++ use }},
+        .diagnostic = .{ .message = expired, .marker = "returned& !=" },
+    });
+    inline for (.{ "read(.p = record.view).n", "record.view&.ptr&" }, 0..) |read, n| {
+        inline for (.{ drop, "\n    relocate($&y, $&vacant)" }, 0..) |invalidate, k| {
+            _ = try environment.check(.{
+                .name = std.fmt.comptimePrint("member_load_{d}_{d}", .{ n, k }),
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ invalidate ++ "\n    status_code = " ++ read ++ "\n    abort\n}" }},
+                .diagnostic = .{ .message = expired },
+            });
+        }
+    }
+}
+
+test "compositional Virtual reads current fields through a captured receiver" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.ptr: &Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\View#(.T: Type): Contract = (
+        \\    .get: (.self: &T) -> (.d: Int32) where {}
+        \\)
+        \\implement View#(Item) (
+        \\    .get = (.self: &Item) -> (.d: Int32) { d = self&.ptr& }
+        \\)
+        \\pass := (.source: Virtual#(View)) -> (.result: Virtual#(View)) { result = source }
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    x :: Int32 = 7
+        \\    y :: Int32 = 11
+        \\    z :: Int32 = 42
+        \\    vacant :: Int32
+        \\    a :: Item = (.ptr = &x)
+        \\    b :: Item = (.ptr = &y)
+        \\    current :: &Item = &a
+        \\    current = &b
+        \\    initial ::= Virtual#(View)(current)
+        \\    active ::= pass(.source = initial).result
+        \\    current = &a
+        \\    b.ptr = &z
+    ;
+    const call = "\n    status_code = View#().get(&active).d\n}";
+    // Neither the variable used at construction nor the old contents of
+    // the receiver determine which target is read by the method.
+    inline for (.{ "x", "y" }) |expired| {
+        try std.testing.expectEqual(@as(i128, 42), try environment.execute(.{
+            .name = "reached_receiver_after_" ++ expired,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    relocate($&" ++ expired ++ ", $&vacant)" ++ call }},
+        }, .{}));
+    }
+    inline for (.{ "deinit(.self = $&b)", "relocate($&z, $&vacant)" }, 0..) |invalidate, k| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("expired_receiver_path_{d}", .{k}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    " ++ invalidate ++ call }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation" },
+        });
+    }
+}
+
 test "compositional custody is relative to the selected value at the time of access" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
