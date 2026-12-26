@@ -9,7 +9,7 @@ workloads. Only version plans schedule work. Language rules live in
 
 | Question | Working document |
 | --- | --- |
-| Which architecture is under review? | [Safety architecture and decisions](resource_authority.md) |
+| Which safety architecture did we choose? | [Safety architecture and decisions](resource_authority.md) |
 | What does the current compiler demonstrate? | [Integration and acceptance](safety_consolidation.md#cross-boundary-evidence) |
 | What should the checker infer, verify or trust? | [Inference boundary](sparse_effect_graph.md#inference-boundary), [opaque storage audit](safety_consolidation.md#opaque-storage-audit) |
 | What does a graph mean and when may it shrink? | [Compositional effects](sparse_effect_graph.md) |

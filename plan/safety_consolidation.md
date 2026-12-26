@@ -3,7 +3,7 @@
 [Release order](0.5.md) · [Graph design](sparse_effect_graph.md) ·
 [Programs](safety_repros/README.md)
 
-Use the [architecture proposal](resource_authority.md) for design decisions.
+Use the [architecture decision](resource_authority.md) for design decisions.
 The controls and limits below concern the implementations at the cited
 revisions. In particular a successful loan demonstrates neither ownership
 handoff nor a closed proof for an arbitrary population of owners.

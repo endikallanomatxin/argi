@@ -1,6 +1,6 @@
 # Sparse compositional effect graph
 
-Use the [architecture proposal](resource_authority.md) for what must
+Use the [architecture decision](resource_authority.md) for what must
 be proved, and this note for representation and proof obligations.
 The existing graph is the active implementation. The finite cyclic
 interface below is a design under review.

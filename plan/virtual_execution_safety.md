@@ -45,7 +45,7 @@ its exact captured capability.
 
 ## Erasure at an execution boundary
 
-The [proposed refinement rule](resource_authority.md#composition-and-erasure)
+The [refinement rule](resource_authority.md#composition-and-erasure)
 separates provider conformance from caller authorization. Verify each
 construction against its declared interface. At the dispatch compose
 that interface with the saved receiver, its actual mapped domains and

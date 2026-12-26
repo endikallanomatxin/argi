@@ -1,6 +1,6 @@
-# Safety architecture for review
+# Safety architecture decision for Argi 0.5
 
-**Proposal. Make the unit of verification a local change to a value and
+**Decision. Make the unit of verification a local change to a value and
 the responsibilities it carries.** Infer ordinary code. At representation
 boundaries require a small, explicit premise from the implementer. At
 erasure and cycles check a finite interface that can stand in for the
@@ -18,13 +18,14 @@ Answer it for the value that moved *and for everything left behind*.
 | Bind authority to an execution and phase | Distinguish refusal, acceptance and completion even when the API reports the same error |
 | Limit inference at cycles | Fix the possible claims in advance. Validate the candidate against the body for arbitrary callers |
 
-This is a design under review against `main` at `7f90b9fa9` and `develop`
+This decision takes account of `main` at `7f90b9fa9` and `develop`
 at `de7643ea0`. It makes no claim of implementation, measured speedup or
 a soundness proof. The [language description](../description/34_safety_model.md)
 defines intended behavior. The [integration record](safety_consolidation.md#cross-boundary-evidence)
 distinguishes existing demonstrations from open obligations.
 
-[Language choices](#language-choices) · [Kernel](#the-transition-kernel) ·
+[Language choices](#language-choices) · [Inference and primitives](#where-inference-stops) ·
+[Kernel](#the-transition-kernel) ·
 [Effects](#what-a-function-must-publish) · [Hidden members](#a-population-of-live-values) ·
 [Execution](#execution-and-publication) · [Closure](#finite-interfaces-for-loops-and-recursion) ·
 [Costs](#cost-and-stopping-rules) · [Decisions](#decisions-before-implementation)
@@ -38,7 +39,7 @@ distinguishes existing demonstrations from open obligations.
 | General user predicates, separation proofs and mandatory invariants | Can express the actual free list, a recursive heap and its traversal | Even a generic wrapper must communicate the relevant aliases, permissions and framing conditions | Small modular interfaces are possible. Unrestricted recursive entailment and arithmetic give no predictable proof bound |
 | Inferred transitions with checked structural boundaries | Retains the first approach's precision locally. Limits obligations at each abstraction boundary | A rule about two anonymous members can require stronger evidence than one about each member | Cost follows interactions and finite claim sets. Exact acyclic composition can still be exponential |
 
-Choose the last approach. A reduced DAG can share equalities and decisions.
+We chose the fourth approach. A reduced DAG can share equalities and decisions.
 A linear resource interface can say what a cycle preserves. Neither needs
 to infer a library's private algorithm. Reject a missing proof explicitly.
 
@@ -56,7 +57,7 @@ entrypoint formation rule. Two reachable uses in different arms can violate
 [that rule](../description/42_once.md) even when a dynamic token could be
 spent only once.
 
-The proposed choices for `develop` have different costs.
+The design choices for `develop` have different costs.
 
 | Facility | Decision and cost |
 | --- | --- |
@@ -78,6 +79,201 @@ declared transition. Library code chooses the representation, runtime checks,
 algorithm and policy. The checker infers ordinary effects and verifies
 declared bounds. Backends execute the selected actions. None can recover
 evidence the producer did not supply.
+
+## Where inference stops
+
+Ask what two implementations with identical visible inputs could do
+differently. A slot in a pool can be free while the same address in a
+different representation holds a live owner. Two executors can return
+the same error before and after a handoff. No amount of inspecting the
+address or the error identifies which happened. Require evidence where
+the implementations still know the difference.
+
+| Question | Decision |
+| --- | --- |
+| Does the answer follow from typed operations, saved values and their order? | Infer it, including conditional alias requirements. Ordinary code needs no annotations for copying a reference or forwarding an owner |
+| Does the answer depend on the caller? | Retain a guarded requirement on its evaluated inputs and remaining resources. Check it at every use. A caller can discharge it by supplying a suitable value |
+| Must the answer survive hiding a body or repeating a step? | Express an observable relation and verify it against every implementation or cycle edge. Unknown access stays unknown. A missing proof at this boundary cannot become a trusted claim by default |
+| Does only the representation owner or runtime know the fact? | Prefer an ordinary check with explicit failure. Where the checker cannot interpret the representation, bind a narrow trusted premise to the operation, even if a runtime check just justified it |
+| Is the claim about a duty already tracked by the checker? | Require the transition itself. No assertion can turn an outstanding destruction into a completed one, an alias into a second owner or a stopped worker into a published result |
+
+These decisions apply recursively. An implementation can rely on a
+trusted physical allocation and still have to prove a public output
+contract. Even a verified precondition on a function cannot authorize
+its own caller. A private assumption disappears at the operation. Only
+ordinary consequences can appear in the summary.
+
+### The minimum interface
+
+The following are semantic signatures for the target design. They specify
+which facts a public operation must carry. They do not prescribe a new
+keyword or a separate runtime object for each role. Keep an existing
+spelling where it already supplies all required inputs.
+
+| Transition | Irreducible evidence | Checked consequence |
+| --- | --- | --- |
+| Acquire physical storage | A producer reports success for this extent, alignment, origin and release policy. External imports audit those facts and separation from conflicting live grants | Success issues a spendable receipt. Failure issues none. Two copies of the address cannot spend it twice |
+| Establish or partition | Spend that receipt or restrict a live parent grant to an authorized extent. The implementation justifies physical containment and any claimed separation | Establish a range with its own end condition. A child retains the parent dependency and restricts conflicting parent uses. Neither route initializes elements |
+| Select a position | A range, layout, logical key and lifetime bound with justified physical geometry | Produce a repeatable handle. Check the original backing and bound again at use. No load or custody follows from selection |
+| Use a hidden position | Bind a position to the current domain with a vacancy or membership premise. Give both endpoints for relocation | Temporarily expose a vacant destination or the actual member and residual domain. Perform the ordinary operation and account for the remainder on every continuation |
+| Observe exhaustion | An audited enumeration decision tied to the current residual domain | Split into empty and nonempty continuations. In the latter require a real selection and retain everything else. Only proved emptiness permits removing residual dependencies |
+| Restrict or end validity | A live bound for restriction, the matching end right for invalidation | Add a dependency or expire the specified generation after checking blockers. Retiring a range also requires disposition of its contents. Physical release needs its own authority |
+| Delegate access | A defined footprint, permitted mode, actor and return obligation. An invocation also binds its worker, packet and result | Suspend incompatible rights. The transfer of a moved argument takes effect at authenticated acceptance. A copy of the input buffer creates no owner |
+| Refuse or publish completion | A specific unstarted offer, or evidence that the identified work has stopped and its effects are visible | Cancel the reservation or apply worker effects and settle that loan. Preserve any output duty. A generic synchronization witness cannot establish what a particular worker returned |
+
+The trusted part of each row is limited to facts the operation cannot
+derive. For example, establishing lexical storage needs no trusted
+producer. A checked split of known fields needs no trusted disjointness.
+Conversely a disjointness promise about an opaque pair must name both
+evaluated extents for that operation. It cannot remove a possible alias
+of a third operand or authorize a later call. A proof needed repeatedly
+should produce constrained child ranges whose parent restrictions last
+as long as they do.
+
+### What to keep, combine and retire
+
+* Keep [declaration authentication](../src/4_semantics/primitives/registry.zig)
+  separate from permission to invoke. Expose grant consumption and
+  bounded child derivation through public operations for external owners.
+  Only authenticated producers may issue receipts. A raw pointer plus
+  a lifetime anchor supplies no independent acquisition. Keep inherited
+  address integration limited
+  to its declared physical promise and the rights of its source.
+* Use [one position representation](../core/memory/MaybeUninit.rg) for
+  potentially vacant storage. A handle copy repeats a designation.
+  A copy of an already authorized transfer still names the same duty.
+  Bind membership at the use, so clients cannot cache a vacancy from
+  before an intervening insertion. A borrow can survive unrelated
+  mutations while all its actual bounds hold. Changing a domain's
+  contents and invalidating every view are different operations.
+* Treat [move in, move out, relocation, borrow and drop](../core/memory/opaque_ownership.rg)
+  as applications of the same access to a hidden position. A tracked
+  destination uses ordinary initialization. Keep a combined physical
+  relocation where an intermediate owner would change cleanup or
+  observability. Eliminate independent safety rules for each pairing.
+  Replace unrestricted reliance on an empty assertion with the
+  [exhaustion decision](#what-the-implementer-supplies). No general
+  assertion of initialization, transferability or successful cleanup.
+* Keep `depend_on` for value dependencies and `restrict_reference` for
+  narrowing an observation. Neither grants new access. Keep the
+  [concurrent view](../core/concurrency/ConcurrentAlias.rg) restricted
+  to a defining module. Its protocol is the audited reason a particular
+  operation can run under sharing. A shared view alone cannot justify
+  sending its captured provider to another execution.
+* Keep the difference between [a loan and an invocation](../core/memory/execution_access.rg).
+  Derive input retirement, output binding and result recovery from the
+  single invocation's checked transitions. Remove independent evidence
+  recovery hooks once the result and all captures follow that route.
+  External executors must be able to forward or dispatch a sealed request
+  through the same audited operations. Scheduling policy stays in Argi.
+
+### The hard case of a writable member
+
+Opening a member, handing out `$&T` and immediately closing the domain
+with its old captures is unsound. A later write through the reference
+can install a dependency on a short-lived local. Returning from the
+method that created the reference says nothing about when the write
+will occur.
+
+Carry the membership relation with the observation. Each later write,
+including through a forwarded field or an erased call, must charge its
+possible new dependencies to every affected domain. A write to the
+reference slot itself merely changes which observation a later load
+will see. Update the actual selected member strongly only when uniquely
+identified. Retain the conservative union for the residual population.
+This matters even for a copyable record containing a single reference.
+
+A replacement that leaves a complete value is compatible with a closed
+domain if it preserves the schema and accounts for the displaced value.
+Taking an owner and leaving a hole changes membership. Require the
+owner's withdrawal operation or a checked scope that restores the member
+before any escape, reentry or returning edge. If a call cannot express
+that guarantee, expose a scoped edit or a read-only loan. Do not silently
+weaken the meaning of ordinary mutable references. Ending the view epoch
+invalidates the edit path but cannot remove a dependency already installed.
+
+### How the compiler should implement the boundary
+
+1. **Resolve once.** Use the [structured order](../src/4_semantics/safety/structured_flow.zig)
+   and type projections to obtain a place or a saved value. A place
+   carries its typed selection and traversal requirements. A value
+   carries active leaves and saved observations. A conditional reference
+   keeps its selection term. Equality between the two possible targets
+   is resolved when needed. Never search initializers to find a producer.
+2. **Instantiate one transition.** At a primitive declaration, describe
+   operand roles, accesses, guarded prerequisites and transfers in the
+   same terms as the function interface. Platform sentinel conventions
+   belong at the acquisition producer. Bind the outcome to the returned
+   value there. At an ordinary call splice the reduced body summary.
+   At an erased call instantiate the checked public bound. The graph
+   sees the same roles and rules in each case.
+3. **Check before reducing.** Read all operands at their specified
+   evaluation points. At commit check current authority, versions and
+   conflicts including the caller's frame. Check simultaneous claims
+   on the same obligation before overwriting a carrier. Index by the
+   affected roles and include possible aliases. A transfer of a pair
+   with overlapping endpoints cannot be justified by checking two
+   independent moves against an unchanged input.
+4. **Publish only consequences.** Retain guarded outcomes, failures and
+   accesses. Keep release operations, dependencies, permissions and
+   unresolved caller requirements reachable from them. An internal
+   trusted premise must be consumed locally. If a surviving fact still
+   needs that premise outside its scope, weaken the fact or require a
+   checked interface. Preserve runtime cleanup decisions separately.
+5. **Close repetition at the same interface.** At a back edge forget
+   private names only after folding their responsibilities into a
+   preserved role or checking settlement. Use the same rule for a
+   recursive call with a suspended caller. If proof would require
+   unbounded named loans, require settlement within the iteration or
+   a verified enclosing protocol. Never assume a join occurred.
+
+Keep the [instruction vocabulary](../src/4_semantics/safety/effect_instruction.zig)
+transient. In particular `occupancy` and `value_occupied` distinguish a
+place from a snapshot. Represent that distinction by which version is
+read and where the result is installed. A copied Boolean cannot encode
+the right to settle a loan. Distinct resource kinds can share routing
+while requiring different evidence for settlement. Avoid another table
+of authority indexed by syntax alongside the graph.
+
+For example, the current registry groups both refusal and completion
+under `execution_complete` in its value classification. That classification
+alone cannot determine the input's disposition. Preserve the authenticated
+operation identity until its phase prerequisites and transfers have been
+emitted. Conversely, move-in and move-out need different source signatures
+but share the same transfer once the endpoints are resolved. Delete a
+classification when its last consumer can use the transition directly.
+Never infer absent accesses from an empty result classification.
+
+### A decision that spans all three boundaries
+
+Suppose an external collection holds two owners with release providers
+`a` and `b`. Take one member, submit it to a worker through an erased
+executor and keep using the remaining member. The trust premise picks
+an occupied position. It cannot choose a convenient provider. The
+returned owner retains its actual provider and the remaining domain
+retains all possible dependencies. If the member schema exposes only
+“some provider”, remote disposal requires a guarantee valid for every
+possible provider or a narrower verified result. An audited position
+does not supply that guarantee.
+
+Even when both providers support remote disposal they may write the
+same counter. Concurrent cleanup requires compatible footprints. A
+library can serialize disposal by waiting for publication, or expose a
+verified partition. Distinct element indices alone cannot discharge the
+conflict. After refusal the submitting scope still disposes its input.
+After acceptance followed by a reported error it must account for the
+actual result instead. No outcome silently puts the element back. In
+a loop the residual collection, any in-flight member and the request
+must together account for every outstanding duty on each edge.
+
+This is the limit on automatic inference. The checker follows the
+provider when it has a name, retains alternatives under a known guard
+and uses a verified bound after erasure. It does not derive which
+provider occupies index `i` from the collection's insertion algorithm.
+The cost of that choice is conservative rejection where a hidden
+correlation matters. Supplying a more informative structural result
+or changing the scheduling order can recover the operation without
+expanding the trusted boundary.
 
 ## Five invariants
 
@@ -635,6 +831,9 @@ rollback.
 
 ## Decisions before implementation
 
+The architecture is settled. The following recommendations change
+low-level interfaces or their obligations and need separate review.
+
 1. **Low-level source compatibility.** Prefer migrating vacant opaque
    selection to the existing handle and binding the domain at each use.
    Keep the ordinary reference modes and the public collection interface.
@@ -674,7 +873,7 @@ For a subsequent implementation review, demand three things together.
 
 ## Research basis and limits of the analogy
 
-These sources inform the proposal. Their results do not establish
+These sources inform the design. Their results do not establish
 soundness for Argi.
 
 - [Bornat et al., Permission Accounting in Separation Logic](https://flint.cs.yale.edu/cs428/doc/permission.pdf)
