@@ -117,6 +117,16 @@ pub const Resolver = struct {
         }
     }
 
+    /// Matching deliberately rejects unresolved types, even against
+    /// themselves. Propagation only advances when the stored type changes.
+    pub fn propagateNodeType(self: *Resolver, id: global_sg.GlobalNodeId, inferred: global_sg.GlobalTypeId) !bool {
+        if (self.graph.node(id).ty) |current| {
+            if (current == inferred or types.equal(self.graph, current, inferred)) return false;
+        }
+        try self.graph.setNodeType(self.allocator, id, inferred);
+        return true;
+    }
+
     // Both reference forms derive their type from an operand. Revisit retained
     // nodes whenever their input facts change, including contextual types.
     pub fn materializeReferenceTypes(self: *Resolver) !bool {
@@ -158,9 +168,7 @@ pub const Resolver = struct {
                         else => continue,
                     } else continue;
                     const pointer_type = try self.pointerType(child, mutability);
-                    if (node.ty != null and (node.ty.? == pointer_type or types.equal(self.graph, node.ty.?, pointer_type))) continue;
-                    try self.graph.setNodeType(self.allocator, @enumFromInt(raw), pointer_type);
-                    changed = true;
+                    if (try self.propagateNodeType(@enumFromInt(raw), pointer_type)) changed = true;
                 },
                 else => {},
             }
@@ -218,25 +226,16 @@ pub const Resolver = struct {
                 .binding_declaration, .binding_use => |binding_id| {
                     if (self.graph.isBindingTypeUnresolved(binding_id)) continue;
                     const inferred = self.graph.bindings.items[@intFromEnum(binding_id)].ty;
-                    // An unresolved type is unequal even to itself in semantic
-                    // matching, but writing the same slot cannot advance the
-                    // fixed point.
-                    if (node.ty != null and (node.ty.? == inferred or types.equal(self.graph, node.ty.?, inferred))) continue;
-                    try self.graph.setNodeType(self.allocator, @enumFromInt(raw), inferred);
-                    changed = true;
+                    if (try self.propagateNodeType(@enumFromInt(raw), inferred)) changed = true;
                 },
                 .value_sequence, .replacement => |block| {
                     const value = self.graph.blocks.items[@intFromEnum(block)].ret_val orelse continue;
                     const inferred = self.graph.node(value).ty orelse continue;
-                    if (node.ty != null and (node.ty.? == inferred or types.equal(self.graph, node.ty.?, inferred))) continue;
-                    try self.graph.setNodeType(self.allocator, @enumFromInt(raw), inferred);
-                    changed = true;
+                    if (try self.propagateNodeType(@enumFromInt(raw), inferred)) changed = true;
                 },
                 .move_value => |value| {
                     const inferred = self.graph.nodes.items[@intFromEnum(value)].ty orelse continue;
-                    if (node.ty != null and (node.ty.? == inferred or types.equal(self.graph, node.ty.?, inferred))) continue;
-                    try self.graph.setNodeType(self.allocator, @enumFromInt(raw), inferred);
-                    changed = true;
+                    if (try self.propagateNodeType(@enumFromInt(raw), inferred)) changed = true;
                 },
                 .binary_operation => |operation| {
                     var left_ty = self.graph.nodes.items[@intFromEnum(operation.left)].ty orelse continue;
@@ -250,9 +249,7 @@ pub const Resolver = struct {
                     try self.coerceIntegerPair(operation.left, &left_ty, operation.right, &right_ty);
                     if (previous_left_ty != left_ty or previous_right_ty != right_ty) changed = true;
                     if (!self.isScalarArithmeticRepresentation(left_ty, right_ty)) continue;
-                    if (node.ty != null and (node.ty.? == left_ty or types.equal(self.graph, node.ty.?, left_ty))) continue;
-                    try self.graph.setNodeType(self.allocator, @enumFromInt(raw), left_ty);
-                    changed = true;
+                    if (try self.propagateNodeType(@enumFromInt(raw), left_ty)) changed = true;
                 },
                 else => {},
             }

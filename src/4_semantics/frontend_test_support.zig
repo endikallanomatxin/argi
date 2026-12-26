@@ -300,6 +300,22 @@ test "compositional safety preserves argument reads at ordinary range checks" {
     });
 }
 
+test "cleanup projections of an unresolved field reach the original type diagnostic" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    _ = try environment.check(.{
+        .name = "unresolved_cleanup_field",
+        .files = &.{.{ .path = "main.rg", .code =
+        \\Views := ()
+        \\implement Deinit#(Views) (.deinit = (.self: $&Views) -> () {})
+        \\Pair := (.views: Views, .number: UInt32)
+        \\make := () -> (.result: Pair) { result = (.views = (), .number = 3) }
+        \\main := () -> () { item ::= make() }
+        }},
+        .diagnostic = .{ .message = "cannot infer the array type of 'Views'" },
+    });
+}
+
 test "safety checks discarded and unused typed slots" {
     const a = std.testing.allocator;
     var environment = try Environment.init(a, std.testing.io);

@@ -670,10 +670,7 @@ pub const Resolver = struct {
             const fields = global_types.fields(self.graph, struct_ty) orelse continue;
             if (access.field_index >= fields.len) return error.InvalidContractFieldIndex;
             const effective = (self.graph.fields.items[fields.start + access.field_index]).ty;
-            if (node.ty == null or !global_types.equal(self.graph, node.ty.?, effective)) {
-                try self.graph.setNodeType(self.allocator, @enumFromInt(raw), effective);
-                changed = true;
-            }
+            if (try self.core.propagateNodeType(@enumFromInt(raw), effective)) changed = true;
         }
         return changed;
     }
