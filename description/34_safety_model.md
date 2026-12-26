@@ -405,8 +405,10 @@ representation through `trusted_concurrent_view`.
 > [!IMPLEMENTATION]
 > Independent storage owners still face gaps in the public interface.
 > Fresh establishment consumes a grant through a private core operation.
-> The compositional checker also rejects opaque movement of nonplain
-> payloads. An external library cannot yet reproduce the full lifecycle.
+> A library can use `trusted_opaque_move` to initialize a vacant, tracked
+> owner position. Its captures and remaining cleanup obligations follow
+> the value. Transfer of a nonplain payload into an anonymous population
+> through `trusted_opaque_move_in` remains unsupported.
 
 Temporal validity does not prove that an index or offset is inside an object.
 Native array indexing checks bounds and traps on failure. Core collections

@@ -5089,6 +5089,7 @@ pub const EffectSummary = struct {
         effect: *const EffectSummary,
         ports: []const Property,
         binding: []const u32,
+        origins: []const ?Property = &.{},
 
         decisions: *Decisions,
 
@@ -5173,7 +5174,7 @@ pub const EffectSummary = struct {
         /// A consumed token and a returned one are competing destinations
         /// for the same entry obligation. Resolve both after substitution,
         /// under the guards of the term that actually carries the token.
-        pub fn custodyOrigin(self: BoundView, allocator: std.mem.Allocator, use: Disposition) !?u32 {
+        pub fn custodyOrigin(self: BoundView, allocator: std.mem.Allocator, use: Disposition) !?Property {
             const root = switch (use) {
                 .destruction => |index| blk: {
                     const check = self.effect.checks.items[index];
@@ -5189,7 +5190,7 @@ pub const EffectSummary = struct {
                 .input => |formal| blk: {
                     const actual_port = self.actual(formal) orelse return error.UnsupportedProjection;
                     if (!actual_port.kind.isCustody()) return error.InvalidInterface;
-                    break :blk actual_port.region;
+                    break :blk actual_port;
                 },
                 .fresh_custody => null,
                 .vacant_custody => if (use == .result) null else error.UnsupportedProjection,
@@ -5238,6 +5239,14 @@ pub const EffectSummary = struct {
         fn exit(self: BoundView, allocator: std.mem.Allocator, port: usize) !?ExitLeaf {
             return switch (try self.leaf(self.effect.outputs.items[port], allocator) orelse return null) {
                 .input => |index| .{ .entry = self.actual(index) orelse return null },
+                // Identical to binding a storage name on the call edge.
+                // A captured selection denotes its entry origin, not the
+                // address of the temporary holding the reference.
+                .storage_identity => |index| blk: {
+                    if (index < self.origins.len) if (self.origins[index]) |origin|
+                        break :blk .{ .entry = origin };
+                    break :blk .{ .storage_identity = self.actual(index) orelse return null };
+                },
                 .constant => |value| .{ .boolean = value },
                 .fresh => |name| .{ .fresh = name },
                 .vacant_custody => .vacant_custody,
@@ -5252,7 +5261,7 @@ pub const EffectSummary = struct {
     pub const OwnerExit = union(enum) {
         preserved,
         vacant,
-        received: struct { source: u32, renewed: bool },
+        received: struct { source: Property, renewed: bool },
 
         pub fn resolve(view: BoundView, allocator: std.mem.Allocator, region: u32) !OwnerExit {
             const state = try view.post(allocator, .{ .region = region, .kind = .occupancy }) orelse return error.UnsupportedBody;
@@ -5273,8 +5282,8 @@ pub const EffectSummary = struct {
                 else => return error.UnsupportedBody,
             };
             if (occupied == false and token == .vacant_custody and renewed) return .vacant;
-            if (occupied == true and token == .entry and token.entry.kind == .custody)
-                return .{ .received = .{ .source = token.entry.region, .renewed = renewed } };
+            if (occupied == true and token == .entry and token.entry.kind.isCustody())
+                return .{ .received = .{ .source = token.entry, .renewed = renewed } };
             return error.UnsupportedBody;
         }
     };
@@ -11884,7 +11893,7 @@ test "sparse compositional graph factors destruction without losing the selected
         defer decisions.deinit(a);
         const binding = [_]u32{ EffectSummary.literalControlBinding(choice), 1, 0 };
         const view: EffectSummary.BoundView = .{ .effect = effect, .binding = &binding, .ports = ports[1..], .decisions = &decisions };
-        try std.testing.expectEqual(@as(?u32, if (choice) 1 else 2), try view.custodyOrigin(a, .{ .destruction = 0 }));
+        try std.testing.expectEqualDeep(@as(?Property, if (choice) ports[1] else ports[2]), try view.custodyOrigin(a, .{ .destruction = 0 }));
         var bound = try effect.rebind(a, ports[1..], &binding);
         defer bound.deinit(a);
         const live = EffectSummary.Value{ .custody = 42 };

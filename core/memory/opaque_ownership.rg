@@ -5,6 +5,10 @@
 -- trusted_opaque_drop requires one live value, or the tracked remaining children
 -- of prepared storage after partial consumption. Untracked raw storage promises
 -- a complete value. A whole move or drop cannot be followed by another drop.
+--
+-- This form initializes an addressable position. For a tracked owner the
+-- checker requires vacancy and transfers all child obligations and captures.
+-- Use the domain operation below for a member hidden by a container.
 trusted_opaque_move := #(.t: Type) (.destination: $&t, .source: t) -> () {
     destination&= ~source
 }

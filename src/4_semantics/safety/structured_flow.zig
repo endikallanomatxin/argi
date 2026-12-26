@@ -195,7 +195,14 @@ const Builder = struct {
             const block = self.blocks.items[index];
             start.* = index;
             const root = switch (block.action) {
-                .statement => |statement| if (block.bindingWrite(self.semantic)) |write| write.value else statement,
+                // An indirect replacement has already scheduled its RHS
+                // and captured destination before the old value's cleanup.
+                .statement => |statement| if (block.bindingWrite(self.semantic)) |write|
+                    write.value
+                else if (block.operand == .replacement)
+                    continue
+                else
+                    statement,
                 .choice_value => |value| value,
                 .condition => |condition| if (condition.choice_test) |test_value|
                     test_value.choice_value
@@ -236,7 +243,7 @@ const Builder = struct {
         const site = callProjection(sem, root).site;
         const producer = sem.node(site).content;
         const callee = if (producer == .function_call and producer.function_call.callee_value == null and
-            sem.function(producer.function_call.callee).safety_primitive == .none) producer.function_call.callee else null;
+            sem.function(producer.function_call.callee).safety_primitive.checksBody()) producer.function_call.callee else null;
         const call = callee != null or producer == .virtual_call;
         const place = use == .place and !call and switch (node) {
             .binding_use, .dereference, .struct_field_access, .choice_payload_access, .array_index, .address_of => true,
@@ -279,6 +286,7 @@ const Builder = struct {
                 const index = try self.sequenceOperands(demands, element.index, target, next, if (place) .save else .operand);
                 break :blk self.sequenceOperands(demands, element.array_ptr, target, index, if (place or index != next) .place else .operand);
             },
+            .pointer_assignment => |write| self.sequenceOperands(demands, write.value, target, next, .operand),
             .move_value => |source| self.sequenceOperands(demands, source, target, next, if (use == .destination) .destination else .operand),
             .struct_value_literal => |literal| self.ordered(demands, sem.value_fields.items[literal.fields.start..][0..literal.fields.len], target, next, null),
             .choice_literal => |choice| if (choice.payload) |payload| self.sequenceOperands(demands, payload, target, next, .operand) else next,

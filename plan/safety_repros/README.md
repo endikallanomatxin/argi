@@ -44,6 +44,7 @@ a syntax update before the checker can see its original semantics.
 | Control and ownership | `decision_outcome`, `decision_custody` | `decision_custody_stale` consumes through an alias saved before replacement |
 | Anonymous owners | Ownership 425 counts both destructions across nested calls, including aliased captures | Ownership 426X invalidates the other input's capture during argument evaluation. Its destructor must fail even though the result is usable. |
 | Owners in storage | Ownership 427 takes either member through a borrow, checks the sibling and counts both destructions, also with aliased captures | Ownership 428X destroys the result first. Only the destructor of the member left in storage reads the expired capture. |
+| Typed initialization | Ownership 429 moves a pair through an external library into a vacant position, then takes one member. The second transfer uses aliased captures | Ownership 430X retires the remaining capture after the first destruction. Scope exit must fail in the second destructor. |
 | Erased transfer | Polymorphism 391 calls two layouts through one erased function. Each returns a selected owner without accessing its captures. The second pair aliases its counters | Polymorphism 392X expires the selected capture before explicit destruction. Require the generation failure in the destructor |
 
 The System controls share an entry dependency. The independent

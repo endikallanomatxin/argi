@@ -328,6 +328,18 @@ or move the original storage. Explicit destruction uses the same place
 and access checks. At the call boundary a returned token competes with
 destruction, forwarding and retention under the same guards.
 
+For a tracked destination, the trusted initialization primitive uses
+the assignment in its Argi body. Operand scheduling captures the source
+once. Its typed leaves follow the same transfer as a payload extracted
+from a choice, an exact erased transfer or acceptance of an offer. Check
+the selected storage's liveness, grant and vacancy before committing.
+The source can be an evaluated argument or a borrowed place. Account for
+the complete entry property and compare its captures at their relative
+paths using the call's substitution. A name of a referent in the callee
+can bind to a saved origin in the caller. The physical initialization
+still omits old-value cleanup. Replacing an occupied owner requires
+executing its selected cleanup first.
+
 The remaining limit is traversal after a selection becomes opaque.
 A captured observation can already pass through a call. Reading further
 fields of its referent still needs a stable path in some cases. Reject

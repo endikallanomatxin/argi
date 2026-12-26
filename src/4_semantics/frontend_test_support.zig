@@ -7080,6 +7080,37 @@ test "compositional relocation transports the stored observation without recaptu
     }
 }
 
+test "compositional initialization keeps a single owner and rejects contradictory slot promises" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.counter: $&Int32)
+        \\implement Deinit#(Item) (
+        \\    .deinit = (.self: $&Item) -> () { self&.counter& = self&.counter& + 1 }
+        \\)
+        \\put := (.destination: $&Item, .value: Item) -> () {
+        \\    trusted_opaque_move#(Item)(destination, ~value)
+        \\}
+        \\main := () -> () {
+        \\    p :: Int32 = 0
+        \\    source :: Item = (.counter = $&p)
+        \\    slot :: Item
+        \\    put($&slot, ~source)
+        \\
+    ;
+    inline for (.{
+        .{ "again", "    twice ::= ~source", "~source\n}", "cannot move a value from an empty slot" },
+        .{ "occupied", "    second :: Item = (.counter = $&p)\n    put($&slot, ~second)", "trusted_opaque_move#(Item)", "cleanup could not account for the storage's destruction obligation" },
+        .{ "stale", "    saved ::= &slot\n    moved ::= ~slot\n    read ::= saved&.counter", "counter\n}", "reference observes an expired storage generation" },
+    }) |route| {
+        _ = try environment.check(.{
+            .name = "tracked_slot_" ++ route[0],
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ route[1] ++ "\n}" }},
+            .diagnostic = .{ .message = route[3], .marker = route[2], .exact = true },
+        });
+    }
+}
+
 test "compositional exact opaque moves and writes share destination validation and source consumption" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

@@ -209,6 +209,12 @@ pub const SafetyPrimitive = enum {
     execution_refuse,
     execution_start,
 
+    // A standalone store has no hidden domain. Its ordinary Argi body
+    // must establish the same safety obligations as a user function.
+    pub fn checksBody(self: SafetyPrimitive) bool {
+        return self == .none or self == .trusted_opaque_move;
+    }
+
     pub fn isExecutionLoan(self: SafetyPrimitive) bool {
         return switch (self) {
             .execution_begin, .trusted_execution_complete, .execution_lend, .execution_refuse, .execution_start, .execution_complete => true,

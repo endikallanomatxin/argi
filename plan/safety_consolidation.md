@@ -107,14 +107,23 @@ case changes the boundary around the very same value.
 | Execution | Ordinary refusal disposes the selected owner once and preserves the remainder. The owned worker stops at packet ingress | Distinguish the loan on packet storage from ownership of the contents and authorization over p. A type witness cannot establish that authorization |
 | Recursion | Even a decreasing relay reaches a pending publication | Solve entry and backedges over the same bounded interface, including violation paths. Graph equality alone supplies no bound |
 
-**Implementation order.** Use the existing exact transfer contract first.
-Have each source provide a typed slice of the graph's evaluated leaves.
-One transfer preserves the guarded observations and consumes linear
-leaves. Storage access and renewal concern the endpoints. Eliminate
-separate walks that rediscover the constructor of a captured value.
-Next require a selected member and residual obligations for hidden storage
-and packet handoff. Bind both outcomes before generalizing the cyclic
-domain. Bound escaping identities, selections and guard predicates,
+**Progress since that checkpoint.** Erased exact transfer, active payload
+extraction, aggregate construction, offer acceptance and tracked storage
+initialization use the same relative paths over already evaluated values.
+The [external slot library](../tests/feature_tests/_support/checked_slot/slot.rg)
+needs no knowledge of the client's element type. Its public operation
+initializes a position for which the graph already has a typed layout.
+The caller can move the selected field, destroy it and let the other
+field's destructor run at scope exit. A saved origin and its observed
+generation both travel with the selected field. The spelling of a
+primitive no longer causes its caller to re-interpret a store.
+
+**Remaining test of the representation.** An exact position is distinct
+from an anonymous member. Selecting a slot at an address cannot recreate
+the owner's identity, its saved observations or evidence of exclusive
+access. Require a selected member and residual obligations for hidden
+storage and packet handoff. Bind both outcomes before generalizing the
+cyclic domain. Bound escaping identities, selections and guard predicates,
 preserve outstanding custody and prove inclusion after one more step.
 A count alone cannot identify the observation needed for destruction.
 
