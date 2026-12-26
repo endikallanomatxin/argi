@@ -549,6 +549,27 @@ Compare normal behavior and reachable failures. Solve recursive call
 groups over symbolic function interfaces with the same inclusion rule.
 A result for one concrete entry cannot certify the published transformer.
 
+**A closed fragment in use.** A pure lifetime restriction retains a
+distinguished referent and a conjunction of obligations on pairs of
+storage and observed generation. At the two output ports reduce repeated
+pairs together, even across a nested bound. A repeated backing predicate
+is idempotent on its own. A repeated origin or a repeated snapshot in
+isolation proves nothing. The referent alone supplies access rights.
+Borrowed occupancy, projections, selections and grants remain intact.
+
+A fixed origin can have only one current generation. Two distinct
+unconditional fresh generations required at that origin witness an
+impossible conjunction under every legal substitution. Keep those
+witnesses and discard further fresh requirements for that same origin.
+The holder may still be carried or discarded. Check validity on use.
+This neither consumes a resource nor counts owners. Earlier failures
+remain roots. For a finite vocabulary of exact pairs and fixed origins
+this bounds pure restrictions up to fresh renaming, without an iteration
+limit. It gives no such bound on new guarded expressions or selection
+events. The lifetime support tests check closure by reapplication,
+independent backing and version failures, and use versus discard of a
+loop-local observation.
+
 **Candidate abstraction, still unproved.** Keep the acyclic transformer
 exact. At a loop header or recursive interface keep names only for roles
 with a fixed source in the program, including surviving observations,

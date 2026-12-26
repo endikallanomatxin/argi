@@ -215,6 +215,7 @@ pub const EffectSummary = struct {
         writes: std.AutoHashMapUnmanaged(u32, Write) = .empty,
         write_order: std.EnumArray(Property.Kind, WriteOrder) = .initFill(.{}),
         next_fresh: u32 = 0,
+        scratch_index: ?Coordinates = null,
         returns_grants: bool = false,
         diagnostic_binding: ?DiagnosticBinding = null,
 
@@ -278,6 +279,7 @@ pub const EffectSummary = struct {
             self.checked_predicates.deinit(allocator);
             self.check_hashes.deinit(allocator);
             self.writes.deinit(allocator);
+            if (self.scratch_index) |*index| index.deinit(allocator);
         }
 
         fn importPrefix(self: *Builder, allocator: std.mem.Allocator, prefix: *const EffectSummary) !struct { terms: TermCopy, passes: bool } {
@@ -734,6 +736,118 @@ pub const EffectSummary = struct {
                 term;
             try self.effect.outputs.append(allocator, output);
             self.addRoot(output);
+            try self.reduceBounds(allocator, self.effect.outputs.items.len - 1);
+        }
+
+        fn replaceOutput(self: *Builder, port: usize, value: Id) void {
+            const output = &self.effect.outputs.items[port];
+            if (output.* == value) return;
+            self.addRoot(value);
+            self.removeRoot(output.*);
+            output.* = value;
+        }
+
+        // A backing predicate is a conjunction of live bits. A temporal
+        // obligation is a pair. Never discard an observed generation
+        // just because another bound names the same storage, or vice versa.
+        fn reduceBounds(self: *Builder, allocator: std.mem.Allocator, port: usize) !void {
+            const outputs = self.effect.outputs.items;
+            const value = outputs[port];
+            if (self.effect.nodes.items[@intFromEnum(value)] != .restricted) return;
+            const property = self.effect.ports[port];
+            if (property.kind == .backing_valid) {
+                const reduced = try self.reduceSupport(allocator, [1]Id{value});
+                self.replaceOutput(port, reduced[0]);
+                return;
+            }
+            const origin = property.kind == .reference_origin;
+            if (!origin and property.kind != .generation_snapshot) return;
+            // Wait for both producers, in either port order. An isolated
+            // interface projection cannot prove equality of two bounds.
+            const coordinates = try self.effect.portIndex(allocator, &self.scratch_index);
+            const other = coordinates.get(.{
+                .region = property.region,
+                .kind = if (origin) .generation_snapshot else .reference_origin,
+            }) orelse return;
+            if (other >= port) return;
+            const target = if (origin) port else other;
+            const version = if (origin) other else port;
+            const pair = try self.reduceSupport(allocator, [2]Id{ outputs[target], outputs[version] });
+            self.replaceOutput(target, pair[0]);
+            self.replaceOutput(version, pair[1]);
+        }
+
+        fn splitRestrictions(self: *const Builder, root: anytype) ?[2]@TypeOf(root) {
+            var parts: [2]@TypeOf(root) = undefined;
+            for (root, 0..) |value, index| {
+                const node = self.effect.nodes.items[@intFromEnum(value)];
+                if (node != .restricted) return null;
+                parts[0][index] = node.restricted[0];
+                parts[1][index] = node.restricted[1];
+            }
+            return parts;
+        }
+
+        // Restriction acts on a distinguished target by union of lifetime
+        // requirements. Only decompose pure restrictions. Guarded terms,
+        // grants, borrowed occupancy and selection events stay atomic.
+        fn reduceSupport(self: *Builder, allocator: std.mem.Allocator, root: anytype) !@TypeOf(root) {
+            const Term = @TypeOf(root);
+            const predicate = root.len == 1;
+            const pair = self.splitRestrictions(root) orelse return root;
+            if (predicate) {
+                if (pair[0][0] == .yes or pair[1][0] == .no) return pair[1];
+                if (pair[1][0] == .yes or pair[0][0] == .no or pair[0][0] == pair[1][0]) return pair[0];
+            }
+            if (self.splitRestrictions(pair[0]) == null and self.splitRestrictions(pair[1]) == null) return root;
+
+            // The referent is distinguished. Even if it occurs again as
+            // an anchor, a requirement never supplies its access rights.
+            var pending: std.ArrayList(Term) = .empty;
+            defer pending.deinit(allocator);
+            var result: ?Term = null;
+            if (predicate) {
+                try pending.append(allocator, root);
+            } else {
+                var target = root;
+                while (self.splitRestrictions(target)) |parts| {
+                    try pending.append(allocator, parts[1]);
+                    target = parts[0];
+                }
+                result = target;
+            }
+
+            // Visit each pair once, including a DAG used on both sides.
+            // A fixed place has one current generation. Two distinct
+            // fresh names already witness an impossible conjunction.
+            // Keep both as evidence, including after substitution.
+            // This rule neither retires a resource nor fails a path
+            // that merely carries the expired observation.
+            const Key = union(enum) { exact: Term, version_of: Id };
+            const Support = union(enum) { first: Id, complete };
+            var seen: std.AutoHashMapUnmanaged(Key, Support) = .empty;
+            defer seen.deinit(allocator);
+            while (pending.pop()) |term| {
+                const fixed = !predicate and self.effect.nodes.items[@intFromEnum(term[0])] == .storage_identity and
+                    self.effect.nodes.items[@intFromEnum(term[1])] == .fresh;
+                const key: Key = if (fixed) .{ .version_of = term[0] } else .{ .exact = term };
+                const entry = try seen.getOrPut(allocator, key);
+                if (entry.found_existing) {
+                    if (predicate or entry.value_ptr.* == .complete or entry.value_ptr.first == term[1]) continue;
+                    entry.value_ptr.* = .complete;
+                } else entry.value_ptr.* = if (fixed) .{ .first = term[1] } else .complete;
+                if (self.splitRestrictions(term)) |parts| {
+                    try pending.appendSlice(allocator, &.{ parts[1], parts[0] });
+                } else {
+                    if (predicate and term[0] == .yes) continue;
+                    if (predicate and term[0] == .no) return term;
+                    if (result) |*base| {
+                        for (base, term) |*id, bound|
+                            id.* = try self.intern(allocator, .{ .restricted = .{ id.*, bound } });
+                    } else result = term;
+                }
+            }
+            return result orelse @splat(.yes);
         }
 
         fn fresh(self: *Builder, allocator: std.mem.Allocator) !Id {
@@ -1378,16 +1492,13 @@ pub const EffectSummary = struct {
         fn releaseGrants(self: *Builder, allocator: std.mem.Allocator, until: elementary.LoanEnd, token: Id) !void {
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
-            for (self.effect.ports, self.effect.outputs.items) |property, *output| {
+            for (self.effect.ports, self.effect.outputs.items, 0..) |property, old, port| {
                 if (!property.kind.isGrant()) continue;
-                const old = output.*;
                 const node = self.effect.nodes.items[@intFromEnum(old)];
                 if (node != .select and node != .suspended) continue;
                 const value = try mapTerms(self, allocator, old, Resume{ .token = token, .until = until }, &resolved);
                 if (value == old) continue;
-                self.addRoot(value);
-                self.removeRoot(old);
-                output.* = value;
+                self.replaceOutput(port, value);
                 self.effect.checks_only = false;
             }
         }
@@ -1843,9 +1954,7 @@ pub const EffectSummary = struct {
         var builder = try Builder.init(allocator, ports, interface);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
-        var scratch: ?Coordinates = null;
-        defer if (scratch) |*index| index.deinit(allocator);
-        const coordinates = try builder.effect.portIndex(allocator, &scratch);
+        const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
         var copies: ParallelCopy = .{};
         defer copies.pending.deinit(allocator);
         while (try instructions.next(allocator)) |instruction| {
@@ -2503,8 +2612,6 @@ pub const EffectSummary = struct {
             return builder.seal(allocator);
         }
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
-        var scratch: ?Coordinates = null;
-        defer if (scratch) |*index| index.deinit(allocator);
         if (substitution == null or projection != null) {
             // A projection is injective. Unlike an arbitrary call binding it
             // cannot introduce new aliases or merge two formal updates.
@@ -2518,7 +2625,7 @@ pub const EffectSummary = struct {
                     while (writes.next()) |writer| {
                         const other = substitution.?[writer];
                         if (other >= ports.len) return error.ObservableInput;
-                        const coordinates = try builder.effect.portIndex(allocator, &scratch);
+                        const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                         if (!try builder.requireSeparate(allocator, coordinates, .{ ports[to], ports[other] }, .identity, frame.preserve))
                             return builder.sealTerminal(allocator);
                     }
@@ -2538,7 +2645,7 @@ pub const EffectSummary = struct {
                 const origin = results.diagnostic orelse return error.MissingResultVacancyDiagnostic;
                 const kinds = [_]Property.Kind{ .backing_valid, .occupancy, .custody };
                 var terms: [kinds.len]Id = undefined;
-                const coordinates = try builder.effect.portIndex(allocator, &scratch);
+                const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                 for (kinds, &terms) |kind, *term| {
                     const port = coordinates.get(.{ .region = ports[actual].region, .kind = kind }) orelse return error.InvalidInterface;
                     term.* = try builder.callEntry(allocator, prefix, &prior, port);
@@ -2679,7 +2786,7 @@ pub const EffectSummary = struct {
             for (binding[0..options.input_count], 0..) |actual, formal| {
                 if (actual >= ports.len or self.ports[formal].kind != .reference_origin or
                     self.exitPreservesEntry(formal) or ports[actual].kind != .reference_origin) continue;
-                const coordinates = try builder.effect.portIndex(allocator, &scratch);
+                const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                 const region = ports[actual].region;
                 if (coordinates.contains(.{ .region = region, .kind = .generation })) continue;
                 const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse continue;
@@ -2692,9 +2799,8 @@ pub const EffectSummary = struct {
                     .missing = .no,
                 }, &selection_cache);
                 selection_cache.clearRetainingCapacity();
-                builder.removeRoot(outputs[backing]);
-                outputs[backing] = validity;
-                builder.addRoot(validity);
+                builder.replaceOutput(backing, validity);
+                try builder.reduceBounds(allocator, backing);
             }
         }
         return builder.seal(allocator);
@@ -10774,6 +10880,78 @@ test "compositional subplace dependencies survive rebinding but prove no element
     var cleared = try rebound.thenAccessInstructions(a, &clear);
     defer cleared.deinit(a);
     for (cleared.nodes.items) |node| try std.testing.expect(node != .dependent);
+}
+
+test "compositional lifetime support closes over paired observations and distinct renewals" {
+    const a = std.testing.allocator;
+    const dead: DiagnosticId = @enumFromInt(0);
+    const stale: DiagnosticId = @enumFromInt(1);
+    // Keep the saved version before its origin, with unrelated ports in between.
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },          .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 3, .kind = .generation_snapshot }, .{ .region = 1, .kind = .generation },
+        .{ .region = 1, .kind = .backing_valid },       .{ .region = 1, .kind = .generation_snapshot },
+        .{ .region = 2, .kind = .generation },          .{ .region = 2, .kind = .backing_valid },
+        .{ .region = 3, .kind = .reference_origin },    .{ .region = 3, .kind = .backing_valid },
+    };
+    var identity = try EffectSummary.publishIdentity(a, &ports);
+    defer identity.deinit(a);
+    var initial = try identity.thenAccessInstructions(a, &.{.{
+        .operation = .{ .observe = .{ .source = .current(0), .destination = 3 } },
+        .diagnostic = dead,
+    }});
+    defer initial.deinit(a);
+    const access: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .origin = ports[8],
+        .use = .{ .observe = .{ .generation = ports[2], .temporal = stale, .backing = dead } },
+    } } };
+    var bound: elementary.Instruction = .{ .operation = .{ .observe = .{
+        .source = .stored(3),
+        .destination = 3,
+        .mode = .{ .restrict = .{ .region = 1, .observation = ports[5] } },
+    } }, .diagnostic = dead };
+    var other = bound;
+    other.operation.observe.mode.restrict.region = 2;
+    // A common snapshot does not imply a common place.
+    var step = try identity.thenAccessInstructions(a, &.{ bound, other, bound });
+    defer step.deinit(a);
+    const stable = [_]*const EffectSummary{ &identity, &step };
+    try std.testing.expect(try EffectSummary.coversIterations(a, &.{&step}, &stable));
+    var anchored = try initial.then(a, &step);
+    defer anchored.deinit(a);
+    var checked = try anchored.thenAccessInstructions(a, &.{access});
+    defer checked.deinit(a);
+    const yes: EffectSummary.Value = .{ .boolean = true };
+    const saved: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const different: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 2 } };
+    var output: [ports.len]EffectSummary.Value = undefined;
+    for (0..32) |bits| {
+        var input = [_]EffectSummary.Value{ different, yes, .absent_observation, saved, yes, saved, saved, yes, .absent_observation, yes };
+        for ([_]usize{ 1, 4, 7 }, 0..) |port, i| input[port].boolean = bits & (@as(usize, 1) << @intCast(i)) == 0;
+        if (bits & 8 != 0) input[3] = different;
+        if (bits & 16 != 0) input[6] = different;
+        const expected: EffectSummary.Outcome = if (bits == 0) .normal else .{ .failure = if (bits & 7 != 0) dead else stale };
+        try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &.{ 0, 0, 3, 1, 1, 1, 2, 2, 3, 3 }, &input, &output, 1));
+    }
+
+    // One place can be observed at different fresh generations. The
+    // incompatible pair makes later use impossible, but not carriage.
+    bound.operation.observe.mode.restrict = .current(1);
+    const renew: elementary.Instruction = .{ .operation = .{ .property = .{ .target = ports[3], .action = .fresh } } };
+    var once = try identity.thenAccessInstructions(a, &.{ renew, bound });
+    defer once.deinit(a);
+    var twice = try once.then(a, &once);
+    defer twice.deinit(a);
+    var thrice = try twice.then(a, &once);
+    defer thrice.deinit(a);
+    try std.testing.expect(!try EffectSummary.coversIterations(a, &.{&once}, &.{ &identity, &once }));
+    try std.testing.expect(try EffectSummary.coversIterations(a, &.{&once}, &.{ &identity, &once, &twice, &thrice }));
+    var carried = try initial.then(a, &thrice);
+    defer carried.deinit(a);
+    try std.testing.expect(carried.has_normal_exit);
+    var invalid = try carried.thenAccessInstructions(a, &.{access});
+    defer invalid.deinit(a);
+    try std.testing.expect(!invalid.has_normal_exit);
 }
 
 test "compositional opaque slot access retains independent snapshots and backing authority" {

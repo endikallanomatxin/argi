@@ -42,10 +42,10 @@ refusal, submission and release by destructor. An opaque member still
 needs its full lifecycle checked.
 
 The Linux Debug [matrix](safety_repros/check.sh) with one frontend
-worker and `--run-positives` executed 29 programs and rejected 40 at the
-intended use across 88 controls. Fourteen positives and five negatives
-stopped at unsupported semantics. Separately, 477 executed and 478X
-failed at the aliased destructor under the same harness. Both combine
+worker and `--run-positives` executed 30 programs and rejected 41 at the
+intended use across 90 controls. Fourteen positives and five negatives
+stopped at unsupported semantics. In particular, 477 executed and 478X
+failed at the aliased destructor. Both combine
 tracked initialization, erased transfer and a loan of a stored reference.
 Custody stays with the sender. In 471X the destruction edge checks for
 an outstanding receipt after composing the destructor. This check
@@ -108,7 +108,7 @@ is lent. This distinction matters at all three boundaries.
 | Storage | A named slot receives a pair. Taking the left field preserves the right destructor. Either saved capture can expire | An anonymous selection carries a backing and a bound. It has no member with a transferable token, captures and remainder. Insertion stops in MaybeUninit before growth |
 | Virtual | Different providers prove an exact transfer under `no_access()`. The caller cannot dereference a transported observation without separate authority | Erased results handle one exact transfer or plain data. Factories, conditional ownership and general completion still need a projected contract. Selecting one known descriptor proves less |
 | Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. Copying bytes or finding a type witness cannot establish either |
-| Cycles | Repeated replacement with one circulating owner can stabilize. A failed transfer keeps earlier checks even on divergence | The closure compares reduced roots and some prefixes. Distinct retained resources or nested bounds can keep adding terms. Recursive inference rejects a pending publication |
+| Cycles | One circulating owner can stabilize. Repeated pure lifetime bounds retain distinct origin and version pairs. A failed transfer keeps earlier checks even on divergence | Distinct retained resources, growing guards or independent selection events can keep adding terms. Recursive inference rejects a pending publication |
 
 **Elimination order.** See the [projection laws](sparse_effect_graph.md#projection-laws-and-refutation-cases).
 

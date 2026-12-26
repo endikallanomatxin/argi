@@ -5692,6 +5692,63 @@ test "compositional opaque extraction binds an unknown decision once" {
     }
 }
 
+test "compositional lifetime support in loops keeps independent anchors through calls" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Holder := (.view: &UInt32)
+        \\again := (.input: &UInt32, .limit: &Any) -> (.view: &UInt32) {
+        \\    view = restrict_reference#(&UInt32)(.input = input, .on = limit).reference
+        \\}
+        \\main := () -> (.status_code: Int32 = 0) {
+        \\    value :: UInt32 = 42
+        \\    first :: UInt8 = 0
+        \\    second :: UInt8 = 0
+        \\    old :: UInt8
+        \\    a ::= erase_reference#(UInt8)(.base = &first).reference
+        \\    b ::= erase_reference#(UInt8)(.base = &second).reference
+        \\    current :: Holder = (.view = &value)
+        \\    i :: UIntNative = 0
+        \\    while i < 3 {
+    ;
+    const nested = prefix ++ "\n" ++
+        \\        left ::= again(.input = current.view, .limit = a).view
+        \\        right ::= again(.input = current.view, .limit = b).view
+        \\        both ::= erase_reference#(UInt32)(.base = right).reference
+        \\        current = (.view = again(.input = left, .limit = both).view)
+        \\        i = i + 1
+        \\    }
+    ;
+    const read = "\n    if current.view& != 42 { abort }\n";
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "repeated_anchors",
+        .files = &.{.{ .path = "main.rg", .code = nested ++ read ++ "}" }},
+    }, .{}));
+    inline for (.{ "first", "second" }) |anchor| {
+        _ = try environment.check(.{
+            .name = "expired_" ++ anchor,
+            .files = &.{.{ .path = "main.rg", .code = nested ++ "\n    relocate($&" ++ anchor ++ ", $&old)" ++ read ++ "    abort\n}" }},
+            .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "view& != 42" },
+        });
+    }
+    const ephemeral = prefix ++ "\n" ++
+        \\        key :: UInt8 = 0
+        \\        limit ::= erase_reference#(UInt8)(.base = &key).reference
+        \\        current = (.view = again(.input = current.view, .limit = limit).view)
+        \\        i = i + 1
+        \\    }
+    ;
+    try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
+        .name = "discard_expired",
+        .files = &.{.{ .path = "main.rg", .code = ephemeral ++ "\n}" }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "use_expired",
+        .files = &.{.{ .path = "main.rg", .code = ephemeral ++ read ++ "}" }},
+        .diagnostic = .{ .message = "reference requires live backing storage", .marker = "view& != 42" },
+    });
+}
+
 test "compositional slot observations retain the establishing bound through use and calls" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
