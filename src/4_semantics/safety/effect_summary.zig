@@ -668,7 +668,10 @@ pub const EffectSummary = struct {
                 // use rooted until substitution resolves its provenance.
                 if (check.use == .destroy) {
                     const token = self.effect.nodes.items[@intFromEnum(check.operand)];
-                    if (token == .fresh_custody) return true;
+                    // A choice of local tokens has no caller disposition.
+                    // Availability alone is insufficient for a mixed choice.
+                    if (token == .fresh_custody or (token == .select and
+                        try self.effect.provesTerm(allocator, .{ .prefix = self }, check.operand, .fresh_custody) == true)) return true;
                     if (token != .vacant_custody) {
                         try self.appendCheck(allocator, check);
                         return true;
@@ -5504,7 +5507,7 @@ pub const EffectSummary = struct {
         return .mixed;
     }
 
-    const ExitPredicate = union(enum) {
+    const TermPredicate = union(enum) {
         entry: struct { index: usize, matches: bool },
         fresh_custody,
         vacant_custody,
@@ -5524,19 +5527,23 @@ pub const EffectSummary = struct {
         if (active) |tag| if (self.exitIsBooleanConstant(tag, false)) return true;
         for (self.checks.items) |root| {
             if (root.use.suspension() != suspended) continue;
-            const source: ExitPredicate = .{ .entry = .{ .index = input, .matches = true } };
-            if (try self.exitProvesTerm(allocator, active, root.operand, source) != false) return true;
+            const source: TermPredicate = .{ .entry = .{ .index = input, .matches = true } };
+            if (try self.provesTerm(allocator, .{ .exit = active }, root.operand, source) != false) return true;
         }
         return false;
     }
 
-    fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, output_index: usize, predicate: ExitPredicate) !?bool {
+    fn exitImplies(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, output_index: usize, predicate: TermPredicate) !?bool {
         if (!self.has_normal_exit) return null;
-        return self.exitProvesTerm(allocator, active, self.outputs.items[output_index], predicate);
+        return self.provesTerm(allocator, .{ .exit = active }, self.outputs.items[output_index], predicate);
     }
 
-    fn exitProvesTerm(self: *const EffectSummary, allocator: std.mem.Allocator, active: ?usize, consequence: Id, predicate: ExitPredicate) !?bool {
-        if (!self.has_normal_exit) return null;
+    // At an operation only earlier checks can constrain the selected
+    // value. A published postcondition can instead use an output guard.
+    const ProofContext = union(enum) { prefix: *const Builder, exit: ?usize };
+
+    fn provesTerm(self: *const EffectSummary, allocator: std.mem.Allocator, context: ProofContext, consequence: Id, predicate: TermPredicate) !?bool {
+        const active = if (context == .exit) context.exit else null;
         const guarded_by_custody = if (active) |port| self.ports[port].kind.isCustody() else false;
         const condition: Id = if (active) |tag| self.outputs.items[tag] else .yes;
         var reachable = false;
@@ -5549,7 +5556,9 @@ pub const EffectSummary = struct {
             .value = consequence,
             .guard = condition,
         });
-        while (pending.pop()) |pair| {
+        while (pending.pop()) |next| {
+            var pair = next;
+            if (context == .prefix) pair.value = context.prefix.followKnownDecision(pair.value);
             const value = self.nodes.items[@intFromEnum(if (predicate == .backing) self.storageTarget(pair.value, .identity) else pair.value)];
             const guard = self.nodes.items[@intFromEnum(pair.guard)];
             if (if (guarded_by_custody) guard == .vacant_custody else pair.guard == .no) continue;
@@ -12952,6 +12961,54 @@ test "compositional discharge is observable until its entry token becomes local"
     defer closed.deinit(allocator);
     for (closed.checks.items) |check| try std.testing.expect(check.use == .predicate);
     try std.testing.expect(try closed.exitProvesVacantCustody(allocator, 0, null));
+}
+
+test "compositional destruction forgets only choices entirely local to this call" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .control },
+        .{ .region = 1, .kind = .custody },
+        .{ .region = 2, .kind = .control },
+    };
+    const Case = enum { local, entry, possibly_vacant };
+    for (std.enums.values(Case)) |case| {
+        var builder = try EffectSummary.Builder.init(a, &ports, null);
+        defer builder.effect.deinit(a);
+        defer builder.deinitScratch(a);
+        const first = try builder.freshIdentity(a, .fresh_custody);
+        const second = if (case == .entry) try builder.intern(a, .{ .input = 1 }) else try builder.freshIdentity(a, .fresh_custody);
+        const vacant = try builder.intern(a, .vacant_custody);
+        // The vacant arm is unreachable only under this earlier decision.
+        if (case != .possibly_vacant) {
+            const active = try builder.intern(a, .{ .input = 2 });
+            try std.testing.expect(try builder.recordCheck(a, .{ .operand = active, .expected = true, .origin = null }));
+        }
+        const guarded = try EffectSummary.Closure.choose(&builder, a, 2, second, vacant);
+        const token = try EffectSummary.Closure.choose(&builder, a, 0, first, guarded);
+        // A proof of availability cannot discharge an incoming token.
+        if (case == .entry) try std.testing.expect(try builder.recordCheck(a, .{
+            .operand = token,
+            .expected = false,
+            .origin = @enumFromInt(0),
+            .other = vacant,
+        }));
+        const before = builder.effect.checks.items.len;
+        try std.testing.expect(try builder.recordCheck(a, .{
+            .operand = token,
+            .expected = false,
+            .origin = @enumFromInt(1),
+            .other = vacant,
+            .use = .destroy,
+        }));
+        if (case == .local) {
+            try std.testing.expectEqual(before, builder.effect.checks.items.len);
+        } else {
+            try std.testing.expectEqual(before + 1, builder.effect.checks.items.len);
+            const use = builder.effect.checks.items[before];
+            try std.testing.expect(use.use == .destroy);
+            try std.testing.expectEqual(token, use.operand);
+        }
+    }
 }
 
 test "compositional custody moves preserve identity across storage and value boundaries" {

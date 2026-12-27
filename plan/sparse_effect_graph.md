@@ -602,6 +602,23 @@ the graph has recorded its failure. Check vacancy before leaving
 that path. On a path retaining the old token, count retention as
 a competing use.
 
+A destruction has two roles. It must check the token at the point of
+use and account for any consumed entry owner. Once every reaching leaf
+is a fresh local token, this use no longer contributes to the caller's
+accounting. The same term proof that checks output guards can check a
+prefix, using only facts established before destruction. Apply those
+facts at every nested decision. A possible empty leaf or an incoming
+token keeps the obligation. Destructor accesses, failures and the write
+of vacancy remain ordinary effects.
+
+For the two independent choices in fixture 434, the unprojected
+destruction of a choice between locals prevented complementary exits
+from combining. With `frontend-benchmark --effect-dags 1`, the published
+`run` at `490ccbb6f` had four alternatives, 48 nodes and 20 checks.
+Projecting that use at composition gives one alternative, six nodes
+and two checks. The `transfer` graph still has 21 nodes and ten checks.
+This measures published size, not the number of paths visited.
+
 The temporary support costs one entry per reachable owner and
 selection pair. The graph carries no new alternatives for those
 pairs. The proof may still branch on several interacting controls,
