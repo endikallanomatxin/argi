@@ -198,9 +198,11 @@ The graph is the production checker. The [aliased field update](#one-place-seen-
 needs its own control. The [matrix](safety_repros/check.sh) gave the
 same diagnostics before and after the storage and join changes
 (`80eae127a` and `6e152d63d`). On Linux Debug with one frontend worker
-and `--run-positives`, 30 programs executed, 41 were rejected at the
-intended use and 19 stopped before the tested behavior. The latter
-include five negatives. Record these as missing evidence.
+and `--run-positives`, the 90 controls at `23086445f` retained their
+outcomes after adding the checked acquisition contract. Including
+396–398X, 31 programs executed, 43 were rejected at the intended use
+and 19 stopped before the tested behavior. The latter include five
+negatives. Record these as missing evidence.
 The matrix and the [occupied range controls](#occupied-range-loans) are
 separate. Neither measures the general safety of the language.
 
@@ -386,6 +388,14 @@ cleanup after a transfer.
   handle. These controls use ordinary `match` arms. The corresponding
   `unwrap_or_abort` version stops in the error helper before exercising
   the same operations. Neither case establishes a general allocator contract.
+* **Different acquisition methods.** The [external adapter](../tests/feature_tests/_support/heap_sources/sources.rg)
+  selects one of two implementations before establishing storage.
+  [396](../tests/feature_tests/polymorphism/396_virtual_acquisition/main.rg)
+  executes in the VM and natively. One source fills the array, the
+  second refuses growth, the saved observation works and a retry grows
+  the array. 397X rejects the old observation after growth. 398X rejects
+  cleanup after expiry of the release anchor. All use one implementation
+  of `Allocator` with a known physical release policy.
 * **Next gate.** [Two different allocators](safety_repros/array_view_two_allocators/main.rg)
   still stop at dispatch. Bind the successful owner's [storage and
   release roles](virtual_execution_safety.md#checking-a-result-role)

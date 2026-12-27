@@ -95,6 +95,29 @@ its use with another instance live. Keep the proof of shared code
 separate from the stronger case of different implementations satisfying
 one interface.
 
+## Separating acquisition from establishment
+
+Use [`acquires(result)`](../description/134_virtual_types.md#owning-and-fallible-results)
+when the library can choose how to release the acquisition after dispatch.
+It strengthens the ownership guarantee on one outcome. Prove an issued,
+unspent receipt on that outcome and absence in inactive leaves. Forwarding
+a caller's receipt needs `transfers` instead. Reuse the result shape,
+outcome predicate, receipt ports and vacancy checks. Neither the number
+of implementations nor their private fields enter the caller's summary.
+
+The [external heap module](../tests/feature_tests/_support/heap_sources/sources.rg)
+keeps the acquisition interface private. It admits two sources with
+different implementations that both use the C heap. It passes the receipt
+to ordinary establishment with the matching release operation and its
+live anchor. The library owns the physical compatibility argument.
+Allowing an arbitrary source behind that private interface would break
+it. The contract proves neither physical compatibility nor establishment,
+initialization or any right to reuse a spent receipt.
+
+Use this split when the consumer controls establishment. For an arena
+subrange or an owner that hides its own deallocator, check the following
+stronger relation instead. Keep those cases out of `acquires`.
+
 ## Checking a result role
 
 The [adopted rule](resource_authority.md#adopted-interface-rules) adds
