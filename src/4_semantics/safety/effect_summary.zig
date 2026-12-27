@@ -209,6 +209,9 @@ pub const EffectSummary = struct {
     const Use = enum {
         predicate,
         authorization,
+        // A previously bound observation must agree. Absence allows
+        // the first binding, never a proof of equality for later uses.
+        match_if_present,
         // A loan checks the read grant even for an exclusive worker.
         // Its caller may supply lifetime bounds invisible to the lender.
         lend,
@@ -603,6 +606,22 @@ pub const EffectSummary = struct {
             }
             original.operand = operand;
             switch (original.use) {
+                .match_if_present => {
+                    if (original.other == null or !original.expected) return error.InvalidInterface;
+                    const previous = self.effect.nodes.items[@intFromEnum(operand)];
+                    original.other = self.followKnownDecision(original.other.?);
+                    if (previous == .absent_observation or operand == original.other.?) return true;
+                    if (previous == .input or previous == .select) {
+                        // This implication is directional. It is idempotent
+                        // but cannot enter the symmetric equality relation.
+                        for (self.effect.checks.items) |prior| {
+                            if (prior.use == .match_if_present and prior.operand == operand and prior.other == original.other) return true;
+                        }
+                        try self.appendCheck(allocator, original);
+                        return true;
+                    }
+                    original.use = .predicate;
+                },
                 .unloaned, .holds_copy, .holds_execution => {
                     const grant = self.effect.nodes.items[@intFromEnum(operand)];
                     if (grant == .input or grant == .select) {
@@ -3727,15 +3746,17 @@ pub const EffectSummary = struct {
             // A snapshot and the current generation can be different
             // entry terms. Their equality is an obligation on the caller.
             for ([_]Property.Kind{ .reference_origin, .generation_snapshot }, [_]Id{ self.origin, self.snapshot }, [_]Id{ saved.origin, saved.snapshot }) |kind, actual, expected| {
-                if (vacant) {
-                    const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
-                    try builder.write(allocator, port, kind, actual);
-                } else if (actual != expected and !try builder.recordCheck(allocator, .{
-                    .operand = actual,
-                    .other = expected,
+                if (!vacant and actual != expected and !try builder.recordCheck(allocator, .{
+                    .operand = expected,
+                    .other = actual,
                     .expected = true,
                     .origin = witness.diagnostic,
+                    .use = if (witness.bind_vacant) .match_if_present else .predicate,
                 })) return false;
+                if (witness.bind_vacant) {
+                    const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
+                    try builder.write(allocator, port, kind, actual);
+                }
             }
             return true;
         }
@@ -5826,6 +5847,7 @@ pub const EffectSummary = struct {
                 return if (check.origin) |origin| .{ .failure = origin } else .disabled;
             }
             const operand = self.valueAt(check.operand, mapping, input, invocation, overlap);
+            if (check.use == .match_if_present and operand == .absent_observation) continue;
             const passed = if (check.other) |other|
                 std.meta.eql(operand, self.valueAt(other, mapping, input, invocation, overlap)) == check.expected
             else
@@ -6087,7 +6109,7 @@ pub const EffectSummary = struct {
             const other = check.other orelse continue;
             const left = self.nodes.items[@intFromEnum(check.operand)];
             const right = self.nodes.items[@intFromEnum(other)];
-            if (!check.expected or left != .input or right != .input) continue;
+            if (check.use != .predicate or !check.expected or left != .input or right != .input) continue;
             if ((left.input == port and right.input == coordinate) or
                 (right.input == port and left.input == coordinate)) return true;
         }
@@ -10381,6 +10403,52 @@ test "sparse compositional graph composes identity obligations on returned refer
     try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, origin, distinct }, &output, 1));
     try std.testing.expectEqualDeep(origin, output[2]);
     try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = @enumFromInt(1) }, try composed.executeChecked(allocator, &.{ 0, 1, 2 }, &.{ origin, distinct, distinct }, &output, 1));
+}
+
+test "compositional opaque binding admits absence without proving unconditional identity" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 1, .kind = .generation_snapshot },
+    };
+    var builder = try EffectSummary.Builder.init(allocator, &ports, null);
+    defer builder.deinitScratch(allocator);
+    var coordinates = try EffectSummary.indexPorts(allocator, &ports);
+    defer coordinates.deinit(allocator);
+    const actual = try EffectSummary.Observation.load(&builder, allocator, &coordinates, .stored(1));
+    try std.testing.expect(try actual.match(&builder, allocator, &coordinates, 0, &.{
+        .target = 0,
+        .bind_vacant = true,
+        .diagnostic = @enumFromInt(0),
+    }));
+    for ([_]EffectSummary.Id{ actual.origin, actual.snapshot, actual.origin, actual.snapshot }) |id|
+        try builder.appendOutput(allocator, id);
+    var bind = try builder.seal(allocator);
+    defer bind.deinit(allocator);
+    try std.testing.expect(!bind.exitPreservesEntryIdentity(0));
+    try std.testing.expect(!bind.exitPreservesEntryIdentity(1));
+    var twice = try bind.then(allocator, &bind);
+    defer twice.deinit(allocator);
+    try std.testing.expect(try bind.sameEffect(allocator, &twice));
+
+    // A caller can supply either no binding or any of four pairs.
+    // The generation and the location must both match when present.
+    for (0..5) |before| for (0..4) |after| {
+        const input = [_]EffectSummary.Value{
+            if (before == 4) .absent_observation else .{ .reference_origin = @intCast(before / 2) },
+            if (before == 4) .absent_observation else .{ .generation = .{ .invocation = 0, .name = before % 2 } },
+            .{ .reference_origin = @intCast(after / 2) },
+            .{ .generation = .{ .invocation = 0, .name = after % 2 } },
+        };
+        var output: [4]EffectSummary.Value = undefined;
+        const outcome = try twice.executeChecked(allocator, &.{ 0, 0, 1, 1 }, &input, &output, 1);
+        if (before == 4 or before == after) {
+            try std.testing.expectEqual(.normal, outcome);
+            try std.testing.expectEqualDeep(input[2..4].*, output[0..2].*);
+        } else try std.testing.expect(outcome == .failure);
+    };
 }
 
 test "compositional origin guards compare the value after substitution" {
