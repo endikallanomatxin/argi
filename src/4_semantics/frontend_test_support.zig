@@ -6057,10 +6057,23 @@ test "compositional opaque owner membership survives only a matched linear trans
         .name = "opaque_owner_alias",
         .files = &.{.{ .path = "main.rg", .code = closed ++ same }},
     });
+    // The last extraction transfers the capture to the result. The
+    // pending empty checkpoint still protects the domain and its bounds.
+    _ = try environment.check(.{
+        .name = "retire_after_extracted_cleanup",
+        .files = &.{.{ .path = "main.rg", .code = full ++ selected ++ take ++ destroy ++ renew ++ empty ++ same }},
+    });
     const stop = "    abort\n";
     _ = try environment.check(.{
         .name = "opaque_owner_no_return",
         .files = &.{.{ .path = "main.rg", .code = full ++ stop ++ same }},
+    });
+    // Retirement through b must be checked against the logical domain
+    // a, even though neither is the allocation or the captured counter.
+    const cut = full ++ "    relocate(b, $&alt)\n" ++ stop;
+    _ = try environment.check(.{
+        .name = "retire_other_parameter",
+        .files = &.{.{ .path = "main.rg", .code = cut ++ different }},
     });
     const domain = "opaque transfer requires a matching domain, backing and lifetime bound";
     const stale = "reference observes an expired storage generation";
@@ -6076,7 +6089,8 @@ test "compositional opaque owner membership survives only a matched linear trans
         .{ "spent_selection", full ++ "    selected ::= destination\n" ++ take ++ empty ++ destroy ++ same, "opaque transfer requires an available slot selection" },
         .{ "stale_before_put", setup ++ renew ++ empty ++ put ++ drain ++ destroy ++ same, stale },
         .{ "stale_after_take", full ++ drain ++ renew ++ destroy ++ same, stale },
-        .{ "hidden_after_take", full ++ selected ++ take ++ renew ++ empty ++ destroy ++ same, retained },
+        .{ "expired_after_take_before_checkpoint", full ++ selected ++ take ++ renew ++ empty ++ destroy ++ same, stale },
+        .{ "retire_domain_alias", cut ++ same, retained },
         .{ "hidden_before_abort", full ++ renew ++ stop ++ same, retained },
         .{ "undrained", full ++ same, retained },
     }) |case| {

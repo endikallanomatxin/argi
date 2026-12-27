@@ -463,20 +463,15 @@ pub const Instruction = struct {
     parallel_copy: bool = false,
     diagnostic: ?DiagnosticId = null,
 
-    /// Checks, fresh views and control cannot retire a place or
-    /// consume a grant. A prepared RHS is narrower still, since it
-    /// cannot overwrite an evaluated observation either.
-    pub fn preserves(instructions: []const Instruction, frame: enum { storage, operands }) bool {
+    /// A prepared RHS cannot overwrite an evaluated observation.
+    pub fn preservesOperands(instructions: []const Instruction) bool {
         for (instructions) |op| switch (op.operation) {
             .property => |property| switch (property.action) {
                 .require, .authorize, .require_identity, .require_location, .require_available => {},
-                // Vacating an addressless value never invalidates its referents.
-                .set, .copy => if (!property.target.kind.isControl() and
-                    !(frame == .storage and property.target.kind == .value_occupied)) return false,
+                .set, .copy => if (!property.target.kind.isControl()) return false,
                 else => return false,
             },
             .require_entry, .stop => {},
-            .observe => |transfer| if (frame == .operands or transfer.mode == .move) return false,
             .access_observation => |access| {
                 if (access.witness != null) return false;
                 switch (access.use) {

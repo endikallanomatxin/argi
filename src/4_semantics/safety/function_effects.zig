@@ -1972,11 +1972,6 @@ pub const FunctionEffects = struct {
                                 continuation = close_borrows.items;
                             }
                             const arena = edge_arena.allocator();
-                            // The callee protects the implicit remainder throughout its body.
-                            // The two caller-side parts of the handoff must frame it too.
-                            if (callee.channel != null and (!effect_instruction.Instruction.preserves(reads.items, .storage) or
-                                !effect_instruction.Instruction.preserves(continuation, .storage)))
-                                return error.UnsupportedOpaquePayload;
                             const call_transition: EffectSummary.CallTransition = .{
                                 .frame = frame,
                                 .worker = worker_id,
@@ -3018,9 +3013,14 @@ pub const FunctionEffects = struct {
                     };
                     if (population) |domain| {
                         const site = if (block.action == .statement) block.action.statement else null;
-                        if (transition.member_transfer) |change| {
+                        edge.lifetimes = .{
+                            .first = domain.start,
+                            .active = domain.active,
+                            .open = domain.channel != null,
+                            .diagnostic = try recordDiagnostic(allocator, &sites, site, DiagnosticSite.member_retained_step),
+                        };
+                        if (transition.member_transfer) |change|
                             try domain.connect(&evaluate, &edges, edge, change, site);
-                        } else try domain.protect(&evaluate, edge, site);
                     }
                     if (transition.effect == null or transition.effect.?.has_normal_exit)
                         try pending.append(allocator, transition.target);
@@ -5898,8 +5898,8 @@ pub const FunctionEffects = struct {
                 const outgoing = if (self.change.puts) try self.member(.result, graph, allocator, arena, next, ports) else null;
                 const slots = try arena.alloc(ValueWrite, if (self.closes) self.growing_sites else 0);
                 for (slots) |*slot| slot.* = try self.member(.result, graph, allocator, arena, next, ports);
-                const retained: Property = .{ .region = domain, .kind = .local_control };
-                try ports.append(allocator, retained);
+                const active: u32 = @intCast(ports.items.len);
+                try ports.append(allocator, .{ .region = domain, .kind = .local_control });
                 return .{
                     .start = @intCast(start),
                     .channel = if (self.closes) null else .{
@@ -5910,7 +5910,7 @@ pub const FunctionEffects = struct {
                     .domain = domain,
                     .endpoint = endpoint,
                     .bound = bound,
-                    .retained = retained,
+                    .active = active,
                     .incoming = incoming,
                     .outgoing = outgoing,
                     .slots = slots,
@@ -5924,7 +5924,7 @@ pub const FunctionEffects = struct {
             domain: u32,
             endpoint: u32,
             bound: u32,
-            retained: Property,
+            active: u32,
             incoming: ?ValueWrite,
             outgoing: ?ValueWrite,
             slots: []const ValueWrite,
@@ -5949,19 +5949,26 @@ pub const FunctionEffects = struct {
                 return proof;
             }
 
+            fn retained(self: Population) Property {
+                return .{ .region = self.domain, .kind = .local_control };
+            }
+
             fn requireClosed(self: Population, ev: *const Evaluation, site: ?Site, ops: *Instructions) !void {
                 try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_retained_step, .{
-                    .target = self.retained,
+                    .target = self.retained(),
                     .action = .{ .require = false },
                 });
             }
 
             fn frame(self: Population, ev: *const Evaluation, entry: *Instructions, post: *Instructions) !void {
                 if (self.channel == null) {
-                    for ([_]u32{ self.domain, self.endpoint, self.bound }) |region|
-                        try clear(ev.allocator, region, entry);
+                    // A vacant member has no external observation. Its
+                    // unused input must not masquerade as a hidden capture.
+                    for (ev.ports[self.start..self.active]) |port| {
+                        if (port.kind == .reference_origin) try clear(ev.allocator, port.region, entry);
+                    }
                 }
-                try entry.append(ev.allocator, booleanWrite(self.retained, self.channel != null));
+                try entry.append(ev.allocator, booleanWrite(self.retained(), self.channel != null));
                 if (self.channel == null) return self.requireClosed(ev, null, post);
                 // Each normal return owes exactly the advertised change.
                 if (self.incoming) |taken| {
@@ -5985,7 +5992,7 @@ pub const FunctionEffects = struct {
                 });
                 try clear(ev.allocator, self.endpoint, ops);
                 try clear(ev.allocator, self.bound, ops);
-                try ops.append(ev.allocator, booleanWrite(self.retained, false));
+                try ops.append(ev.allocator, booleanWrite(self.retained(), false));
             }
 
             fn transfer(self: Population, ev: *const Evaluation, site: Site, source: ?Site, write: ?ValueWrite, ops: *Instructions) !void {
@@ -6053,7 +6060,15 @@ pub const FunctionEffects = struct {
                     return;
                 }
                 // Wrap the existing edge, preserving its normal continuation.
-                if (change.puts) try self.route(ev, edges, edge, self.outgoing.?, false, site);
+                if (change.puts) {
+                    // Start protection before the handoff. The new bundle
+                    // can already be in the output carrier while the caller
+                    // is still committing the other results of this call.
+                    edge.accesses = try std.mem.concat(ev.snapshots.arena, effect_instruction.Instruction, &.{
+                        &.{booleanWrite(self.retained(), true)}, edge.accesses,
+                    });
+                    try self.route(ev, edges, edge, self.outgoing.?, false, site);
+                }
                 if (change.takes) try self.route(ev, edges, edge, self.incoming.?, true, site);
             }
 
@@ -6067,7 +6082,7 @@ pub const FunctionEffects = struct {
                 if (take) {
                     try edges.append(ev.allocator, try arena.dupe(EffectSummary.FlowEdge, &.{edge.*}));
                     edge.* = .{ .target = edges.items.len, .accesses = try arena.dupe(effect_instruction.Instruction, &.{.{
-                        .operation = .{ .property = booleanCheck(self.retained.region, self.retained.kind) },
+                        .operation = .{ .property = booleanCheck(self.domain, .local_control) },
                         .diagnostic = try recordDiagnostic(ev.allocator, ev.sites, site, DiagnosticSite.member_required_step),
                     }}) };
                 } else edge.target = edges.items.len;
@@ -6097,7 +6112,6 @@ pub const FunctionEffects = struct {
                             try requireLiveObservation(ev.allocator, .stored(leaf.property.region), site, ev.sites, &ops);
                     };
                     try to.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, view(from), .value, site, ev.sites, &ops);
-                    if (!take) try ops.append(ev.allocator, booleanWrite(self.retained, true));
                     route_edge.* = .{ .target = target, .accesses = try arena.dupe(effect_instruction.Instruction, ops.items) };
                 }
                 // A failed search leaves the carrier in the wrong state.
@@ -6111,18 +6125,6 @@ pub const FunctionEffects = struct {
                 });
                 routes[routes.len - 1] = .{ .target = target, .accesses = try arena.dupe(effect_instruction.Instruction, ops.items) };
                 if (!take) try edges.append(ev.allocator, routes[routes.len - 1 ..]);
-            }
-
-            // Storage-changing effects cannot invalidate a capture in
-            // the implicit remainder. A cleanup's activation guard must
-            // run before this check, even for an open transfer.
-            fn protect(self: Population, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, site: ?Site) !void {
-                var guard: Instructions = .empty;
-                defer guard.deinit(ev.allocator);
-                try self.requireClosed(ev, site, &guard);
-                if (edge.call_transition != null or edge.accesses.len != 0)
-                    try clear(ev.allocator, self.domain, &guard);
-                edge.storage_guard = try ev.snapshots.arena.dupe(effect_instruction.Instruction, guard.items);
             }
         };
 

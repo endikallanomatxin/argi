@@ -599,8 +599,25 @@ exclusive path also cuts when its term array doubles since reopening.
 This pays for rebuilding the term index out of new terms. A wide vector
 or a growing list of obligations can still cost more than the terms.
 This threshold makes no claim about coverage of another loop iteration.
-Keep joins, residual cycles, private decisions and storage guards that
-inspect live names on immutable publications.
+Keep joins, residual cycles and private decisions on immutable
+publications. A lifetime check can stay on the active path. Its inputs
+are the current observation roots, including pending writes, so it
+needs neither an intermediate seal nor a search through dead terms.
+
+For a destructive update, resolve the affected contents before projecting
+private locations away. Compare them with the support of the
+[retained values](safety_consolidation.md#owner-populations-across-calls).
+Keep a public footprint even on a path with no return. A caller checks
+that footprint again after substitution, before deduplicating it. Another
+member may have entered the domain since an earlier identical change.
+
+Keep liveness and demand distinct. A possible hidden capture keeps its
+origin alive at a cut. Checking that all possible anchors survive can
+walk the union of a private choice without selecting a member. Reading
+or moving that member still demands its correlated bundle. For one
+resolved change the query scans the frame ports and visits each reachable
+support term at most once. Multiple affected places can repeat that
+work. This bound does not cover the number of flow alternatives.
 
 #### Work at the boundary
 

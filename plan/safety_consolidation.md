@@ -565,9 +565,10 @@ value into private frame ports. Check the domain observation, the
 backing and the selection's bound separately, including their versions.
 Equalities between formals remain caller obligations. Consume each
 selection once. A new selection cannot identify a value by address.
-Extraction moves the saved tokens and observations back out. It leaves
-the lifetime obligation in force until the matching empty assertion.
-An empty assertion cannot consume custody.
+Extraction moves the saved tokens and observations back out. The domain,
+backing and bound remain protected until the matching empty checkpoint.
+Each remaining member still protects its own dependencies. An empty
+assertion cannot consume custody.
 
 [440](../tests/feature_tests/ownership/440_opaque_population_calls/main.rg)
 uses a [separate module](../tests/feature_tests/_support/opaque_row/row.rg)
@@ -600,15 +601,29 @@ rejects a second move from a spent argument slot.
 [449X](../tests/feature_tests/ownership/449X_opaque_population_live_view/main.rg)
 rejects claiming an empty domain while it still contains a view.
 
-**Frame across ordinary calls.** A public generation write roots the
-identity it can invalidate. These obligations follow the same binding
-and projection as storage identities. A restricted observation identifies
-its selected contents. The bound still participates in use checks.
-Repeated writes to one place need one such root. A terminal path keeps
-this effect even if it has no results or remaining diagnostics. Binding
-to private storage discharges the obligation to outer callers. Within
-the current frame, changes to private places still need a non-escape
-proof against the reaching graph.
+**Frame across ordinary calls.** Check a destructive update against
+the observations of the remainder at the point of the update. A renewal,
+loss of occupancy or backing and a change of addressable custody can
+affect that frame. Use the same place for all of them. A public change
+keeps the affected identity through binding and projection, even on a
+terminal path. Check a private place in its own frame before removing
+the footprint from the published effect.
+
+The [effect graph](../src/4_semantics/safety/effect_summary.zig) walks
+the current origins of the witnesses and carriers, including writes
+pending on the active path. Changing a restricted view's contents affects
+its target. Keeping that view alive requires both target and bound. A
+field also depends on its container. The grant for a loan follows the
+container. One traversal of shared terms supports these queries. A
+condition can select a capture without being a capture itself.
+
+For a known active remainder, two unresolved addressable places leave
+an ordinary overlap obligation to their caller. Distinct formal names
+cannot discharge it. An open callee cannot enumerate its caller's
+remainder. It can still retire a fresh lexical place if no visible
+carrier or witness depends on it. Unknown external conflicts stay
+conservative. Reaching an empty checkpoint does not revive an expired
+observation in an extracted value.
 
 Moving a by-value carrier across a call can change custody and occupancy
 without changing the lifetimes of its captures. Check the actual result
@@ -626,6 +641,18 @@ inside cleanup. Keep unrelated outstanding loans suspended.
 * [445X](../tests/feature_tests/ownership/445X_opaque_population_terminal/main.rg)
   moves the hidden retirement of 443X into a helper that never returns.
   An empty exit vector cannot discharge this obligation.
+* [450](../tests/feature_tests/ownership/450_opaque_remainder_cleanup/main.rg)
+  destroys extracted owners directly, through a call and after a local
+  move. Two of three members share a counter. Relocating a separate
+  counter through a helper remains legal. Check both orders on native
+  and VM. The internal `compositional opaque owner membership` cases
+  bind two formal parameters to the same or different places and
+  distinguish a stale extracted value from a still-hidden dependency.
+* [500](../tests/feature_tests/concurrency/500_opaque_remainder_loan/main.rg)
+  keeps a third owner hidden while a worker holds a write loan and
+  a second owner returns through an erased relay for cleanup.
+  [501X](../tests/feature_tests/concurrency/501X_opaque_remainder_conflict/main.rg)
+  aliases the counters. Require rejection at the destructor read.
 
 On `0b6eb5e6d`, repeat the 497–499X protocol with both transfers
 spelled as direct moves, calls to an ordinary identity function, or
@@ -687,9 +714,10 @@ reference for small rows. Do not extrapolate it to arbitrary collections.
 
 **Remaining boundary.** Only one homogeneous domain and at most one
 incoming and one outgoing member per open invocation are represented.
-A guard still rejects some unrelated writes while a member may be hidden.
-Keep it until a proof accounts for the dependencies of the entire
-remainder, including terminal edges. Exclude open changes at erasure,
+The instruction whitelist and blanket requirement to drain before a
+potentially interfering call have been removed. A union of possible
+dependencies can still demand separation from an infeasible combination
+of unresolved arms. Exclude open changes at erasure,
 foreign, destructor and execution boundaries without a corresponding
 contract. Keep receipt-bearing and variant payloads unsupported here.
 The next step is an [inductive remainder](resource_authority.md#a-population-of-live-values)
@@ -697,6 +725,24 @@ that preserves all possible dependencies, supports a consuming exhaustion
 decision and proves closure on both growth and failure. Compare against
 these exact finite cases. Remove the register expansion when the general
 proof preserves their correlations and negative controls.
+
+**Keep the following controls separate.** The architecture audit used
+the same operations as 440 to compare two consecutive calls to
+`refresh` on one position with a wrapper containing those calls.
+The inline pair works. The wrapper still exceeds the open interface.
+In another control a loop inserts and immediately removes one member
+on each iteration. The balanced loop can reuse a register. Performing
+three insertions in a loop before the first removal still fails at insertion.
+The next representation must admit both forms of grouping and justify
+the residual obligations on every return. Increasing the number of
+registers or the declared arity would leave both proof problems intact.
+
+There is a separate exit obligation. In 450, change the independent
+counter from a local to an input reference and move its contents into
+the local destination. The returning helper still fails the custody
+check at its boundary, even with both captured counters local. The
+terminal alias control only tests the effect on the remainder. It
+cannot establish that the normal return accounts for every owner.
 
 **Intermediate cost at `0b6eb5e6d`.** Repeat the audit workload with
 the [Item, put and take](../tests/feature_tests/_support/opaque_row/row.rg)

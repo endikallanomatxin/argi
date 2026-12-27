@@ -260,6 +260,7 @@ pub const EffectSummary = struct {
         scratch_index: ?Coordinates = null,
         returns_grants: bool = false,
         diagnostic_binding: ?DiagnosticBinding = null,
+        lifetimes: ?LifetimeFrame = null,
 
         passed: std.AutoHashMapUnmanaged(Id, bool) = .empty,
         known_alias: AliasFacts = .{},
@@ -1992,6 +1993,17 @@ pub const EffectSummary = struct {
         fn invalidate(self: *Builder, allocator: std.mem.Allocator, identity: Id) !void {
             var place = self.effect.storageTarget(self.followKnownDecision(identity), .contents);
             const node = self.effect.nodes.items[@intFromEnum(place)];
+            if (node == .absent_observation) return;
+            if (self.lifetimes) |frame| {
+                var changes: LifetimeSupport = .{};
+                defer changes.deinit(allocator);
+                try changes.add(allocator, place);
+                while (try changes.next(allocator, self, .contents)) |target| switch (target) {
+                    .absent_observation => {},
+                    .storage_identity => |port| try frame.protect(self, allocator, self.effect.ports[port].region),
+                    else => try frame.protect(self, allocator, null),
+                };
+            }
             if (self.framePlace(node)) return;
             if (node == .select) {
                 var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
@@ -2005,10 +2017,26 @@ pub const EffectSummary = struct {
             try self.appendCheck(allocator, .{ .operand = place, .use = .invalidate, .expected = true, .origin = null });
         }
 
+        // A destructive update names the place, regardless of which
+        // physical property first carried the change. Detached snapshots
+        // and addressless values have no such place. This also covers both
+        // endpoints of a custody move whose normal exits never survive.
+        fn changedPlace(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, storage: ?Property.Kind, value: Id) !?u32 {
+            if (storage == .generation) return port;
+            if (storage != .custody and !(value != .yes and (storage == .occupancy or kind == .backing_valid))) return null;
+            const region = self.effect.ports[port].region;
+            const index = try self.effect.portIndex(allocator, &self.scratch_index);
+            if (kind == .value_custody)
+                return index.get(.{ .region = region, .kind = .value_generation }) orelse port;
+            return index.get(.{ .region = region, .kind = .generation });
+        }
+
         fn write(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, value: Id) !void {
             const storage = if (kind.followsStorageAlias()) kind else self.effect.ports[port].storageKind();
-            if (storage == .generation and !Property.isFramePlace(self.effect.ports[port].region))
-                try self.invalidate(allocator, try self.intern(allocator, .{ .storage_identity = port }));
+            if (try self.changedPlace(allocator, port, kind, storage, value)) |place| {
+                if (self.lifetimes != null or !Property.isFramePlace(self.effect.ports[place].region))
+                    try self.invalidate(allocator, try self.intern(allocator, .{ .storage_identity = place }));
+            }
             const order = self.write_order.getPtr(storage orelse kind);
             const entry = try self.writes.getOrPut(allocator, port);
             if (entry.found_existing) {
@@ -3242,6 +3270,56 @@ pub const EffectSummary = struct {
         return;
     }
 
+    /// One worklist for the support of an observation. A projection
+    /// depends on both field and container but borrows the container's
+    /// grant. Changing its contents affects just the field. Control and
+    /// alias predicates select dependencies, they are not dependencies.
+    const LifetimeSupport = struct {
+        pending: std.AutoArrayHashMapUnmanaged(Id, void) = .empty,
+        index: usize = 0,
+
+        fn deinit(self: *LifetimeSupport, allocator: std.mem.Allocator) void {
+            self.pending.deinit(allocator);
+        }
+
+        fn add(self: *LifetimeSupport, allocator: std.mem.Allocator, id: Id) !void {
+            try self.pending.put(allocator, id, {});
+        }
+
+        fn next(self: *LifetimeSupport, allocator: std.mem.Allocator, builder: *const Builder, role: enum { grant, observation, contents }) !?Node {
+            while (self.index < self.pending.count()) {
+                const id = self.pending.keys()[self.index];
+                self.index += 1;
+                const node = builder.effect.nodes.items[@intFromEnum(id)];
+                if (role != .grant and node == .select) {
+                    const chosen = builder.followKnownDecision(id);
+                    if (chosen != id) {
+                        try self.add(allocator, chosen);
+                        continue;
+                    }
+                }
+                if (role == .contents) {
+                    if (TargetRole.contents.parent(node)) |target| {
+                        try self.add(allocator, target);
+                        continue;
+                    }
+                    if (node != .select and node != .choice) return node;
+                }
+                if (role == .grant) {
+                    if (node == .choice) return error.UnsupportedInheritedAccess;
+                    if (node == .projected) {
+                        try self.add(allocator, node.projected[1]);
+                        continue;
+                    }
+                }
+                const parts = node.operands();
+                if (parts[0] == null) return node;
+                for (parts) |part| if (part) |child| try self.add(allocator, child);
+            }
+            return null;
+        }
+    };
+
     // The caller can supply a restriction unknown to the lender. Check
     // the frame even on terminal paths. A returned suspension protects
     // each bound with the same receipt, without lending its contents.
@@ -3267,48 +3345,39 @@ pub const EffectSummary = struct {
             // Each reaching view has this same grant holder. Only the
             // other leaves can add lifetime duties. A join protects their
             // union, without enumerating paths or duplicating a shared DAG.
-            var support: std.AutoArrayHashMapUnmanaged(Id, void) = .empty;
+            var support: LifetimeSupport = .{};
             defer support.deinit(allocator);
-            try support.put(allocator, builder.previous.items[port], {});
-            var i: usize = 0;
-            while (i < support.count()) : (i += 1) {
-                const node = builder.effect.nodes.items[@intFromEnum(support.keys()[i])];
-                switch (node) {
-                    .interior, .lifetime_root => |base| try support.put(allocator, base, {}),
-                    .projected => |parts| try support.put(allocator, parts[1], {}),
-                    .restricted, .borrowed, .dependent, .select => for (node.operands()) |part| try support.put(allocator, part.?, {}),
-                    else => {
-                        const anchor = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return error.UnsupportedInheritedAccess;
-                        if (anchor == target) continue;
-                        const holder = coordinates.get(.{ .region = anchor, .kind = .authority }) orelse return error.UnsupportedInheritedAccess;
-                        // A hidden dependency must stay in the frame. An
-                        // alias writable by this callee would require an
-                        // ordering proof even if it joins before returning.
-                        for (binding[0..call.input_count], 0..) |actual, input| {
-                            if (input == formal or self.ports[input].kind != .authority or actual == absent_input or
-                                try self.preservesGrant(allocator, input, .lifetime)) continue;
-                            if (actual >= builder.effect.ports.len) return error.UnsupportedInheritedAccess;
-                            if (builder.known_alias.relation(anchor, builder.effect.ports[actual].region, .overlap) == false) continue;
-                            const requirement = lending orelse return error.UnsupportedInheritedAccess;
-                            const site = requirement.origin orelse return error.InvalidInterface;
-                            if (!try builder.requireSeparate(allocator, coordinates, .{ builder.effect.ports[holder], builder.effect.ports[actual] }, .overlap, site)) return false;
-                        }
-                        if (!pending) continue;
-                        var previous = try builder.readFrom(allocator, holder, builder.effect.ports, builder.previous.items[holder]);
-                        var grant = self.outputs.items[formal];
-                        while (self.nodes.items[@intFromEnum(grant)] == .suspended) {
-                            const loan = self.nodes.items[@intFromEnum(grant)].suspended;
-                            previous = try builder.intern(allocator, .{ .suspended = .{
-                                .parts = .{ previous, imported.root(loan.parts[1]) },
-                                .until = loan.until,
-                                .lifetime_only = true,
-                            } });
-                            grant = loan.parts[0];
-                        }
-                        if (try self.selectsGrant(allocator, grant, null)) return error.UnsupportedInheritedAccess;
-                        if (grant != self.outputs.items[formal]) try builder.write(allocator, holder, .authority, previous);
-                    },
+            try support.add(allocator, builder.previous.items[port]);
+            while (try support.next(allocator, builder, .grant)) |node| {
+                const anchor = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return error.UnsupportedInheritedAccess;
+                if (anchor == target) continue;
+                const holder = coordinates.get(.{ .region = anchor, .kind = .authority }) orelse return error.UnsupportedInheritedAccess;
+                // A hidden dependency must stay in the frame. An
+                // alias writable by this callee would require an
+                // ordering proof even if it joins before returning.
+                for (binding[0..call.input_count], 0..) |actual, input| {
+                    if (input == formal or self.ports[input].kind != .authority or actual == absent_input or
+                        try self.preservesGrant(allocator, input, .lifetime)) continue;
+                    if (actual >= builder.effect.ports.len) return error.UnsupportedInheritedAccess;
+                    if (builder.known_alias.relation(anchor, builder.effect.ports[actual].region, .overlap) == false) continue;
+                    const requirement = lending orelse return error.UnsupportedInheritedAccess;
+                    const site = requirement.origin orelse return error.InvalidInterface;
+                    if (!try builder.requireSeparate(allocator, coordinates, .{ builder.effect.ports[holder], builder.effect.ports[actual] }, .overlap, site)) return false;
                 }
+                if (!pending) continue;
+                var previous = try builder.readFrom(allocator, holder, builder.effect.ports, builder.previous.items[holder]);
+                var grant = self.outputs.items[formal];
+                while (self.nodes.items[@intFromEnum(grant)] == .suspended) {
+                    const loan = self.nodes.items[@intFromEnum(grant)].suspended;
+                    previous = try builder.intern(allocator, .{ .suspended = .{
+                        .parts = .{ previous, imported.root(loan.parts[1]) },
+                        .until = loan.until,
+                        .lifetime_only = true,
+                    } });
+                    grant = loan.parts[0];
+                }
+                if (try self.selectsGrant(allocator, grant, null)) return error.UnsupportedInheritedAccess;
+                if (grant != self.outputs.items[formal]) try builder.write(allocator, holder, .authority, previous);
             }
         }
         return true;
@@ -4078,7 +4147,7 @@ pub const EffectSummary = struct {
         if (commit and access.use.write.operands.len != 0) {
             // Keep the evaluated location while checking the RHS. These
             // operations cannot retire its backing or consume its grant.
-            if (!elementary.Instruction.preserves(access.use.write.operands, .operands)) return error.UnsupportedProjection;
+            if (!elementary.Instruction.preservesOperands(access.use.write.operands)) return error.UnsupportedProjection;
             var rhs: elementary.Instruction.Cursor = .{ .remaining = access.use.write.operands };
             if (!try applyStream(builder, allocator, coordinates, &rhs)) return false;
         }
@@ -5017,11 +5086,15 @@ pub const EffectSummary = struct {
                 const coordinates = &bound.interface_owner.?.coordinates.?;
                 if (!try retired(allocator, bound, coordinates, temporary)) {
                     if (!try retired(allocator, bound, coordinates, previous)) return error.UnsupportedStorageEstablishment;
+                    // The exchange renames places in the DAG. The lifetime
+                    // frame belongs to the whole edge, including its continuation.
+                    const lifetimes = builder.lifetimes;
                     var frozen = try builder.freeze(allocator);
                     defer frozen.deinit(allocator);
                     var renamed = try frozen.projectFrame(allocator, coordinates, &.{.{ .a = previous, .b = temporary }}, null);
                     defer renamed.deinit(allocator);
                     builder.* = try Builder.open(allocator, &renamed);
+                    builder.lifetimes = lifetimes;
                 }
             }
             try builder.instructionsFrom(allocator, call.continuation);
@@ -5035,103 +5108,95 @@ pub const EffectSummary = struct {
         return true;
     }
 
-    // A snapshot can change without invalidating its referent. A
-    // detached backing bit belongs to that snapshot, whereas a storage
-    // backing bit is part of the lifetime of the region itself.
-    fn framesSlot(self: *const EffectSummary, allocator: std.mem.Allocator, property: Property) !bool {
-        if (FlowEdge.privateDestination(self, property)) return true;
-        switch (property.kind) {
-            .reference_origin, .generation_snapshot => return true,
-            .backing_valid => {
-                var scratch: ?Coordinates = null;
-                defer if (scratch) |*index| index.deinit(allocator);
-                const coordinates = try self.portIndex(allocator, &scratch);
-                return !coordinates.contains(.{ .region = property.region, .kind = .generation });
-            },
-            else => return false,
+    /// Retained observations are ordinary graph roots. The closed interval
+    /// starts with the domain witness and ends with the retention predicate.
+    /// An open frame also owes the caller an arbitrary, unenumerated remainder.
+    const LifetimeFrame = struct {
+        first: u32,
+        active: u32,
+        open: bool,
+        diagnostic: DiagnosticId,
+
+        fn intersects(self: LifetimeFrame, builder: *Builder, allocator: std.mem.Allocator, support: *LifetimeSupport, region: ?u32, active: Id) !bool {
+            const ports = builder.effect.ports;
+            const index = try builder.effect.portIndex(allocator, &builder.scratch_index);
+            while (try support.next(allocator, builder, .observation)) |node| {
+                if (node == .absent_observation) continue;
+                const changed = region orelse return true;
+                const captured = switch (node) {
+                    .storage_identity => |port| ports[port].region,
+                    // An entry observation cannot name a new lexical place.
+                    .input => if (Property.isLexicalRegion(changed)) continue else selectedStorageRegion(ports, index, node) orelse return true,
+                    else => return error.InvalidInterface,
+                };
+                if (builder.known_alias.relation(changed, captured, .overlap)) |overlap| {
+                    if (overlap) return true;
+                    continue;
+                }
+                // Two symbolic places are not a separation proof. When
+                // both roles are addressable, leave the ordinary overlap
+                // requirement for the caller that binds those places.
+                if (self.open or !builder.proves(active, true)) return true;
+                const left = index.get(.{ .region = changed, .kind = .generation }) orelse return true;
+                const right = index.get(.{ .region = captured, .kind = .generation }) orelse return true;
+                if (!try builder.requireSeparate(allocator, index, .{ ports[left], ports[right] }, .overlap, self.diagnostic))
+                    return error.RetainedLifetime;
+            }
+            return false;
         }
-    }
+
+        fn protect(self: LifetimeFrame, builder: *Builder, allocator: std.mem.Allocator, region: ?u32) anyerror!void {
+            const ports = builder.effect.ports;
+            const active = try builder.read(allocator, self.active, ports);
+            // A composed invalidation has a caller-side obligation. Its
+            // diagnostic already belongs to this frame, never to the callee.
+            const binding = builder.diagnostic_binding;
+            builder.diagnostic_binding = null;
+            defer builder.diagnostic_binding = binding;
+            const closed = builder.proves(active, false);
+            var support: LifetimeSupport = .{};
+            defer support.deinit(allocator);
+            const unknown = self.open and (region == null or !Property.isLexicalRegion(region.?));
+            var domain = false;
+            if (self.first != self.active) {
+                try support.add(allocator, try builder.read(allocator, self.first, ports));
+                domain = try self.intersects(builder, allocator, &support, region, active);
+            }
+            if (!domain and !unknown) {
+                if (closed) return;
+                for (ports[self.first..self.active], self.first..) |property, port| {
+                    if (property.kind == .reference_origin)
+                        try support.add(allocator, try builder.read(allocator, @intCast(port), ports));
+                }
+                if (!try self.intersects(builder, allocator, &support, region, active)) return;
+            }
+            if (!try builder.recordAtomicCheck(allocator, .{
+                .operand = active,
+                .expected = false,
+                .origin = self.diagnostic,
+            })) return error.RetainedLifetime;
+            // Retiring an empty domain also retires its permission to insert.
+            if (domain) {
+                const absent = try builder.intern(allocator, .absent_observation);
+                for (self.first..self.first + 2) |port|
+                    try builder.write(allocator, @intCast(port), ports[port].kind, absent);
+            }
+        }
+    };
 
     pub const FlowEdge = struct {
         target: usize,
         effect: ?*const EffectSummary = null,
         call_transition: ?CallTransition = null,
         /// An empty instruction stream with no callee is identity.
-        /// Pre-call activation checks precede any storage guard.
         accesses: []const elementary.Instruction = &.{},
-
-        /// Requirements for effects that can disturb a retained value.
-        storage_guard: []const elementary.Instruction = &.{},
-
-        // An external input cannot name a private place. A captured
-        // local appears in the reaching DAG, even under a selection or
-        // lifetime restriction. Its observation must stay rooted until
-        // no outstanding duty can observe it.
-        fn privateDestination(incoming: *const EffectSummary, property: Property) bool {
-            return switch (property.kind) {
-                .value_occupied, .execution_receipt => true,
-                .value_custody, .value_generation => property.storageKind() == null or
-                    (Property.isFramePlace(property.region) and incoming.hasNoStorageIdentity(property.region)),
-                .occupancy, .generation, .custody, .authority, .read_authority, .backing_valid => Property.isLexicalRegion(property.region) and incoming.hasNoStorageIdentity(property.region),
-                else => false,
-            };
-        }
-
-        /// An open frame protects lifetimes, not authority to use a
-        /// capture. Keep grant checks on the actual access. An invalidation
-        /// still interferes even if the operation never returns.
-        fn preservesStorage(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !bool {
-            for (self.accesses) |*op| {
-                if (elementary.Instruction.preserves(op[0..1], .storage)) continue;
-                // A transfer writes both endpoints. A private destination
-                // alone says nothing about a source reached through a loan.
-                switch (op.operation) {
-                    .property => |write| switch (write.action) {
-                        .move_linear => if (!privateDestination(incoming, write.target) or
-                            !privateDestination(incoming, write.operand())) return false,
-                        .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .name_lexical_storage => if (!try incoming.framesSlot(allocator, write.target)) return false,
-                        else => return false,
-                    },
-                    .open_lexical_storage => |storage| if (!privateDestination(incoming, .{ .region = storage.region, .kind = .generation })) return false,
-                    // Moving a snapshot clears the origin and saved
-                    // generation of its slot, never the observed storage.
-                    .observe => {},
-                    else => return false,
-                }
-            }
-            const effect = self.effect orelse return true;
-            for (effect.checks.items) |check| if (check.use == .invalidate) return false;
-            const inputs = if (self.call_transition) |call| blk: {
-                if (!elementary.Instruction.preserves(call.arguments, .storage) or
-                    !elementary.Instruction.preserves(call.continuation, .storage)) return false;
-                for (effect.ports[0..call.input_count], 0..) |property, i| {
-                    if (!effect.has_normal_exit or property.kind.isGrant() or effect.exitPreservesEntry(i)) continue;
-                    const actual = call.coordinates[i];
-                    if (actual >= incoming.ports.len or !privateDestination(incoming, incoming.ports[actual])) return false;
-                }
-                if (!effect.has_normal_exit) return true;
-                break :blk call.input_count;
-            } else 0;
-            if (effect.identity) return true;
-            for (effect.ports[inputs..], inputs..) |property, i| {
-                if (property.kind.isControl() or effect.exitForwardsEntry(i)) continue;
-                const actual = if (self.call_transition) |call| call.coordinates[i] else i;
-                if (actual >= incoming.ports.len or !try incoming.framesSlot(allocator, incoming.ports[actual])) return false;
-            }
-            return true;
-        }
+        lifetimes: ?LifetimeFrame = null,
 
         fn extend(self: FlowEdge, allocator: std.mem.Allocator, builder: *Builder) !bool {
-            // An inactive cleanup has no footprint. For a direct edge, check
-            // the frame before executing even the first transient access.
-            const guard = if (self.storage_guard.len != 0 and !try self.preservesStorage(allocator, &builder.effect))
-                self.storage_guard
-            else
-                &.{};
-            if (self.call_transition == null) try builder.instructionsFrom(allocator, guard);
+            builder.lifetimes = self.lifetimes;
+            defer builder.lifetimes = null;
             try builder.instructionsFrom(allocator, self.accesses);
             if (self.call_transition) |call| {
-                try builder.instructionsFrom(allocator, guard);
                 if (builder.effect.has_normal_exit) try call.extend(allocator, builder, self.effect.?);
                 return true;
             }
@@ -5162,7 +5227,14 @@ pub const EffectSummary = struct {
             // Charge a rebuild to at least one previous graph of new nodes.
             var budget = builder.effect.nodes.items.len *| 2;
             while (builder.effect.has_normal_exit) {
-                if (!try edge.extend(allocator, &builder)) return null;
+                const reachable = edge.extend(allocator, &builder) catch |err| switch (err) {
+                    error.RetainedLifetime => {
+                        builder.stop();
+                        break;
+                    },
+                    else => return err,
+                };
+                if (!reachable) return null;
                 if (!builder.effect.has_normal_exit or builder.effect.has_choices or linear.len == 0) break;
                 const next = linear[edge.target] orelse break;
                 if (builder.effect.nodes.items.len >= budget) {
@@ -5290,10 +5362,17 @@ pub const EffectSummary = struct {
             self.touch(self.ports[port].region);
         }
 
-        fn scan(self: Continuation, allocator: std.mem.Allocator, edges: []const FlowEdge) !void {
+        fn scan(self: Continuation, allocator: std.mem.Allocator, edges: []const FlowEdge, purpose: enum { liveness, demand }) !void {
             for (edges) |edge| {
                 self.stream(edge.accesses);
-                self.stream(edge.storage_guard);
+                if (edge.lifetimes) |frame| {
+                    self.last[frame.active] = self.position;
+                    // The union of possible anchors suffices for a lifetime
+                    // check. Keep the observations alive without forcing a
+                    // correlated choice until an operation selects a value.
+                    if (purpose == .liveness)
+                        @memset(self.last[frame.first..frame.active], self.position);
+                }
                 if (edge.call_transition) |call| {
                     if (call.staging) |staging| self.touch(staging);
                     self.stream(call.arguments);
@@ -5478,7 +5557,7 @@ pub const EffectSummary = struct {
             if (!effects.hasAlternatives()) return;
             if (!flush) {
                 demand.position += 1;
-                try demand.scan(allocator, edges);
+                try demand.scan(allocator, edges, .demand);
             }
             if (!flush and effects.effects.items.len > 1) {
                 // One pending sibling per boundary. Missing a partner
@@ -5543,6 +5622,13 @@ pub const EffectSummary = struct {
         // before any symbolic alternative enters the worklist.
         for (edges) |outgoing| for (outgoing) |edge| {
             if (edge.target >= edges.len) return error.InvalidInterface;
+            if (edge.lifetimes) |frame| {
+                if (frame.active >= ports.len or frame.first > frame.active or ports[frame.active].kind != .local_control)
+                    return error.InvalidInterface;
+                if (frame.first < frame.active and (frame.active - frame.first < 2 or
+                    ports[frame.first].kind != .reference_origin or ports[frame.first + 1].kind != .generation_snapshot or
+                    ports[frame.first].region != ports[frame.first + 1].region)) return error.InvalidInterface;
+            }
             if (edge.effect) |effect| {
                 if (edge.call_transition == null and !sameInterface(ports, effect.ports))
                     return error.InvalidInterface;
@@ -5557,12 +5643,12 @@ pub const EffectSummary = struct {
             incoming[edge.target] += 1;
         };
         // The intermediate header may be skipped only with a unique
-        // predecessor and one outgoing edge. Keep storage guards on a
-        // compact graph, since their privacy proof inspects live names.
+        // predecessor and one outgoing edge. Lifetime checks read the
+        // current versions directly, including pending writes on this path.
         const linear = try allocator.alloc(?*const FlowEdge, edges.len);
         defer allocator.free(linear);
         for (edges, incoming, linear) |outgoing, count, *next| {
-            next.* = if (count == 1 and outgoing.len == 1 and outgoing[0].storage_guard.len == 0) &outgoing[0] else null;
+            next.* = if (count == 1 and outgoing.len == 1) &outgoing[0] else null;
         }
         var order: std.ArrayList(usize) = .empty;
         defer order.deinit(allocator);
@@ -5592,14 +5678,14 @@ pub const EffectSummary = struct {
         if (last.len != 0) {
             for (order.items, 1..) |block, position| {
                 continuation.position = position;
-                try continuation.scan(allocator, edges[block]);
+                try continuation.scan(allocator, edges[block], .liveness);
             }
             continuation.position = order.items.len + 1;
             // A public name pins the entire region, even if a private
             // property of that region is laid out later in the frame.
             for (ports[0..visible]) |port| continuation.touch(port.region);
             for (incoming, 0..) |count, block| {
-                if (count != 0) try continuation.scan(allocator, edges[block]);
+                if (count != 0) try continuation.scan(allocator, edges[block], .liveness);
             }
         }
 
@@ -9539,11 +9625,8 @@ test "sparse compositional graph bounds write storage by distinct ports" {
     };
     var tracker = std.testing.FailingAllocator.init(allocator, .{});
     const tracked = tracker.allocator();
-    var builder: EffectSummary.Builder = .{};
-    defer builder.effect.deinit(tracked);
-    defer builder.writes.deinit(tracked);
-    defer builder.interned.deinit(tracked);
-    defer builder.uses.deinit(tracked);
+    var builder = try EffectSummary.Builder.init(tracked, &ports, null);
+    defer builder.deinit(tracked);
 
     for (0..ports.len) |port| try builder.write(tracked, @intCast(port), .occupancy, .no);
     const allocated = tracker.allocated_bytes;
@@ -9555,7 +9638,6 @@ test "sparse compositional graph bounds write storage by distinct ports" {
     try std.testing.expectEqual(ports.len, builder.writes.count());
     try std.testing.expectEqual(allocated, tracker.allocated_bytes);
 
-    try builder.effect.nodes.appendSlice(tracked, &.{ .{ .constant = false }, .{ .constant = true } });
     const output = try builder.read(tracked, 0, &ports);
     try std.testing.expectEqualDeep(EffectSummary.Node{ .constant = false }, builder.effect.resolveLeaf(output, &.{ 0, 0, 1 }, null));
     try std.testing.expectEqualDeep(EffectSummary.Node{ .constant = true }, builder.effect.resolveLeaf(output, &.{ 0, 1, 0 }, null));
@@ -9565,13 +9647,8 @@ test "sparse compositional graph a proven alias hides earlier writes before term
     const allocator = std.testing.allocator;
     var ports: [130]Property = undefined;
     for (&ports, 0..) |*property, region| property.* = .{ .region = @intCast(region), .kind = .occupancy };
-    var builder: EffectSummary.Builder = .{};
-    defer builder.effect.deinit(allocator);
-    defer builder.writes.deinit(allocator);
-    defer builder.known_alias.deinit(allocator);
-    defer builder.interned.deinit(allocator);
-    defer builder.uses.deinit(allocator);
-    try builder.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
+    var builder = try EffectSummary.Builder.init(allocator, &ports, null);
+    defer builder.deinit(allocator);
     for (1..ports.len - 1) |port| try builder.write(allocator, @intCast(port), .occupancy, if (port % 2 == 0) .no else .yes);
     const last = ports.len - 1;
     try builder.write(allocator, last, .occupancy, .yes);
@@ -14989,30 +15066,90 @@ test "compositional active path protects both endpoints of a move from a retaine
     var incoming = try S.publishIdentity(a, &ports);
     defer incoming.deinit(a);
     const retained: DiagnosticId = @enumFromInt(17);
-    const guard = [_]elementary.Instruction{.{
-        .operation = .{ .property = .{ .target = ports[3], .action = .{ .require = false } } },
-        .diagnostic = retained,
-    }};
+    const frame: S.LifetimeFrame = .{ .first = 3, .active = 3, .open = true, .diagnostic = retained };
     for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 2, 0 } }) |pair| {
         const move = [_]elementary.Instruction{.{
             .operation = .{ .property = .{ .target = ports[pair[1]], .source = ports[pair[0]], .action = .move_linear } },
             .diagnostic = @enumFromInt(18),
         }};
-        const edge: S.FlowEdge = .{ .target = 1, .accesses = &move, .storage_guard = &guard };
-        var path = (try edge.applyPath(a, &incoming, &.{})).?;
-        defer path.effect.deinit(a);
-        const private = pair[0] != 2 and pair[1] != 2;
-        for ([_]bool{ false, true }) |hidden| {
-            const vacant: S.Value = .{ .custody = null };
-            var input = [_]S.Value{ vacant, vacant, vacant, .{ .boolean = hidden } };
-            input[pair[0]] = .{ .custody = 42 };
-            var output: [4]S.Value = undefined;
-            const expected: S.Outcome = if (hidden and !private) .{ .failure = retained } else .normal;
-            try std.testing.expectEqualDeep(expected, try path.effect.executeChecked(a, &.{ 0, 1, 2, 3 }, &input, &output, 1));
-            if (expected == .normal) {
-                try std.testing.expectEqualDeep(vacant, output[pair[0]]);
-                try std.testing.expectEqualDeep(input[pair[0]], output[pair[1]]);
+        var cursor: elementary.Instruction.Cursor = .{ .remaining = &move };
+        var callee = try S.publishInstructions(a, ports[0..3], &cursor);
+        defer callee.deinit(a);
+        for ([_]S.FlowEdge{
+            .{ .target = 1, .accesses = &move, .lifetimes = frame },
+            .{ .target = 1, .effect = &callee, .lifetimes = frame, .call_transition = .{
+                .coordinates = &.{ 0, 1, 2 },
+                .origins = &.{},
+                .input_count = 3,
+            } },
+        }) |edge| {
+            var path = (try edge.applyPath(a, &incoming, &.{})).?;
+            defer path.effect.deinit(a);
+            const private = pair[0] != 2 and pair[1] != 2;
+            for ([_]bool{ false, true }) |hidden| {
+                const vacant: S.Value = .{ .custody = null };
+                var input = [_]S.Value{ vacant, vacant, vacant, .{ .boolean = hidden } };
+                input[pair[0]] = .{ .custody = 42 };
+                var output: [4]S.Value = undefined;
+                const expected: S.Outcome = if (hidden and !private) .{ .failure = retained } else .normal;
+                try std.testing.expectEqualDeep(expected, try path.effect.executeChecked(a, &.{ 0, 1, 2, 3 }, &input, &output, 1));
+                if (expected == .normal) {
+                    try std.testing.expectEqualDeep(vacant, output[pair[0]]);
+                    try std.testing.expectEqualDeep(input[pair[0]], output[pair[1]]);
+                }
             }
+        }
+    }
+}
+
+test "compositional active path protects the union of a hidden choice without opening it" {
+    const a = std.testing.allocator;
+    const S = EffectSummary;
+    const ports = [_]Property{
+        .{ .region = Property.lexicalRegion(0), .kind = .generation },
+        .{ .region = Property.lexicalRegion(1), .kind = .generation },
+        .{ .region = Property.lexicalRegion(2), .kind = .generation },
+        .{ .region = Property.lexicalRegion(3), .kind = .generation },
+        .{ .region = 4, .kind = .reference_origin },
+        .{ .region = 4, .kind = .generation_snapshot },
+        .{ .region = 5, .kind = .reference_origin },
+        .{ .region = 5, .kind = .generation_snapshot },
+        .{ .region = 4, .kind = .local_control },
+    };
+    var builder = try S.Builder.init(a, &ports, null);
+    defer builder.deinit(a);
+    var places: [3]S.Id = undefined;
+    var versions: [4]S.Id = undefined;
+    for (&versions, 0..) |*version, i| {
+        version.* = try builder.intern(a, .{ .input = @intCast(i) });
+        try builder.appendOutput(a, version.*);
+        if (i < places.len) places[i] = try builder.intern(a, .{ .storage_identity = @intCast(i) });
+    }
+    try builder.appendOutput(a, places[0]);
+    try builder.appendOutput(a, versions[0]);
+    // The second arm alone keeps place 2 alive, solely as a bound.
+    for ([_][3]S.Id{ places, versions[0..3].* }) |roots| {
+        const bounded = try builder.intern(a, .{ .restricted = .{ roots[1], roots[2] } });
+        try builder.appendOutput(a, try builder.intern(a, .{ .choice = .{ .key = 0, .parts = .{ roots[1], bounded } } }));
+    }
+    try builder.appendOutput(a, .yes);
+    var entry = try builder.freeze(a);
+    defer entry.deinit(a);
+    const retained: DiagnosticId = @enumFromInt(17);
+    for (ports[0..4], 0..) |place, i| {
+        const change: elementary.Instruction = .{ .operation = .{ .property = .{ .target = place, .action = .fresh } } };
+        const edge: S.FlowEdge = .{
+            .target = 1,
+            .accesses = &.{change},
+            .lifetimes = .{ .first = 4, .active = 8, .open = false, .diagnostic = retained },
+        };
+        var path = (try edge.applyPath(a, &entry, &.{})).?;
+        defer path.effect.deinit(a);
+        try std.testing.expectEqual(i == 3, path.effect.has_normal_exit);
+        if (i == 3) {
+            try std.testing.expect(path.effect.has_choices);
+        } else {
+            try std.testing.expectEqual(retained, path.effect.checks.items[0].origin.?);
         }
     }
 }
