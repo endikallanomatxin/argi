@@ -148,18 +148,30 @@ arrange trusted physical cleanup. Read-only
 `acquired_storage_alignment` borrow `&AcquiredStorage` and expose metadata without certifying
 another region.
 
-An independent owner can use `establish_storage_range#(T)(storage, count, root)`
-to consume the same receipt without choosing a deallocator at establishment.
-It checks the size product, containment and alignment. The result is a
-move-only `StorageRange#(T)` with a private base and logical count.
+An independent owner can request the complete physical layout with
+`storage_requirements#(T)(count)`. Success supplies the required size
+and alignment in `StorageRequirements`. Overflow returns `out_of_memory`.
+Use both values when acquiring bytes. The same calculation backs typed
+`allocate`. A layout describes a representation and grants no storage.
+
+`establish_storage_range#(T)(storage, count, root)` consumes the receipt
+without choosing a deallocator. It recomputes the layout and checks the
+actual extent and alignment before preparing cleanup flags and reference
+companions where needed. Insufficient space aborts before preparation,
+even when the elements alone would fit. The move-only `StorageRange#(T)`
+keeps the original base, logical count, payload offset and preparation
+state private. The selectable region excludes the metadata prefix.
+
 `trusted_storage_slot#(T)(range, index, anchor)` selects a checked
-position within that prefix, including for zero-sized elements. The
+position within the payload, including for zero-sized elements. The
 selection retains both the original root and the supplied anchor. It
 establishes neither occupancy nor access permission. The library must
 justify the [opaque operations](34_safety_model.md#opaque-storage)
-on the selected member. This interface prepares no cleanup flags or
-reference companions. The checker currently supports plain opaque
-payloads through it.
+on the selected member. For owners the checker currently supports a
+closed transfer of a single member. Mark the incoming domain empty,
+move the owner in, select an occupied member, move the owner out and
+mark the domain empty again. The owner carries its original captures.
+The library remains responsible for occupancy and membership.
 
 `storage_range_base#(T)(range)` borrows the range for a release address.
 The enclosing owner keeps the physical bounds and release capability.

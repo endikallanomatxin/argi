@@ -1091,10 +1091,25 @@ in the common range check. Editing the private count and reading after
 retirement fail at compile time. No registry entry, backend layout test
 or runtime table was added.
 
-This proves the plain path. The provider is trusted to release the
-original reservation. The owner is trusted to maintain occupancy and
-withdraw loans before mutation. The test does not establish a general
-hidden ownership domain. Keep the existing wrapped-slot controls. With
+**Typed range parity.** [438](../tests/feature_tests/types/438_external_storage_range_owner/main.rg)
+uses a second position in a two-element range with one occupied member.
+It requests the checked layout, reselects an owner carrying a mutable
+reference, runs its destructor and releases the original bytes. Without
+preparation the native counter happened to work while VM selection failed
+with `ExecutionMissingCleanup`. Both now use the same existing preparation
+operation at establishment. [439X](../tests/feature_tests/types/439X_external_storage_range_companions/main.rg)
+gives the range only enough space for its payload. Both backends must
+abort before writing a companion.
+
+`StorageRange` now carries two additional native words per range, including
+plain ranges. The offset avoids repeating layout arithmetic on each
+selection. The preparation state identifies the VM reservation or native
+header. Plain elements need no per-element companion. No runtime record
+tracks the proof of domain membership.
+
+The provider is trusted to release the original reservation. The owner
+maintains occupancy and withdraws loans before mutation. Keep the existing
+wrapped-slot controls separate from the closed transfer. With
 and without the range API, types 400X and 429X stop at Virtual, 428X
 at unsupported lowering and 430 at inherited access. Their intended
 checks remain unverified.
@@ -1107,7 +1122,8 @@ less than the runtime layout.
   range instead depends on its parent. Keep the release strategy with
   the owner. Ending a child generation must never free its parent.
 * Select within that range. Both public paths use `_checked_storage_slot`
-  with a private `_StorageWindow`. The unprepared range has no companions.
+  with a private `_StorageWindow`. Require the actual preparation state
+  when preserving reference evidence or conditional destruction.
   Preserve logical indices for zero-sized elements. Reject stale or
   forged windows. Do not expose mutable bounds or companion addresses.
 * Use the existing opaque operations at actual insertion, extraction,
@@ -1118,7 +1134,7 @@ less than the runtime layout.
   views before displacing values. No primitive for publishing a length,
   promising a whole function safe or synthesizing a payload is needed.
 
-Recheck parity with owned elements and inherited storage before extending
+Recheck parity with multiple owned elements and inherited storage before extending
 the public surface. Keep the current
 [hidden-dependency rule](../description/34_safety_model.md#opaque-storage)
 until precise removal of a dependency can be justified without guessing

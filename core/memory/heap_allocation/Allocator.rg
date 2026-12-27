@@ -55,69 +55,11 @@ allocate := #(.t: Type, .SelfType: Type: Allocator#(SelfType)) (
     .self: $&SelfType, .count: UIntNative = 1, .preserve: ?&Allocation = ..none
 ) -> (.result: Errable#(Allocation, (..out_of_memory))) {
 
+    layout ::= storage_requirements#(t)(.count = count)!
     element_size ::= size_of(.type = t)
-    bytes ::= element_size * count
-    if element_size != 0 and bytes / element_size != count {
-        result = ..error(.reason = ..out_of_memory)
-        return
-    }
-    metadata ::= _allocation_metadata_layout#(.t: t)().layout
-    flags ::= metadata.cleanup_flags * count
-    leaves ::= metadata.reference_leaves * count
-    reference_bytes ::= leaves * metadata.reference_bytes
-    if [
-        count != 0
-        and [
-            flags / count != metadata.cleanup_flags
-            or leaves / count != metadata.reference_leaves
-        ]
-    ] {
-        result = ..error(.reason = ..out_of_memory)
-        return
-    }
-    if leaves != 0 and reference_bytes / leaves != metadata.reference_bytes {
-        result = ..error(.reason = ..out_of_memory)
-        return
-    }
-    prefix ::= flags
-    remainder ::= prefix % metadata.alignment
-    if remainder != 0 {
-        prefix = prefix + metadata.alignment - remainder
-        if prefix < flags {
-            result = ..error(.reason = ..out_of_memory)
-            return
-        }
-    }
-    prefix = prefix + reference_bytes
-    if prefix < reference_bytes {
-        result = ..error(.reason = ..out_of_memory)
-        return
-    }
-    if prefix != 0 {
-        previous ::= prefix
-        prefix = prefix + metadata.header_bytes
-        if prefix < previous {
-            result = ..error(.reason = ..out_of_memory)
-            return
-        }
-    }
-    alignment ::= alignment_of(.type = t)
-    remainder = prefix % alignment
-    if remainder != 0 {
-        previous ::= prefix
-        prefix = prefix + alignment - remainder
-        if prefix < previous {
-            result = ..error(.reason = ..out_of_memory)
-            return
-        }
-    }
-    total ::= prefix + bytes
-    if total < prefix {
-        result = ..error(.reason = ..out_of_memory)
-        return
-    }
-    if prefix != 0 and alignment < metadata.alignment { alignment = metadata.alignment }
-    allocated ::= allocate_bytes(self, .size = total, .alignment = alignment)
+    prefix ::= layout._prefix
+    bytes ::= layout.size - prefix
+    allocated ::= allocate_bytes(self, .size = layout.size, .alignment = layout.alignment)
     match allocated {
         ..error ~failure { result = ..error ~failure }
         ..ok ~allocation {
