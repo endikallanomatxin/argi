@@ -6057,7 +6057,12 @@ test "compositional opaque owner membership survives only a matched linear trans
         .name = "opaque_owner_alias",
         .files = &.{.{ .path = "main.rg", .code = closed ++ same }},
     });
-    const domain = "opaque transfer requires the established empty domain and matching slot bounds";
+    const stop = "    abort\n";
+    _ = try environment.check(.{
+        .name = "opaque_owner_no_return",
+        .files = &.{.{ .path = "main.rg", .code = full ++ stop ++ same }},
+    });
+    const domain = "opaque transfer requires a matching domain, backing and lifetime bound";
     const stale = "reference observes an expired storage generation";
     const retained = "opaque storage must be drained and marked empty before this effect";
     const twice = "    reopened ::= " ++ select ++ "    again ::= trusted_opaque_move_out#(Item, Int32)(.storage = b, .slot = reopened).result\n";
@@ -6072,6 +6077,7 @@ test "compositional opaque owner membership survives only a matched linear trans
         .{ "stale_before_put", setup ++ renew ++ empty ++ put ++ drain ++ destroy ++ same, stale },
         .{ "stale_after_take", full ++ drain ++ renew ++ destroy ++ same, stale },
         .{ "hidden_after_take", full ++ selected ++ take ++ renew ++ empty ++ destroy ++ same, retained },
+        .{ "hidden_before_abort", full ++ renew ++ stop ++ same, retained },
         .{ "undrained", full ++ same, retained },
     }) |case| {
         _ = try environment.check(.{

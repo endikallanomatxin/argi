@@ -294,6 +294,7 @@ pub const Checker = struct {
                 }
             }
             const publication = try self.infer(id);
+            if (publication.channel != null) return self.reject(source, "an open opaque domain at an execution boundary");
             if (publication.worker != null) return self.reject(source, "worker input without a verified execution handoff");
             const substitution = if (execution == .frozen and publication.inputs.len != 0)
                 try self.allocator.alloc(u32, publication.inputs.len + publication.outputs.len)
@@ -373,7 +374,9 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.output_vacancy_step => try self.diagnostics.add(location, .semantic, "task output is already initialized", .{}),
                             FunctionEffects.DiagnosticSite.output_required_step => try self.diagnostics.add(location, .semantic, "worker returns without initializing its output", .{}),
                             FunctionEffects.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
-                            FunctionEffects.DiagnosticSite.member_domain_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires the established empty domain and matching slot bounds", .{}),
+                            FunctionEffects.DiagnosticSite.member_balance_step => try self.diagnostics.add(location, .semantic, "compositional safety requires a consistent opaque transfer on normal returns, with extraction before insertion", .{}),
+                            FunctionEffects.DiagnosticSite.member_capacity_step => try self.diagnostics.add(location, .semantic, "compositional safety does not yet support this growing opaque owner population", .{}),
+                            FunctionEffects.DiagnosticSite.member_domain_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires a matching domain, backing and lifetime bound", .{}),
                             FunctionEffects.DiagnosticSite.member_occupied_step => try self.diagnostics.add(location, .semantic, "opaque storage still owns a live value", .{}),
                             FunctionEffects.DiagnosticSite.member_required_step => try self.diagnostics.add(location, .semantic, "opaque storage has no retained owner to extract", .{}),
                             FunctionEffects.DiagnosticSite.member_retained_step => try self.diagnostics.add(location, .semantic, "opaque storage must be drained and marked empty before this effect", .{}),

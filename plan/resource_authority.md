@@ -638,6 +638,11 @@ a runtime provider lookup to save a static proof.
 
 ## A population of live values
 
+The [current finite implementation](safety_consolidation.md#owner-populations-across-calls)
+exposes one removal and one addition independently at call boundaries.
+It keeps the remainder explicit in the closing frame. The inductive
+representation below is a target for replacing that expansion.
+
 A closed domain `D` denotes a finite partial map of logical positions
 to actual value bundles. Compile it as one linear responsibility with a
 member schema and possible hidden dependencies. The size of the map

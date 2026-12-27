@@ -230,7 +230,7 @@ the release suite.
 | Can a contract limit ordinary access? | 353 reads a captured shared receiver. 357X fails after recovery. 460X, 32X and 33X reject undeclared effects | Projected footprints and receiver domains |
 | Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` passes the Boolean read and stops at the call to `forward_ready_claim` |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
-| Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` stops at opaque transfer in MaybeUninit |
+| Does growth retire the right views? | `array_loop_heap`, `array_view_live`, `array_view_failed_growth`, `array_view_stale` | `array_owner_custody` reaches `push_assume_capacity` and needs a distinct storage target for its lifetime dependency |
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
 | Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | 473 to 476X cover public submission and destruction. 01 and 03 join workers. 21X and 115 still stop before reuse and forwarding |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
@@ -474,8 +474,8 @@ is lent. This distinction matters at all three boundaries.
 | Boundary | Demonstrated | First semantic limit |
 | --- | --- | --- |
 | Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. A direct read after destruction is rejected | [A second parameter can still read that child](#one-place-seen-through-two-arguments). Staged writes restrict which effects may run between selection and commit. A retargeting or retiring RHS needs a saved selection and revalidation |
-| Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. Hidden owners and their captures have no residual carrier |
-| Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` stops at insertion in MaybeUninit. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
+| Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. [A finite remainder](#owner-populations-across-calls) now keeps the actual owners and captures. An inductive remainder is still missing |
+| Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` reaches `push_assume_capacity` and stops on a lifetime dependency without a distinct storage target. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
 | Virtual | Different providers prove an exact transfer under `no_access()` or [construct a self-contained owner on a declared outcome](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg). Both use the saved receiver | An owner with a captured release operation needs a stronger result contract. Open methods still require concrete evidence. General completion and named domains remain limited |
 | Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. 433 stops at the missing verified handoff. Copying bytes or finding a type witness cannot establish either |
 | Cycles | One circulating owner can stabilize. Repeated pure lifetime bounds retain distinct origin and version pairs. A failed transfer keeps earlier checks even on divergence | Distinct retained resources, growing guards or independent selection events can keep adding terms. Recursive inference rejects a pending publication |
@@ -549,7 +549,8 @@ or outlive a backing. Do not equate either with an arbitrary lifetime
 anchor. Do not add a new public promise unless an existing operation
 cannot express the transition.
 
-**One hidden member with a known incoming population.**
+### Owner populations across calls
+
 [438](../tests/feature_tests/ownership/438_conditional_opaque_owner_round_trip/main.rg)
 moves one of two owners with different captures into a heap slot. It
 selects again, takes the member, certifies exhaustion, and checks both
@@ -568,15 +569,83 @@ Extraction moves the saved tokens and observations back out. It leaves
 the lifetime obligation in force until the matching empty assertion.
 An empty assertion cannot consume custody.
 
-This is a closed local proof for one member at a time. Only storage
-preserving effects may intervene, including calls proved to inspect
-their inputs without exercising write authority. The guard can reject
-an unrelated mutation. Replace that conservative guard only with a
-proof over the actual retained dependencies, including terminal edges.
-The next boundary is transporting a nonempty domain across a call.
-Do not infer a fresh occupant at entry. Keep receipts, conditional
-payload layouts and multiple outstanding members unsupported here
-until the corresponding dispositions are represented.
+[440](../tests/feature_tests/ownership/440_opaque_population_calls/main.rg)
+uses a [separate module](../tests/feature_tests/_support/opaque_row/row.rg)
+to insert two owners, remove and reinsert a member on a back edge,
+replace one with a third owner and drain both positions. Run both orders
+and also store two different owners with the same capture. The observable
+outcome is the sequence of cleanup writes. [441X](../tests/feature_tests/ownership/441X_opaque_population_remainder/main.rg)
+rejects premature exhaustion. [442X](../tests/feature_tests/ownership/442X_opaque_population_expired/main.rg)
+expires a possible capture of the first result and runs only its cleanup.
+[443X](../tests/feature_tests/ownership/443X_opaque_population_hidden/main.rg)
+tries to retire a capture before draining. [444X](../tests/feature_tests/ownership/444X_opaque_population_rebind/main.rg)
+changes the bound during a second insertion. Aborting immediately after
+the invalid operation must preserve the violation.
+
+**Calling convention in the graph.** Let R denote the rest of the domain.
+Use one structural input for a removed member and one structural output
+for an added member, independently. A closed frame owns R. An open
+callee never receives or enumerates R. The graph also takes observations
+of the domain, backing and lifetime bound. Ordinary arguments and returns
+can carry the same member through further calls. No new runtime arguments,
+allocator hooks or per-element metadata are required.
+
+| Operation | Domain before | Domain on normal return |
+| --- | --- | --- |
+| Insert | R | R plus the actual added owner |
+| Extract | R plus one selected owner | R |
+| Extract then insert | R plus one selected owner | R plus the actual replacement |
+
+The two sides have distinct custody ports. An incoming member uses
+the ordinary input layout so further calls can read the current versions
+of its referents as well as the saved observations. At the closing frame
+bind those reads to the selected member. The first insertion can bind an
+absent backing or bound. On a populated row the same instruction requires
+a match, including the observed generation. The one-way implication
+“absent or equal” cannot establish an unconditional alias. A callee must
+consume its member input and fill its result on every normal return.
+A put before a take could select the new member instead. Reject this
+ordering at an open boundary until both possible sources are represented.
+
+**Finite proof.** A frame with an explicit empty checkpoint keeps one
+private structural register per potentially growing insertion site.
+They stay live through closure because even a capture with no future
+reads can block retirement. Choose the first vacancy on insertion.
+On extraction any live member can be selected. Move its actual bundle
+and leave the others intact. Check every register at exhaustion. A
+failed search is a diagnostic path, including on a back edge. Balanced
+cycles can reuse vacant registers. Repeated net growth beyond the
+represented row is unsupported. This bound limits the proof, never the
+runtime allocator, and reaching it cannot certify convergence.
+
+For member width W and row width N, an open interface adds O(W) ports
+independent of N, a closed frame uses O(NW), and each transfer lowers
+to O(NW) guarded instructions. Sharing vacancy prefixes avoids quadratic
+guard lists per insertion. Sequences of unordered extractions can still
+distinguish N! permutations if all results survive. This is a precision
+reference for small rows. Do not extrapolate it to arbitrary collections.
+
+**Remaining boundary.** Only one homogeneous domain and at most one
+incoming and one outgoing member per open invocation are represented.
+A guard still rejects some unrelated writes while a member may be hidden.
+Keep it until a proof accounts for the dependencies of the entire
+remainder, including terminal edges. Exclude open changes at erasure,
+foreign, destructor and execution boundaries without a corresponding
+contract. Keep receipt-bearing and variant payloads unsupported here.
+The next step is an [inductive remainder](resource_authority.md#a-population-of-live-values)
+that preserves all possible dependencies, supports a consuming exhaustion
+decision and proves closure on both growth and failure. Compare against
+these exact finite cases. Remove the register expansion when the general
+proof preserves their correlations and negative controls.
+
+**Cost check.** A local serial Debug probe unrolled three, four and five
+insertions of owners with distinct captures through helpers, then took
+all members before any cleanup. One warm CLI object build per width
+reported 208, 309 and 629 ms in GlobalSafety and 121–141 MB peak
+process RSS. The compiler also performed unrelated frontend and codegen
+work. These are small stress observations, insufficient to establish a
+scaling law. Measure the live alternatives on extraction before expanding
+the exact population representation further.
 
 **Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
 the selection, alias the captures, refuse the transfer and terminate
@@ -1258,8 +1327,8 @@ changes where to spend inference effort.
   no knowledge of the producer. This covers named owners. A population
   of owners retained in opaque storage still needs a coverage argument.
 * Trust opaque traversal locally for the selected slot's occupancy and
-  separation. Beyond the closed single-member case, keep owner
-  obligations across partial transfers and errors. A claim of emptiness must never discharge known custody.
+  separation. Keep [owner obligations](#owner-populations-across-calls)
+  across partial transfers and errors. A claim of emptiness must never discharge known custody.
   DynamicArray growth, deque reserve and hash map rehash mark the old
   domain empty only after the complete successful traversal and before
   releasing its backing. Allocation failure precedes the traversal. Partial

@@ -477,7 +477,7 @@ pub const Instruction = struct {
                 .set, .copy => if (!property.target.kind.isControl()) return false,
                 else => return false,
             },
-            .require_entry => {},
+            .require_entry, .stop => {},
             .observe => |transfer| if (frame == .operands or transfer.mode == .move) return false,
             .access_observation => |access| {
                 if (access.witness != null) return false;

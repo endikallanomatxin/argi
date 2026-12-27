@@ -4851,6 +4851,13 @@ pub const EffectSummary = struct {
         }
     };
 
+    fn hasNoStorageIdentity(effect: *const EffectSummary, region: u32) bool {
+        for (effect.nodes.items) |node| {
+            if (node == .storage_identity and effect.ports[node.storage_identity].region == region) return false;
+        }
+        return true;
+    }
+
     pub const FlowEdge = struct {
         target: usize,
         effect: ?*const EffectSummary = null,
@@ -4858,11 +4865,38 @@ pub const EffectSummary = struct {
         /// Reaching-state operations run before a published effect.
         accesses: []const elementary.Instruction = &.{},
 
+        /// Requirements for effects that can disturb a retained value.
+        storage_guard: []const elementary.Instruction = &.{},
+
+        // An external input cannot name a private place. A captured
+        // local appears in the reaching DAG, even under a selection or
+        // lifetime restriction. Its observation must stay rooted until
+        // no outstanding duty can observe it.
+        fn privateDestination(self: FlowEdge, incoming: *const EffectSummary, property: Property) bool {
+            return switch (property.kind) {
+                .value_custody, .value_occupied => property.storageKind() == null,
+                .occupancy, .generation, .custody, .authority, .read_authority, .backing_valid => self.call_transition == null and
+                    Property.isLexicalRegion(property.region) and incoming.hasNoStorageIdentity(property.region),
+                else => false,
+            };
+        }
+
         /// Can a local storage proof span this edge? Inspect transient
         /// operations as well as a call's public access requirements.
         /// Equal exit states alone cannot exclude a write before a trap.
-        pub fn preservesStorage(self: FlowEdge, allocator: std.mem.Allocator) !bool {
-            if (!elementary.Instruction.preserves(self.accesses, .storage)) return false;
+        fn preservesStorage(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !bool {
+            for (self.accesses) |*op| {
+                // Initializing a private carrier can share a stream with
+                // the reads that form its observation fields.
+                if (op.operation == .property) {
+                    const write = op.operation.property;
+                    switch (write.action) {
+                        .set, .acquire_custody => if (self.privateDestination(incoming, write.target)) continue,
+                        else => {},
+                    }
+                }
+                if (!elementary.Instruction.preserves(op[0..1], .storage)) return false;
+            }
             const effect = self.effect orelse return true;
             const inputs = if (self.call_transition) |call| blk: {
                 if (call.worker != null or !elementary.Instruction.preserves(call.arguments, .storage) or
@@ -4879,6 +4913,7 @@ pub const EffectSummary = struct {
             defer if (scratch) |*index| index.deinit(allocator);
             for (effect.ports[inputs..], inputs..) |property, i| {
                 if (property.kind.isControl() or effect.exitForwardsEntry(i)) continue;
+                if (self.privateDestination(incoming, property)) continue;
                 switch (property.kind) {
                     .generation_snapshot, .reference_origin => {},
                     // A detached view's result bit does not retire storage.
@@ -4893,10 +4928,27 @@ pub const EffectSummary = struct {
         }
 
         fn apply(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !?EffectSummary {
-            const effect = self.effect orelse return try incoming.thenInstructions(allocator, self.accesses);
-            var prefix = try incoming.thenInstructions(allocator, self.accesses);
+            // The only pre-call accesses are activation guards. An inactive
+            // cleanup has no footprint. For a direct edge, check the frame
+            // before executing even the first transient access.
+            const guard = if (self.storage_guard.len != 0 and !try self.preservesStorage(allocator, incoming))
+                self.storage_guard
+            else
+                &.{};
+            const call_first = self.call_transition != null;
+            var prefix = incoming.share();
             defer prefix.deinit(allocator);
-            if (!prefix.has_normal_exit) return prefix.share();
+            for ([_][]const elementary.Instruction{
+                if (call_first) self.accesses else guard,
+                if (call_first) guard else self.accesses,
+            }) |part| {
+                if (part.len == 0) continue;
+                const next = try prefix.thenInstructions(allocator, part);
+                prefix.deinit(allocator);
+                prefix = next;
+                if (!prefix.has_normal_exit) return prefix.share();
+            }
+            const effect = self.effect orelse return prefix.share();
             if (self.call_transition) |call| return try call.apply(allocator, &prefix, effect);
             if (prefix.excludesSuccessor(effect)) return null;
             return try prefix.thenCompatible(allocator, effect, null);
@@ -5019,6 +5071,7 @@ pub const EffectSummary = struct {
         fn scan(self: Continuation, allocator: std.mem.Allocator, edges: []const FlowEdge) !void {
             for (edges) |edge| {
                 self.stream(edge.accesses);
+                self.stream(edge.storage_guard);
                 if (edge.call_transition) |call| {
                     if (call.staging) |staging| self.touch(staging);
                     self.stream(call.arguments);
@@ -5115,13 +5168,6 @@ pub const EffectSummary = struct {
             };
         }
 
-        fn independent(effect: *const EffectSummary, region: u32) bool {
-            for (effect.nodes.items) |node| {
-                if (node == .storage_identity and effect.ports[node.storage_identity].region == region) return false;
-            }
-            return true;
-        }
-
         fn merge(allocator: std.mem.Allocator, left: *const EffectSummary, right: *const EffectSummary, visible: usize, demand: ?Continuation) !?EffectSummary {
             if (left.checks.items.len != right.checks.items.len) return null;
             var scratch: ?Coordinates = null;
@@ -5146,7 +5192,7 @@ pub const EffectSummary = struct {
                 }
                 if (prop.storageKind() != null) {
                     if (!Property.isLexicalRegion(prop.region) or index.contains(.{ .region = prop.region, .kind = .acquisition_origin })) continue;
-                    if (!independent(left, prop.region) or !independent(right, prop.region)) continue;
+                    if (!left.hasNoStorageIdentity(prop.region) or !right.hasNoStorageIdentity(prop.region)) continue;
                 }
                 different.set(i);
             }

@@ -21,10 +21,35 @@ pub const FunctionEffects = struct {
     pub const Port = layout_ports.ValuePort(Graph.GlobalBindingId);
     const OperandPort = layout_ports.ValuePort(Site);
 
+    // A call exposes only the removed and added members of a row.
+    // The remainder stays with the caller. An empty footprint here
+    // represents explicit exhaustion, not a transfer.
+    const Membership = struct {
+        takes: bool = false,
+        puts: bool = false,
+    };
+
+    const Channel = struct {
+        payload: Graph.GlobalTypeId,
+        incoming: []const OperandPort,
+        outgoing: usize,
+
+        fn change(self: Channel) Membership {
+            return .{ .takes = self.incoming.len != 0, .puts = self.outgoing != 0 };
+        }
+
+        // Domain, backing and lifetime bound each have two observation ports.
+        const witnesses = 6;
+        fn inputs(self: Channel) usize {
+            return witnesses + self.incoming.len;
+        }
+    };
     // The native ABI erases both buffer types. Preserve them even when
     // reduction removes every read of the payload.
     worker: ?struct { input: Graph.GlobalTypeId, output: ?Graph.GlobalTypeId } = null,
-    // Indexed in the same order as every alternative's interface.
+    channel: ?Channel = null,
+
+    // Ordinary arguments and returns stay in declaration order.
     inputs: []const Port,
     paths: std.heap.ArenaAllocator,
     results: []const Graph.GlobalBindingId,
@@ -33,6 +58,7 @@ pub const FunctionEffects = struct {
     diagnostic_sites: []DiagnosticSite,
 
     fn permitsEnclosingFootprint(self: *const FunctionEffects, allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, name: Graph.StringRange) !bool {
+        if (self.channel != null) return false;
         var writable = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.inputs.len);
         defer writable.deinit(allocator);
         var widened = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.inputs.len);
@@ -77,6 +103,7 @@ pub const FunctionEffects = struct {
     }
 
     pub fn exactReferenceSourceAt(self: *const FunctionEffects, result: Graph.GlobalBindingId, path: []const Projection) ?Port {
+        if (self.channel != null) return null;
         const start = for (self.outputs, self.inputs.len..) |port, coordinate| {
             if (port.binding == result and port.property.kind == .reference_origin and sameProjectionPath(port.projections, path))
                 break coordinate;
@@ -165,6 +192,7 @@ pub const FunctionEffects = struct {
     }
 
     fn provesForwardedResult(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
+        if (self.channel != null) return false;
         // Require a represented root. An empty projection cannot prove
         // transfer just because there are no remaining fields to check.
         for (self.outputs) |port| {
@@ -238,6 +266,8 @@ pub const FunctionEffects = struct {
         pub const member_occupied_step = std.math.maxInt(u32) - 42;
         pub const member_required_step = std.math.maxInt(u32) - 43;
         pub const member_retained_step = std.math.maxInt(u32) - 44;
+        pub const member_capacity_step = std.math.maxInt(u32) - 45;
+        pub const member_balance_step = std.math.maxInt(u32) - 46;
         pub const slot_required_step = std.math.maxInt(u32) - 27;
         pub const destroy_occupancy_step = std.math.maxInt(u32) - 26;
         pub const cleanup_retirement_step = std.math.maxInt(u32) - 25;
@@ -851,12 +881,14 @@ pub const FunctionEffects = struct {
             };
             var uses: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, Uses) = .empty;
             defer uses.deinit(allocator);
-            var receipt_nodes = body_nodes.keyIterator();
-            while (receipt_nodes.next()) |site| {
+            var population_shape: PopulationShape = .{};
+            var boundary_nodes = body_nodes.keyIterator();
+            while (boundary_nodes.next()) |site| {
                 const node = graph.node(site.*).content;
                 if (node != .function_call or node.function_call.callee_value != null) continue;
                 const call = node.function_call;
                 const callee = graph.function(call.callee);
+                try population_shape.include(self, call.callee, site.*);
                 const transfer = @import("../primitives/registry.zig").forPrimitive(callee.safety_primitive);
                 const demand = transfer.requires_storage_input orelse transfer.consumes_storage_input;
                 if (demand == null and !callee.safety_primitive.checksBody() and !callee.safety_primitive.isExecutionLoan()) continue;
@@ -895,14 +927,21 @@ pub const FunctionEffects = struct {
                     try appendReceiptPort(.acquisition_receipt, allocator, binding, &.{}, &next_region, &ports, &boundary);
                 }
             }
-            const input_count = ports.items.len;
+            next_region = @max(next_region, graph.bindings.items.len);
+            // The row is a root throughout local closure. A capture
+            // can still prevent retirement after its last explicit read.
+            // Only the structural change survives boundary projection.
+            const population = try population_shape.allocate(graph, allocator, paths.allocator(), edge_arena.allocator(), &next_region, &ports);
+            const channel = if (population) |domain| domain.channel else null;
+            if (channel != null and (signature.flags.is_c_abi or signature.flags.is_deinit or ingress != null))
+                return error.UnsupportedOpaquePayload;
+            const input_count = boundary.items.len + if (channel) |c| c.inputs() else 0;
+            const published_width = if (channel) |c| c.outgoing else 0;
+            const result_start = ports.items.len;
             var locals: std.AutoHashMapUnmanaged(Graph.GlobalBindingId, u32) = .empty;
             defer locals.deinit(allocator);
             var value_ports: std.ArrayList(Port) = .empty;
             defer value_ports.deinit(allocator);
-            // Scalar local controls use binding ordinals. Structural
-            // values allocate their own coordinates above those names.
-            next_region = @max(next_region, graph.bindings.items.len);
             for (results) |result| {
                 const start = ports.items.len;
                 try locals.put(allocator, result, @intCast(start));
@@ -1007,22 +1046,10 @@ pub const FunctionEffects = struct {
             // the same fresh namespace as individually exposed result slots.
             var next_private = graph.bindings.items.len + graph.nodes.items.len + 2;
             var staging: ?u32 = null;
-            var member_site: ?struct { site: Site, ty: Graph.GlobalTypeId } = null;
             var storage_sites = body_nodes.keyIterator();
             while (storage_sites.next()) |site| {
                 const target_fn = try self.discoverTarget(site.*) orelse continue;
                 const function_info = graph.function(target_fn);
-                if (@import("../primitives/registry.zig").opaqueTransfer(function_info.safety_primitive)) |move| {
-                    if (move.storage != null) {
-                        const payload = try opaquePayload(graph, function_info, move);
-                        if (value_shape.transport(graph, payload).movesOwner()) {
-                            if (member_site) |prior| {
-                                if (!@import("../global/types.zig").equal(graph, prior.ty, payload))
-                                    return error.UnsupportedOpaquePayload;
-                            } else member_site = .{ .site = site.*, .ty = payload };
-                        }
-                    }
-                }
                 if (function_info.safety_primitive != .establish_storage) {
                     if (function_info.safety_primitive != .none) continue;
                     const returns_owner = for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
@@ -1341,11 +1368,6 @@ pub const FunctionEffects = struct {
                 }
             }
 
-            const local_member: ?LocalMember = if (member_site) |m|
-                try LocalMember.init(graph, allocator, edge_arena.allocator(), m.site, m.ty, &next_region, &ports)
-            else
-                null;
-
             const Row = struct {
                 transitions: std.ArrayList(Transition) = .empty,
             };
@@ -1364,8 +1386,9 @@ pub const FunctionEffects = struct {
                 if (port.property.kind == .generation and try isAddressPort(graph, port))
                     try snapshots.checked_inputs.append(allocator, port.property.region);
             }
-            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1 + @as(usize, @intFromBool(output_slot != null or result_places.len != 0 or local_member != null)));
-            defer allocator.free(edges);
+            var edges: std.ArrayList([]const EffectSummary.FlowEdge) = .empty;
+            defer edges.deinit(allocator);
+            try edges.appendNTimes(allocator, &.{}, flow.blocks.len + 1);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
             var identity = try EffectSummary.publishIdentity(allocator, ports.items);
@@ -1381,7 +1404,6 @@ pub const FunctionEffects = struct {
                 .ports = ports.items,
                 .sites = &sites,
             };
-            @memset(edges, &.{});
             var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, flow.blocks.len);
             defer seen.deinit(allocator);
             var pending: std.ArrayList(usize) = .empty;
@@ -1393,11 +1415,10 @@ pub const FunctionEffects = struct {
                 const block = flow.blocks[index];
                 snapshots.consumer = if (block.action == .select_variant) null else index;
                 const row = &rows[index];
-                const out = &edges[index];
                 if (index == flow.return_exit) {
                     const edge = try edge_arena.allocator().create(EffectSummary.FlowEdge);
                     edge.* = .{ .target = flow.normal_exit, .effect = &identity };
-                    out.* = (&edge.*)[0..1];
+                    edges.items[index] = (&edge.*)[0..1];
                     continue;
                 }
                 var buffer: [2]Flow.Edge = undefined;
@@ -1742,7 +1763,9 @@ pub const FunctionEffects = struct {
                                 }
                             }
                             const formal_inputs = callee.inputs;
-                            const mapping = try allocator.alloc(u32, formal_inputs.len + callee.outputs.len);
+                            const call_inputs = formal_inputs.len + if (callee.channel) |change| change.inputs() else 0;
+                            const call_outputs = callee.outputs.len + if (callee.channel) |change| change.outgoing else 0;
+                            const mapping = try allocator.alloc(u32, call_inputs + call_outputs);
                             defer allocator.free(mapping);
                             var selected_origins: std.ArrayList(?layout_ports.Selection) = .empty;
                             defer selected_origins.deinit(allocator);
@@ -1848,7 +1871,7 @@ pub const FunctionEffects = struct {
                                 } else return error.UnsupportedBody;
                             }
                             var backing_cursor: ?usize = null;
-                            for (callee.outputs, mapping[formal_inputs.len..]) |formal, *slot| {
+                            for (callee.outputs, mapping[call_inputs..][0..callee.outputs.len]) |formal, *slot| {
                                 // Backing is a call output even when its owner
                                 // travels through a modified argument.
                                 if (Property.isLexicalRegion(formal.property.region)) {
@@ -1922,7 +1945,16 @@ pub const FunctionEffects = struct {
                                     continuation = storage_start[0..length];
                                 }
                             };
-                            const result_vacancy = for (callee.outputs) |port| {
+                            if (selected_origins.items.len != 0)
+                                try selected_origins.appendNTimes(allocator, null, call_inputs - formal_inputs.len);
+                            if (callee.channel) |change| {
+                                if (invocation.capture != null) return error.UnsupportedVirtual;
+                                const domain = population orelse return error.UnsupportedOpaquePayload;
+                                try domain.bindCall(allocator, ports.items, change, mapping[0..call_inputs], mapping[call_inputs + callee.outputs.len ..], &selected_origins);
+                            }
+                            const result_vacancy = if (call_outputs > callee.outputs.len)
+                                try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.result_vacancy_step)
+                            else for (callee.outputs) |port| {
                                 if (port.property.kind.requiresVacantResult())
                                     break try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.result_vacancy_step);
                             } else null;
@@ -1945,6 +1977,11 @@ pub const FunctionEffects = struct {
                                 continuation = close_borrows.items;
                             }
                             const arena = edge_arena.allocator();
+                            // The callee protects the implicit remainder throughout its body.
+                            // The two caller-side parts of the handoff must frame it too.
+                            if (callee.channel != null and (!effect_instruction.Instruction.preserves(reads.items, .storage) or
+                                !effect_instruction.Instruction.preserves(continuation, .storage)))
+                                return error.UnsupportedOpaquePayload;
                             const call_transition: EffectSummary.CallTransition = .{
                                 .frame = frame,
                                 .worker = worker_id,
@@ -1954,7 +1991,7 @@ pub const FunctionEffects = struct {
                                 .arguments = try arena.dupe(effect_instruction.Instruction, reads.items),
                                 .continuation = try arena.dupe(effect_instruction.Instruction, continuation),
                                 .result_vacancy = result_vacancy,
-                                .input_count = formal_inputs.len,
+                                .input_count = call_inputs,
                             };
                             for (alternatives) |*alternative| {
                                 if (selected_origins.items.len != 0 and alternative.has_normal_exit) {
@@ -1992,6 +2029,7 @@ pub const FunctionEffects = struct {
                                 row.transitions.appendAssumeCapacity(.{
                                     .effect = effect,
                                     .call_transition = call_transition,
+                                    .member_transfer = if (callee.channel) |c| c.change() else null,
                                     .target = edge.destination,
                                 });
                             }
@@ -2132,6 +2170,7 @@ pub const FunctionEffects = struct {
                                     });
                                     try arguments_ops.append(arena, available);
                                 }
+                                const activation_end = if (explicit) 0 else arguments_ops.items.len;
                                 // Check the carrier after the activation guards. A
                                 // temporary receiver cannot authorize its own extraction.
                                 if (!explicit and owner[1].kind == .occupancy)
@@ -2165,7 +2204,7 @@ pub const FunctionEffects = struct {
                                     .input_count = callee.inputs.len,
                                     .coordinates = mapping,
                                     .origins = origins.items,
-                                    .arguments = arguments_ops.items,
+                                    .arguments = arguments_ops.items[activation_end..],
                                     .continuation = retirement.items,
                                 };
                                 try row.transitions.ensureUnusedCapacity(allocator, effects.len + 1);
@@ -2173,6 +2212,7 @@ pub const FunctionEffects = struct {
                                 for (effects) |*alternative| {
                                     row.transitions.appendAssumeCapacity(.{
                                         .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
+                                        .accesses = arguments_ops.items[0..activation_end],
                                         .call_transition = call,
                                         .target = edge.destination,
                                     });
@@ -2380,8 +2420,8 @@ pub const FunctionEffects = struct {
                                     const transfer_member = if (owned) require_member: {
                                         if (movement.?.storage == null or !value_shape.transport(graph, payload.?).movesOwner())
                                             return error.UnsupportedOpaquePayload;
-                                        break :require_member local_member orelse return error.UnsupportedOpaquePayload;
-                                    } else if (empty_domain) local_member else null;
+                                        break :require_member population orelse return error.UnsupportedOpaquePayload;
+                                    } else if (empty_domain) population else null;
                                     const insert_operand = if (owned and movement.?.source == .value)
                                         try primitiveArgument(graph, formals, arguments, movement.?.source.value)
                                     else
@@ -2505,9 +2545,14 @@ pub const FunctionEffects = struct {
                                         }
                                     };
                                     if (transfer_member) |local| {
-                                        try local.transfer(&evaluate, statement, empty_domain, insert_operand, write, &reads);
+                                        if (empty_domain) {
+                                            try local.exhaust(&evaluate, statement, &reads);
+                                        } else try local.transfer(&evaluate, statement, insert_operand, write, &reads);
                                         try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
-                                        row.transitions.items[row.transitions.items.len - 1].member_transfer = true;
+                                        row.transitions.items[row.transitions.items.len - 1].member_transfer = .{
+                                            .puts = insert_operand != null,
+                                            .takes = !empty_domain and insert_operand == null,
+                                        };
                                         continue;
                                     }
                                     if (payload_result) |result| {
@@ -2821,8 +2866,8 @@ pub const FunctionEffects = struct {
                                 }
                             }
                             if (node == .abort_statement) {
-                                var stop: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .stop }} };
-                                break :blk try identity.publishOnInterface(allocator, &stop);
+                                row.transitions.appendAssumeCapacity(.{ .target = edge.destination, .accesses = &.{.{ .operation = .stop }} });
+                                continue;
                             }
                             return error.UnsupportedBody;
                         },
@@ -2982,7 +3027,7 @@ pub const FunctionEffects = struct {
                     row.transitions.appendAssumeCapacity(.{ .effect = effect, .target = edge.destination });
                 }
                 const lowered_edges = try edge_arena.allocator().alloc(EffectSummary.FlowEdge, row.transitions.items.len);
-                out.* = lowered_edges;
+                edges.items[index] = lowered_edges;
                 for (row.transitions.items, lowered_edges) |*transition, *edge| {
                     edge.* = .{
                         .target = transition.target,
@@ -2990,11 +3035,11 @@ pub const FunctionEffects = struct {
                         .accesses = transition.accesses,
                         .call_transition = transition.call_transition,
                     };
-                    if (local_member) |local| {
-                        if (!transition.member_transfer and !try edge.preservesStorage(allocator)) {
-                            const site = if (block.action == .statement) block.action.statement else null;
-                            try local.protect(&evaluate, edge, site);
-                        }
+                    if (population) |domain| {
+                        const site = if (block.action == .statement) block.action.statement else null;
+                        if (transition.member_transfer) |change| {
+                            try domain.connect(&evaluate, &edges, edge, change, site);
+                        } else try domain.protect(&evaluate, edge, site);
                     }
                     if (transition.effect == null or transition.effect.?.has_normal_exit)
                         try pending.append(allocator, transition.target);
@@ -3063,12 +3108,7 @@ pub const FunctionEffects = struct {
             // earlier violations without acquiring a publication obligation.
             var post: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer post.deinit(allocator);
-            if (local_member) |local| {
-                for ([_]u32{ local.domain, local.endpoint, local.bound }) |region|
-                    try LocalMember.clear(allocator, region, &entry_operations);
-                try entry_operations.append(allocator, booleanWrite(local.retained, false));
-                try local.requireClosed(&evaluate, null, &post);
-            }
+            if (population) |domain| try domain.frame(&evaluate, &entry_operations, &post);
             for (result_places) |place| {
                 const region = place.property.region;
                 if (place.property.kind == .generation)
@@ -3099,17 +3139,18 @@ pub const FunctionEffects = struct {
             }
             var exit_edge: [1]EffectSummary.FlowEdge = undefined;
             const exit = if (post.items.len != 0) blk: {
-                const terminal = edges.len - 1;
+                const terminal = edges.items.len;
+                try edges.append(allocator, &.{});
                 exit_edge[0] = .{ .target = terminal, .accesses = post.items };
-                edges[flow.normal_exit] = &exit_edge;
+                edges.items[flow.normal_exit] = &exit_edge;
                 break :blk terminal;
             } else flow.normal_exit;
             var entry_stream: effect_instruction.Instruction.Cursor = .{ .remaining = entry_operations.items };
             var entry_effect = try identity.publishOnInterface(allocator, &entry_stream);
             defer entry_effect.deinit(allocator);
             const entry = [_]EffectSummary.FlowEdge{.{ .effect = &entry_effect, .target = flow.entry }};
-            edges[flow.blocks.len] = &entry;
-            var effects = try EffectSummary.closeFrame(allocator, ports.items, input_count + result_count, edges, flow.blocks.len, exit);
+            edges.items[flow.blocks.len] = &entry;
+            var effects = try EffectSummary.closeFrame(allocator, ports.items, result_start + result_count, edges.items, flow.blocks.len, exit);
             errdefer effects.deinit(allocator);
             // Owner arguments are transferred into the callee. A
             // published normal return must account for their disposal.
@@ -3172,8 +3213,9 @@ pub const FunctionEffects = struct {
                 const custody = for (ports.items[start..cursor_backing], start..) |property, index| {
                     if (property.kind == .custody) break index;
                 } else return error.InvalidInterface;
-                const owner = for (0..input_count + result_count) |observation| {
-                    const leaf = if (observation < input_count) boundary.items[observation] else value_ports.items[observation - input_count];
+                const owner = for (0..boundary.items.len + result_count) |ordinal| {
+                    const observation = if (ordinal < boundary.items.len) ordinal else result_start + ordinal - boundary.items.len;
+                    const leaf = if (ordinal < boundary.items.len) boundary.items[ordinal] else value_ports.items[ordinal - boundary.items.len];
                     if (leaf.property.kind != .reference_origin) continue;
                     // A borrowed slot can export fresh storage only as part of
                     // a replacement. A copied address is not an owning result.
@@ -3197,10 +3239,14 @@ pub const FunctionEffects = struct {
                 for (ports.items[start..cursor_backing]) |property|
                     try outputs.append(allocator, .{ .binding = owner, .property = property });
             }
-            const published_ports = try allocator.alloc(Property, input_count + outputs.items.len);
+            const published_ports = try allocator.alloc(Property, input_count + outputs.items.len + published_width);
             defer allocator.free(published_ports);
             @memcpy(published_ports[0..input_count], ports.items[0..input_count]);
-            for (outputs.items, published_ports[input_count..]) |output, *slot| slot.* = output.property;
+            for (outputs.items, published_ports[input_count..][0..outputs.items.len]) |output, *slot| slot.* = output.property;
+            if (published_width != 0) {
+                const start = population.?.outgoing.?.target;
+                @memcpy(published_ports[input_count + outputs.items.len ..], ports.items[start..][0..published_width]);
+            }
             const framed = try allocator.alloc(EffectSummary.BoundaryOutput, boundary.items.len);
             defer allocator.free(framed);
             var project = input_count != ports.items.len;
@@ -3269,7 +3315,7 @@ pub const FunctionEffects = struct {
                     kept += 1;
                 }
                 if (kept == boundary.items.len) break :reduce;
-                try retained.appendSlice(allocator, published_ports[input_count..]);
+                try retained.appendSlice(allocator, published_ports[boundary.items.len..]);
                 const reduced = try effects.projectUnusedInputs(allocator, retained.items);
                 effects.deinit(allocator);
                 effects = reduced;
@@ -3289,6 +3335,7 @@ pub const FunctionEffects = struct {
             return .{
                 .effects = effects,
                 .diagnostic_sites = diagnostics,
+                .channel = channel,
                 .worker = if (ingress) |binding| .{
                     .input = value_shape.describe(graph, graph.binding(binding).ty).reference.child,
                     .output = output_type,
@@ -5330,7 +5377,7 @@ pub const FunctionEffects = struct {
         }
 
         const Transition = struct {
-            member_transfer: bool = false,
+            member_transfer: ?Membership = null,
             effect: ?EffectSummary = null,
             target: usize,
             call_transition: ?EffectSummary.CallTransition = null,
@@ -5814,41 +5861,110 @@ pub const FunctionEffects = struct {
             return pointer.reference.child;
         }
 
-        // A certified empty domain followed by one insertion has exactly
-        // one possible member on that path. Its contents are a normal
-        // structural value. Its domain and position bounds are separate
-        // observations, neither of which supplies custody.
-        const LocalMember = struct {
-            value: ValueWrite,
-            domain: u32,
-            endpoint: u32,
-            bound: u32,
-            retained: Property,
+        // An open cut changes one member of an otherwise arbitrary row.
+        // A frame establishing exhaustion owns the concrete finite remainder.
+        // No member coordinate denotes an address, index, or order of removal.
+        const PopulationShape = struct {
+            key: ?Site = null,
+            payload: Graph.GlobalTypeId = undefined,
+            change: Membership = .{},
+            growing_sites: usize = 0,
+            closes: bool = false,
 
-            fn init(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, arena: std.mem.Allocator, key: Site, ty: Graph.GlobalTypeId, next: *usize, ports: *std.ArrayList(Property)) !LocalMember {
+            fn include(self: *PopulationShape, publisher: *Publisher, id: Graph.GlobalFunctionId, site: Site) !void {
+                const graph = publisher.graph;
+                const f = graph.function(id);
+                const primitive = f.safety_primitive;
+                if (primitive == .trusted_opaque_mark_empty) {
+                    self.closes = true;
+                    return;
+                }
+                const registry = @import("../primitives/registry.zig");
+                if (registry.opaqueTransfer(primitive)) |move| {
+                    if (move.storage == null) return;
+                    const ty = try opaquePayload(graph, f, move);
+                    if (!value_shape.transport(graph, ty).movesOwner()) return;
+                    return self.add(graph, site, ty, .{ .puts = move.source == .value, .takes = move.source != .value });
+                }
+                if (primitive != .none or f.flags.is_deinit) return;
+                const callee = try publisher.discoverFlow(id) orelse return;
+                const channel = callee.channel orelse return;
+                try self.add(graph, site, channel.payload, channel.change());
+            }
+
+            fn add(self: *PopulationShape, graph: *const Graph.GlobalSemanticGraph, site: Site, ty: Graph.GlobalTypeId, change: Membership) !void {
+                if (self.key != null and !@import("../global/types.zig").equal(graph, self.payload, ty))
+                    return error.UnsupportedOpaquePayload;
+                self.payload = ty;
+                self.key = site;
+                self.change.takes = self.change.takes or change.takes;
+                self.change.puts = self.change.puts or change.puts;
+                if (change.puts and !change.takes) self.growing_sites += 1;
+            }
+
+            fn member(self: PopulationShape, side: ReferenceBoundary, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, arena: std.mem.Allocator, next: *usize, ports: *std.ArrayList(Property)) !ValueWrite {
                 var layout: std.ArrayList(OperandPort) = .empty;
                 defer layout.deinit(allocator);
                 const start = ports.items.len;
-                try appendValuePorts(graph, allocator, arena, key, ty, next, ports, &layout, .result);
+                try appendValuePorts(graph, allocator, arena, self.key.?, self.payload, next, ports, &layout, side);
                 for (layout.items) |leaf| switch (leaf.property.kind) {
                     .acquisition_receipt, .execution_receipt, .variant_tag => return error.UnsupportedOpaquePayload,
                     else => {},
                 };
+                return .{ .target = @intCast(start), .kind = .owner, .operand = self.key.?, .layout = try arena.dupe(OperandPort, layout.items) };
+            }
+
+            fn allocate(self: PopulationShape, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, paths: std.mem.Allocator, arena: std.mem.Allocator, next: *usize, ports: *std.ArrayList(Property)) !?Population {
+                if (self.key == null) return null;
+                const start = ports.items.len;
                 const domain = std.math.cast(u30, next.*) orelse return error.GraphTooLarge;
                 const endpoint = std.math.cast(u30, next.* + 1) orelse return error.GraphTooLarge;
                 const bound = std.math.cast(u30, next.* + 2) orelse return error.GraphTooLarge;
                 next.* += 3;
                 for ([_]u32{ domain, endpoint, bound }) |region|
                     try ports.appendSlice(allocator, referencePorts(region)[0..2]);
+                // Keep the two sides distinct. A later extraction may refer
+                // to any remaining member, including one just inserted.
+                const incoming = if (self.change.takes)
+                    try self.member(if (self.closes) .result else .input, graph, allocator, if (self.closes) arena else paths, next, ports)
+                else
+                    null;
+                const outgoing = if (self.change.puts) try self.member(.result, graph, allocator, arena, next, ports) else null;
+                const slots = try arena.alloc(ValueWrite, if (self.closes) self.growing_sites else 0);
+                for (slots) |*slot| slot.* = try self.member(.result, graph, allocator, arena, next, ports);
                 const retained: Property = .{ .region = domain, .kind = .local_control };
                 try ports.append(allocator, retained);
                 return .{
+                    .start = @intCast(start),
+                    .channel = if (self.closes) null else .{
+                        .payload = self.payload,
+                        .incoming = if (incoming) |taken| taken.layout.? else &.{},
+                        .outgoing = if (outgoing) |added| added.layout.?.len else 0,
+                    },
                     .domain = domain,
                     .endpoint = endpoint,
                     .bound = bound,
                     .retained = retained,
-                    .value = .{ .target = @intCast(start), .kind = .owner, .operand = key, .layout = try arena.dupe(OperandPort, layout.items) },
+                    .incoming = incoming,
+                    .outgoing = outgoing,
+                    .slots = slots,
                 };
+            }
+        };
+
+        const Population = struct {
+            start: u32,
+            channel: ?Channel,
+            domain: u32,
+            endpoint: u32,
+            bound: u32,
+            retained: Property,
+            incoming: ?ValueWrite,
+            outgoing: ?ValueWrite,
+            slots: []const ValueWrite,
+
+            fn occupied(value: ValueWrite) Property {
+                return value.output(&.{}, &.{}, .value_occupied).?;
             }
 
             fn clear(allocator: std.mem.Allocator, region: u32, ops: *Instructions) !void {
@@ -5856,7 +5972,7 @@ pub const FunctionEffects = struct {
                     try ops.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
             }
 
-            fn witness(self: LocalMember, ev: *const Evaluation, site: Site, part: enum { domain, endpoint }, bind: bool) !*const Witness {
+            fn witness(self: Population, ev: *const Evaluation, site: Site, part: enum { domain, endpoint }, bind: bool) !*const Witness {
                 const proof = try ev.snapshots.arena.create(Witness);
                 proof.* = .{
                     .target = if (part == .endpoint) self.endpoint else self.domain,
@@ -5867,54 +5983,180 @@ pub const FunctionEffects = struct {
                 return proof;
             }
 
-            fn requireClosed(self: LocalMember, ev: *const Evaluation, site: ?Site, ops: *Instructions) !void {
+            fn requireClosed(self: Population, ev: *const Evaluation, site: ?Site, ops: *Instructions) !void {
                 try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_retained_step, .{
                     .target = self.retained,
                     .action = .{ .require = false },
                 });
             }
 
-            fn transfer(self: LocalMember, ev: *const Evaluation, site: Site, empty: bool, source: ?Site, write: ?ValueWrite, ops: *Instructions) !void {
-                const occupied = self.value.output(ev.snapshots.aggregate_ports, &.{}, .value_occupied) orelse return error.InvalidInterface;
-                if (empty or source != null) {
-                    try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_occupied_step, .{
-                        .target = occupied,
-                        .action = .{ .require = false },
-                    });
-                    if (source) |operand| {
-                        try self.requireClosed(ev, site, ops);
-                        try ev.initializeOwner(self.value, operand, ops);
-                        try ops.append(ev.allocator, booleanWrite(occupied, true));
-                    } else {
-                        try clear(ev.allocator, self.endpoint, ops);
-                        try clear(ev.allocator, self.bound, ops);
-                    }
-                    try ops.append(ev.allocator, booleanWrite(self.retained, !empty));
-                    return;
+            fn frame(self: Population, ev: *const Evaluation, entry: *Instructions, post: *Instructions) !void {
+                if (self.channel == null) {
+                    for ([_]u32{ self.domain, self.endpoint, self.bound }) |region|
+                        try clear(ev.allocator, region, entry);
                 }
-                const destination = write orelse return error.UnsupportedOpaquePayload;
-                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_required_step, booleanCheck(occupied.region, occupied.kind));
-                const layout = self.value.layout.?;
-                for (layout) |leaf| {
-                    if (leaf.property.kind == .reference_origin)
-                        try requireLiveObservation(ev.allocator, .stored(leaf.property.region), site, ev.sites, ops);
+                try entry.append(ev.allocator, booleanWrite(self.retained, self.channel != null));
+                if (self.channel == null) return self.requireClosed(ev, null, post);
+                // Each normal return owes exactly the advertised change.
+                if (self.incoming) |taken| {
+                    try appendAccessCheck(ev.allocator, ev.sites, entry, null, DiagnosticSite.member_balance_step, booleanCheck(occupied(taken).region, .value_occupied));
+                    try self.requireConsumed(ev, null, post);
                 }
-                try destination.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, OperandPort.view(layout, self.value.operand, &.{}), .value, site, ev.sites, ops);
+                if (self.outgoing) |added| try appendAccessCheck(ev.allocator, ev.sites, post, null, DiagnosticSite.member_balance_step, booleanCheck(occupied(added).region, .value_occupied));
             }
 
-            // A take returns the value. Only a separate exhaustion
-            // assertion discharges the domain's hidden lifetime duties.
-            fn protect(self: LocalMember, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, site: ?Site) !void {
+            fn requireConsumed(self: Population, ev: *const Evaluation, site: ?Site, ops: *Instructions) !void {
+                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_balance_step, .{
+                    .target = occupied(self.incoming.?),
+                    .action = .{ .require = false },
+                });
+            }
+
+            fn exhaust(self: Population, ev: *const Evaluation, site: Site, ops: *Instructions) !void {
+                for (self.slots) |slot| try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_occupied_step, .{
+                    .target = occupied(slot),
+                    .action = .{ .require = false },
+                });
+                try clear(ev.allocator, self.endpoint, ops);
+                try clear(ev.allocator, self.bound, ops);
+                try ops.append(ev.allocator, booleanWrite(self.retained, false));
+            }
+
+            fn transfer(self: Population, ev: *const Evaluation, site: Site, source: ?Site, write: ?ValueWrite, ops: *Instructions) !void {
+                if (source) |operand| {
+                    const added = self.outgoing orelse return error.UnsupportedOpaquePayload;
+                    try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_balance_step, .{
+                        .target = occupied(added),
+                        .action = .{ .require = false },
+                    });
+                    if (ev.snapshots.evaluated(operand) == null) return error.UnsupportedOpaquePayload;
+                    try ev.initializeOwner(added, operand, ops);
+                    try ops.append(ev.allocator, booleanWrite(occupied(added), true));
+                    return;
+                }
+                const taken = self.incoming orelse return error.UnsupportedOpaquePayload;
+                const destination = write orelse return error.UnsupportedOpaquePayload;
+                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_balance_step, booleanCheck(occupied(taken).region, .value_occupied));
+                try destination.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, view(taken), .value, site, ev.sites, ops);
+            }
+
+            fn view(value: ValueWrite) OperandPort.View {
+                return OperandPort.view(value.layout.?, value.operand, &.{});
+            }
+
+            // Map the same ordinary ports whether the caller is closing
+            // the population here or passing the open cut on to its caller.
+            fn bindCall(self: Population, allocator: std.mem.Allocator, ports: []const Property, channel: Channel, arguments: []u32, result: []u32, origins: *std.ArrayList(?layout_ports.Selection)) !void {
+                const start = arguments.len - channel.inputs();
+                for (arguments[start..][0..Channel.witnesses], self.start..) |*slot, i| slot.* = @intCast(i);
+                if (channel.incoming.len != 0) {
+                    const taken = self.incoming orelse return error.UnsupportedOpaquePayload;
+                    const source = view(taken);
+                    const base = start + Channel.witnesses;
+                    for (channel.incoming, arguments[base..], 0..) |formal, *slot, i| {
+                        const path = formal.projections;
+                        const kind = formal.property.kind;
+                        if (source.get(path, .reference_origin)) |origin| {
+                            if (!kind.isValueProperty()) {
+                                slot.* = try bindObservation(allocator, ports, channel.incoming, base, arguments.len, i, .stored(origin.property.region), origins);
+                                continue;
+                            }
+                        }
+                        slot.* = try propertyCoordinate(ports, (source.get(path, kind) orelse return error.UnsupportedProjection).property);
+                    }
+                }
+                if (channel.outgoing != 0) {
+                    const added = self.outgoing orelse return error.UnsupportedOpaquePayload;
+                    if (added.layout.?.len != result.len) return error.InvalidInterface;
+                    for (result, added.target..) |*slot, i| slot.* = @intCast(i);
+                }
+            }
+
+            fn connect(self: Population, ev: *const Evaluation, edges: *std.ArrayList([]const EffectSummary.FlowEdge), edge: *EffectSummary.FlowEdge, change: Membership, site: ?Site) !void {
+                if (self.channel != null) {
+                    // An open cut can remove an entry member then add a
+                    // result. In the other order the inserted member is
+                    // itself a candidate, so the input alone is insufficient.
+                    if (change.puts and !change.takes and self.incoming != null) {
+                        var ops: Instructions = .empty;
+                        defer ops.deinit(ev.allocator);
+                        try self.requireConsumed(ev, site, &ops);
+                        try ops.appendSlice(ev.allocator, edge.accesses);
+                        edge.accesses = try ev.snapshots.arena.dupe(effect_instruction.Instruction, ops.items);
+                    }
+                    return;
+                }
+                // Wrap the existing edge, preserving its normal continuation.
+                if (change.puts) try self.route(ev, edges, edge, self.outgoing.?, false, site);
+                if (change.takes) try self.route(ev, edges, edge, self.incoming.?, true, site);
+            }
+
+            // Bind one candidate to the cut using ordinary guarded moves.
+            // Insertion takes the first free register. Extraction is unordered.
+            // A final failing edge covers an empty set of eligible candidates.
+            fn route(self: Population, ev: *const Evaluation, edges: *std.ArrayList([]const EffectSummary.FlowEdge), edge: *EffectSummary.FlowEdge, carrier: ValueWrite, take: bool, location: ?Site) !void {
+                const site = location orelse carrier.operand;
+                const arena = ev.snapshots.arena;
+                const target = if (take) edges.items.len else edge.target;
+                if (take) {
+                    try edges.append(ev.allocator, try arena.dupe(EffectSummary.FlowEdge, &.{edge.*}));
+                    edge.* = .{ .target = edges.items.len, .accesses = try arena.dupe(effect_instruction.Instruction, &.{.{
+                        .operation = .{ .property = booleanCheck(self.retained.region, self.retained.kind) },
+                        .diagnostic = try recordDiagnostic(ev.allocator, ev.sites, site, DiagnosticSite.member_required_step),
+                    }}) };
+                } else edge.target = edges.items.len;
+
+                // Share the occupied prefix between successive vacancy
+                // tests. The emitted guard count is linear in row width.
+                const routes = try arena.alloc(EffectSummary.FlowEdge, if (take) self.slots.len + 1 else self.slots.len * 2 + 1);
+                if (take) try edges.append(ev.allocator, routes);
+                var ops: Instructions = .empty;
+                defer ops.deinit(ev.allocator);
+                for (self.slots, 0..) |slot, i| {
+                    const route_edge = if (take) &routes[i] else vacancy: {
+                        const pair = routes[2 * i ..][0..2];
+                        try edges.append(ev.allocator, pair);
+                        pair[1] = .{
+                            .target = edges.items.len,
+                            .accesses = try arena.dupe(effect_instruction.Instruction, &.{guardInstruction(occupied(slot), true)}),
+                        };
+                        break :vacancy &pair[0];
+                    };
+                    ops.clearRetainingCapacity();
+                    try ops.append(ev.allocator, guardInstruction(occupied(slot), take));
+                    const from = if (take) slot else carrier;
+                    const to = if (take) carrier else slot;
+                    if (take) for (from.layout.?) |leaf| {
+                        if (leaf.property.kind == .reference_origin)
+                            try requireLiveObservation(ev.allocator, .stored(leaf.property.region), site, ev.sites, &ops);
+                    };
+                    try to.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, view(from), .value, site, ev.sites, &ops);
+                    if (!take) try ops.append(ev.allocator, booleanWrite(self.retained, true));
+                    route_edge.* = .{ .target = target, .accesses = try arena.dupe(effect_instruction.Instruction, ops.items) };
+                }
+                // A failed search leaves the carrier in the wrong state.
+                // Keep that path as a violation, including on a back edge.
+                ops.clearRetainingCapacity();
+                if (take) for (self.slots) |slot| try ops.append(ev.allocator, guardInstruction(occupied(slot), false));
+                const failure: u32 = if (take) DiagnosticSite.member_required_step else DiagnosticSite.member_capacity_step;
+                try appendAccessCheck(ev.allocator, ev.sites, &ops, site, failure, .{
+                    .target = occupied(carrier),
+                    .action = .{ .require = take },
+                });
+                routes[routes.len - 1] = .{ .target = target, .accesses = try arena.dupe(effect_instruction.Instruction, ops.items) };
+                if (!take) try edges.append(ev.allocator, routes[routes.len - 1 ..]);
+            }
+
+            // Storage-changing effects cannot invalidate a capture in
+            // the implicit remainder. A cleanup's activation guard must
+            // run before this check, even for an open transfer.
+            fn protect(self: Population, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, site: ?Site) !void {
                 var guard: Instructions = .empty;
                 defer guard.deinit(ev.allocator);
                 try self.requireClosed(ev, site, &guard);
-                // Calls and indirect writes may also change the population.
-                // A direct move (including argument staging) cannot hide
-                // another value. The next use still matches the generation.
                 if (edge.call_transition != null or edge.accesses.len != 0)
                     try clear(ev.allocator, self.domain, &guard);
-                try guard.appendSlice(ev.allocator, edge.accesses);
-                edge.accesses = try ev.snapshots.arena.dupe(effect_instruction.Instruction, guard.items);
+                edge.storage_guard = try ev.snapshots.arena.dupe(effect_instruction.Instruction, guard.items);
             }
         };
 
@@ -6275,6 +6517,7 @@ pub const FunctionEffects = struct {
 
         fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, at_dispatch: bool) !void {
             const graph = self.graph;
+            if (publication.channel != null) return error.UnsupportedVirtual;
             const rule = ResultRule.resolve(graph, contract, signature.output);
             const erased = at_dispatch or rule != null;
             if (erased and domains.len != 0) return error.UnsupportedVirtual;
@@ -6810,6 +7053,11 @@ pub const FunctionEffects = struct {
                     }
                 }
             }
+            return bindObservation(allocator, ports, inputs, 0, inputs.len, ordinal, reference, origins);
+        }
+
+        fn bindObservation(allocator: std.mem.Allocator, ports: []const Property, inputs: anytype, base: usize, count: usize, ordinal: usize, reference: ReferenceOperand, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
+            const formal = inputs[ordinal].property;
             // Bind the snapshot directly. Resolve the referent against the
             // reaching storage versions only if the callee needs them.
             if (reference.originProperty()) |origin| {
@@ -6820,14 +7068,14 @@ pub const FunctionEffects = struct {
                         if (other.property.region != formal.region) continue;
                         if (other.property.kind == .generation) has_place = true;
                         if (formal.kind == .generation and other.property.kind == .generation_snapshot and !other.stored_observation)
-                            selected.snapshot = @intCast(index);
+                            selected.snapshot = @intCast(base + index);
                     }
-                    if (has_place) return bindSelected(allocator, origins, inputs.len, ordinal, selected);
+                    if (has_place) return bindSelected(allocator, origins, count, base + ordinal, selected);
                 }
                 // A pointer field stores an origin and a snapshot. These
                 // two ports belong to the slot, not to the pointee above.
                 if (reference.through) |member|
-                    return bindSelected(allocator, origins, inputs.len, ordinal, .{ .origin = origin, .member = member });
+                    return bindSelected(allocator, origins, count, base + ordinal, .{ .origin = origin, .member = member });
             }
             return referenceCoordinate(ports, reference, formal.kind);
         }

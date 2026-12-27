@@ -66,8 +66,12 @@ in one place. Keep System failures separate from the independent probes.
 Run `array_owner_custody` with CAllocator to reach insertion without
 System, String construction or generic error unwrapping. At `01fa2f31a`
 the first unsupported operation is `trusted_opaque_move_in` in
-`MaybeUninit.rg`. Even an empty array of owners requires the corresponding
-extraction during cleanup analysis.
+`MaybeUninit.rg`. With [open member transfers](../safety_consolidation.md#owner-populations-across-calls)
+the diagnostic moves to `push_assume_capacity` in `DynamicArray.rg`.
+The lifetime dependency has no distinct storage target there. This is
+still a blocked positive. The external two-slot control checks actual
+member transfers separately. Even an empty array of owners requires
+the corresponding extraction during cleanup analysis.
 
 The program grows from capacity one. No destructor may run during growth.
 At scope exit, four calls with weights 1, 5, 25 and 125 must sum to 156.
