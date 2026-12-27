@@ -582,6 +582,24 @@ tries to retire a capture before draining. [444X](../tests/feature_tests/ownersh
 changes the bound during a second insertion. Aborting immediately after
 the invalid operation must preserve the violation.
 
+**Occupancy and observation.** A position with a movable value needs a
+vacancy bit even when the value has no destructor. Use the same demanded
+partition for by-value parameters, private locals and results. An
+unexposed position has value occupancy alone. Taking it cannot retire a
+referent. An exposed position needs storage identity, generation and
+access checks. The member carries the actual observation bundle in both
+cases. Add custody only where the type requires it.
+
+[446](../tests/feature_tests/ownership/446_opaque_population_observations/main.rg)
+uses the same two-field layout as 440 without a destructor. Insert two
+views through helpers and check both extraction orders on native and VM.
+[447X](../tests/feature_tests/ownership/447X_opaque_population_expired_view/main.rg)
+rejects a stale read even after the domain is empty.
+[448X](../tests/feature_tests/ownership/448X_opaque_population_moved_view/main.rg)
+rejects a second move from a spent argument slot.
+[449X](../tests/feature_tests/ownership/449X_opaque_population_live_view/main.rg)
+rejects claiming an empty domain while it still contains a view.
+
 **Frame across ordinary calls.** A public generation write roots the
 identity it can invalidate. These obligations follow the same binding
 and projection as storage identities. A restricted observation identifies
@@ -619,11 +637,12 @@ allocator hooks or per-element metadata are required.
 
 | Operation | Domain before | Domain on normal return |
 | --- | --- | --- |
-| Insert | R | R plus the actual added owner |
-| Extract | R plus one selected owner | R |
-| Extract then insert | R plus one selected owner | R plus the actual replacement |
+| Insert | R | R plus the actual added value |
+| Extract | R plus one selected value | R |
+| Extract then insert | R plus one selected value | R plus the actual replacement |
 
-The two sides have distinct custody ports. An incoming member uses
+The two sides have distinct occupancy and, when needed, custody ports.
+An incoming member uses
 the ordinary input layout so further calls can read the current versions
 of its referents as well as the saved observations. At the closing frame
 bind those reads to the selected member. The first insertion can bind an

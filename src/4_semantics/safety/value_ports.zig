@@ -90,7 +90,7 @@ pub fn ValuePort(comptime Key: type) type {
 
         pub fn privatePosition(self: @This()) bool {
             return self.projections.len != 0 and Property.isLexicalRegion(self.property.region) and
-                (self.property.kind == .generation or self.property.kind == .occupancy);
+                (self.property.kind == .generation or self.property.kind == .value_occupied);
         }
 
         pub fn placeRoot(layout: []const @This(), region: u32) ?@This() {

@@ -1,0 +1,27 @@
+row := import("../../_support/opaque_row")
+
+run := (.owner: $&Allocation, .start: UIntNative) -> () {
+    p :: Int32 = 3
+    first ::= row.View($&p, 3)
+    trusted_opaque_mark_empty(.storage = owner)
+    row.put_view(owner, 0, ~first)
+    row.put_view(owner, 1, ~first)
+    a ::= row.take_view(owner, start).value
+    b ::= row.take_view(owner, 1 - start).value
+    trusted_opaque_mark_empty(.storage = owner)
+    if a.counter& != a.weight { abort }
+    if b.counter& != b.weight { abort }
+}
+
+main := () -> () {
+    ffi ::= ForeignFunctionInterface()
+    heap :: CAllocator = (.ffi = $&ffi)
+    attempt ::= allocate#(.t: row.View)(.self = $&heap, .count = 2)
+    match attempt {
+        ..error _ { abort }
+        ..ok ~owner {
+            run($&owner, 0)
+            run($&owner, 1)
+        }
+    }
+}

@@ -6071,8 +6071,8 @@ test "compositional opaque owner membership survives only a matched linear trans
         .{ "different_domain", closed ++ different, domain },
         .{ "different_anchor", full ++ other_bound ++ take ++ empty ++ destroy ++ same, domain },
         .{ "unknown_population", setup ++ put ++ drain ++ destroy ++ same, domain },
-        .{ "false_empty", full ++ empty ++ drain ++ destroy ++ same, "opaque storage still owns a live value" },
-        .{ "second_take", full ++ selected ++ take ++ twice ++ empty ++ destroy ++ same, "opaque storage has no retained owner to extract" },
+        .{ "false_empty", full ++ empty ++ drain ++ destroy ++ same, "opaque storage still contains a live value" },
+        .{ "second_take", full ++ selected ++ take ++ twice ++ empty ++ destroy ++ same, "opaque storage has no retained value to extract" },
         .{ "spent_selection", full ++ "    selected ::= destination\n" ++ take ++ empty ++ destroy ++ same, "opaque transfer requires an available slot selection" },
         .{ "stale_before_put", setup ++ renew ++ empty ++ put ++ drain ++ destroy ++ same, stale },
         .{ "stale_after_take", full ++ drain ++ renew ++ destroy ++ same, stale },
@@ -8105,6 +8105,38 @@ test "compositional private record moves consume slots and preserve their refere
         _ = try environment.check(.{
             .name = "private_read_after_move",
             .files = &.{.{ .path = "main.rg", .code = prefix ++ take ++ "    status_code = " ++ use ++ "\n}" }},
+            .diagnostic = .{ .message = "cannot read an uninitialized value" },
+        });
+    }
+}
+
+test "compositional private input moves consume the selected subtree independently of layout order" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\View := (.pointer: &Int32, .scalar: Int32)
+        \\read := (.source: &Int32) -> (.value: Int32) { value = source& }
+        \\check := (.input: View) -> (.result: Int32) {
+    ;
+    const suffix =
+        \\}
+        \\main := () -> () {
+        \\    n :: Int32 = 21
+        \\    pair ::= View(&n, 21)
+        \\    if check(pair).result != 42 { abort }
+        \\}
+    ;
+    const field = "\n    left ::= read(~input.pointer)\n";
+    const whole = "\n    other ::= ~input\n    left ::= read(other.pointer)\n";
+    const scalar = "    result = left + input.scalar\n";
+    _ = try environment.check(.{
+        .name = "moved_input_sibling",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ field ++ scalar ++ suffix }},
+    });
+    inline for (.{ field ++ "    result = left + input.pointer&\n", whole ++ scalar }) |body| {
+        _ = try environment.check(.{
+            .name = "moved_input_read",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ body ++ suffix }},
             .diagnostic = .{ .message = "cannot read an uninitialized value" },
         });
     }

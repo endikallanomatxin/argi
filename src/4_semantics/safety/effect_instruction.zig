@@ -474,7 +474,9 @@ pub const Instruction = struct {
         for (instructions) |op| switch (op.operation) {
             .property => |property| switch (property.action) {
                 .require, .authorize, .require_identity, .require_location, .require_available => {},
-                .set, .copy => if (!property.target.kind.isControl()) return false,
+                // Vacating an addressless value never invalidates its referents.
+                .set, .copy => if (!property.target.kind.isControl() and
+                    !(frame == .storage and property.target.kind == .value_occupied)) return false,
                 else => return false,
             },
             .require_entry, .stop => {},

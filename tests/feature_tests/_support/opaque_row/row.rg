@@ -40,3 +40,22 @@ replace_item := (.owner: $&Allocation, .index: UIntNative, .fresh: Item) -> (.pr
     previous = returned(owner, index).value
     forward(owner, index, ~fresh)
 }
+
+-- Same layout and transfer as Item, without a destructor.
+View := (.counter: $&Int32, .weight: Int32)
+
+put_view := (.owner: $&Allocation, .index: UIntNative, .value: View) -> () {
+    raw ::= raw_pointer#(.t: View)(.address = owner&.data.address + index * size_of(.type = View)).raw
+    destination ::= trusted_establish_allocation_slot#(.t: View)(
+        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = ..some(.value = index)
+    ).reference
+    trusted_opaque_move_in#(View, Allocation)(.storage = owner, .destination = destination, .source = ~value)
+}
+
+take_view := (.owner: $&Allocation, .index: UIntNative) -> (.value: View) {
+    raw ::= raw_pointer#(.t: View)(.address = owner&.data.address + index * size_of(.type = View)).raw
+    selected ::= trusted_establish_allocation_slot#(.t: View)(
+        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = ..some(.value = index)
+    ).reference
+    value = trusted_opaque_move_out#(View, Allocation)(.storage = owner, .slot = selected).result
+}

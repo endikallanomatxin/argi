@@ -999,7 +999,12 @@ pub const FunctionEffects = struct {
                 const use = entry.value_ptr;
                 if (node == .move_value) {
                     use.moved = true;
-                    if (target != base and value_shape.isPlainValue(graph, graph.binding(place.binding_use).ty)) {
+                    const ty = graph.binding(place.binding_use).ty;
+                    // A by-value parameter and a local use the same positions.
+                    // Consuming a record vacates its slot, never its referents.
+                    if ((target != base and value_shape.isPlainValue(graph, ty)) or
+                        (value_shape.describe(graph, ty) == .record and value_shape.transport(graph, ty).copiesObservations()))
+                    {
                         const scratch = edge_arena.allocator();
                         var path: std.ArrayList(Projection) = .empty;
                         _ = try peelFields(graph, target, .{ .allocator = scratch, .reverse = &path });
@@ -1155,7 +1160,7 @@ pub const FunctionEffects = struct {
                             const payload_transport = value_shape.transport(graph, ty);
                             if (payload_transport.copiesObservations() or (arm.payload_mode == .move and payload_transport.movesOwner())) {
                                 try locals.put(allocator, binding, @intCast(ports.items.len));
-                                try appendValuePorts(graph, allocator, snapshots.arena, binding, ty, &next_region, &ports, &value_ports, .{ .local = .stable });
+                                try appendValuePorts(graph, allocator, snapshots.arena, binding, ty, &next_region, &ports, &value_ports, .local);
                             } else if (valueFact(graph, ty) == .initialization) {
                                 try locals.put(allocator, binding, @intCast(ports.items.len));
                                 try ports.append(allocator, .{ .region = @intFromEnum(binding), .kind = .local_control });
@@ -1192,7 +1197,7 @@ pub const FunctionEffects = struct {
                         try ports.append(allocator, .{ .region = region, .kind = .reference_origin });
                         if (borrowed_record or addressed_handle) {
                             if (binding.deferred_initialization or binding.initialization == null) return error.UnsupportedBody;
-                            try appendValuePorts(graph, allocator, snapshots.arena, local, binding.ty, &next_region, &ports, &value_ports, .{ .local = .stable });
+                            try appendValuePorts(graph, allocator, snapshots.arena, local, binding.ty, &next_region, &ports, &value_ports, .local);
                         }
                     }
                     continue;
@@ -1202,9 +1207,8 @@ pub const FunctionEffects = struct {
                     if (locals.contains(node.binding_declaration)) continue;
                     const local = node.binding_declaration;
                     try locals.put(allocator, local, @intCast(ports.items.len));
-                    const private_moves = borrowed_record and use.moved and !use.assigned and !use.field_address;
                     const start = value_ports.items.len;
-                    try appendValuePorts(graph, allocator, snapshots.arena, local, binding.ty, &next_region, &ports, &value_ports, .{ .local = if (private_moves) .movable else .stable });
+                    try appendValuePorts(graph, allocator, snapshots.arena, local, binding.ty, &next_region, &ports, &value_ports, .local);
                     // A stored observation is always the value of its port.
                     // A stable address may additionally name a typed place
                     // for operations on its contents, such as child cleanup.
@@ -1924,12 +1928,6 @@ pub const FunctionEffects = struct {
                                 const declaration = graph.node(statement).content;
                                 if (update.binding) |binding|
                                     try commitPlaces(allocator, graph, write_places, binding, update.field orelse &.{}, statement, &sites, &close_borrows);
-                                if (update.kind == .reference and declaration == .binding_declaration) {
-                                    for (value_ports.items) |leaf| {
-                                        if (leaf.binding == declaration.binding_declaration and leaf.property.kind == .value_occupied)
-                                            try close_borrows.append(allocator, booleanWrite(leaf.property, true));
-                                    }
-                                }
                                 // Owner places were opened once at frame entry. A
                                 // result fills the place without reopening its grants.
                                 if (update.kind != .owner and target.kind == .occupancy and Property.isLexicalRegion(target.region) and declaration == .binding_declaration) {
@@ -2416,17 +2414,17 @@ pub const FunctionEffects = struct {
                                     defer reads.deinit(allocator);
                                     const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
                                     const payload = if (slot_transfer) try opaquePayload(graph, function_info, movement.?) else null;
-                                    const owned = if (payload) |ty| !value_shape.isPlainValue(graph, ty) else false;
-                                    const transfer_member = if (owned) require_member: {
-                                        if (movement.?.storage == null or !value_shape.transport(graph, payload.?).movesOwner())
+                                    const tracked = if (payload) |ty| !value_shape.isPlainValue(graph, ty) else false;
+                                    const transfer_member = if (tracked) require_member: {
+                                        if (movement.?.storage == null or !value_shape.transport(graph, payload.?).carriesState())
                                             return error.UnsupportedOpaquePayload;
                                         break :require_member population orelse return error.UnsupportedOpaquePayload;
                                     } else if (empty_domain) population else null;
-                                    const insert_operand = if (owned and movement.?.source == .value)
+                                    const insert_operand = if (tracked and movement.?.source == .value)
                                         try primitiveArgument(graph, formals, arguments, movement.?.source.value)
                                     else
                                         null;
-                                    const payload_result = if (slot_transfer and !owned)
+                                    const payload_result = if (slot_transfer and !tracked)
                                         try plainResult(graph, payload.?, movement.?, write, ports.items)
                                     else
                                         null;
@@ -2547,7 +2545,11 @@ pub const FunctionEffects = struct {
                                     if (transfer_member) |local| {
                                         if (empty_domain) {
                                             try local.exhaust(&evaluate, statement, &reads);
-                                        } else try local.transfer(&evaluate, statement, insert_operand, write, &reads);
+                                        } else {
+                                            try local.transfer(&evaluate, statement, insert_operand, write, &reads);
+                                            if (write) |out| if (out.binding) |binding|
+                                                try commitPlaces(allocator, graph, write_places, binding, out.field orelse &.{}, statement, &sites, &reads);
+                                        }
                                         try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                         row.transitions.items[row.transitions.items.len - 1].member_transfer = .{
                                             .puts = insert_operand != null,
@@ -2593,8 +2595,7 @@ pub const FunctionEffects = struct {
                                     var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer operations.deinit(allocator);
                                     if (update.field) |field| {
-                                        if (findValuePort(value_ports.items, update.binding orelse return error.InvalidInterface, field, .value_occupied)) |occupied|
-                                            try appendAccessCheck(allocator, &sites, &operations, statement, DiagnosticSite.write_occupancy_step, booleanCheck(occupied.property.region, .value_occupied));
+                                        _ = try accessPartition(allocator, graph, &snapshots, update.binding orelse return error.InvalidInterface, field, statement, .write, &sites, &operations);
                                     }
                                     const prefix = update.field orelse &.{};
                                     const operand = graph.node(update.operand).content;
@@ -3090,8 +3091,8 @@ pub const FunctionEffects = struct {
                 try entry_operations.appendSlice(allocator, &startLexicalStorage(property.region, true));
             }
             for (local_places) |place| {
-                if (place.property.kind == .occupancy)
-                    try entry_operations.append(allocator, booleanWrite(place.property, std.mem.indexOfScalar(Graph.GlobalBindingId, input, place.binding) != null));
+                if (place.property.kind == .value_occupied and std.mem.indexOfScalar(Graph.GlobalBindingId, input, place.binding) != null)
+                    try entry_operations.append(allocator, booleanWrite(place.property, true));
             }
             for (input) |binding| {
                 if (locals.get(binding)) |coordinate| {
@@ -3111,11 +3112,11 @@ pub const FunctionEffects = struct {
             if (population) |domain| try domain.frame(&evaluate, &entry_operations, &post);
             for (result_places) |place| {
                 const region = place.property.region;
-                if (place.property.kind == .generation)
+                const exposed = place.property.kind == .generation;
+                try appendAccessCheck(allocator, &sites, &post, null, DiagnosticSite.result_required_step, booleanCheck(region, if (exposed) .occupancy else .value_occupied));
+                if (exposed) {
                     try entry_operations.appendSlice(allocator, &startLexicalStorage(region, true));
-                try entry_operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, false));
-                try appendAccessCheck(allocator, &sites, &post, null, DiagnosticSite.result_required_step, booleanCheck(region, .occupancy));
-                if (place.property.kind == .generation) {
+                    try entry_operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, false));
                     try requireObservationAccess(allocator, .current(region), null, .address, &sites, &post);
                     try post.append(allocator, .{
                         .operation = .{ .end_storage_lifetime = .{ .region = region, .cause = .scope } },
@@ -3677,7 +3678,7 @@ pub const FunctionEffects = struct {
 
         // A contents boundary transports a borrowed value without
         // traversing the references stored inside it.
-        const ReferenceBoundary = union(enum) { input, through: usize, contents, lend, result, local: enum { stable, movable } };
+        const ReferenceBoundary = union(enum) { input, through: usize, contents, lend, result, local };
 
         // A subtree loses its contents and field versions together.
         // References stored inside it do not own their referents.
@@ -3813,8 +3814,13 @@ pub const FunctionEffects = struct {
             transfer: Transfer,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
+            const custody = switch (transfer.carrier) {
+                .value => source.property(&.{}, .value_custody),
+                .token => |token| token,
+                .copy, .storage => null,
+            };
             if (transfer.carrier == .value) {
-                const from = (source.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
+                const from = source.property(&.{}, .value_occupied) orelse return error.InvalidInterface;
                 try operations.append(allocator, .{
                     .operation = .{ .property = .{ .target = from, .action = .{ .require = true } } },
                     .diagnostic = transfer.source,
@@ -3823,16 +3829,17 @@ pub const FunctionEffects = struct {
                 // Fields are initialized within an already vacant envelope.
                 // Its occupancy changes only when construction finishes.
                 if (destination.prefix.len == 0) {
-                    const to = (destination.get(&.{}, .value_occupied) orelse return error.InvalidInterface).property;
-                    try operations.append(allocator, .{
-                        .operation = .{ .property = .{ .target = to, .action = .{ .require = false } } },
-                        .diagnostic = transfer.destination,
-                    });
-                    try operations.append(allocator, booleanWrite(to, true));
+                    if (destination.property(&.{}, .value_occupied)) |to| {
+                        try operations.append(allocator, .{
+                            .operation = .{ .property = .{ .target = to, .action = .{ .require = false } } },
+                            .diagnostic = transfer.destination,
+                        });
+                        try operations.append(allocator, booleanWrite(to, true));
+                    } else if (custody != null) return error.InvalidInterface;
                 }
+                if (custody == null and destination.get(&.{}, .value_custody) != null) return error.InvalidInterface;
             }
-            if (transfer.carrier == .value or transfer.carrier == .token) {
-                const token = if (transfer.carrier == .token) transfer.carrier.token else try source.custody();
+            if (custody) |token| {
                 try operations.append(allocator, .{
                     .operation = .{ .property = .{ .target = try destination.custody(), .source = token, .action = .move_linear } },
                     .diagnostic = transfer.destination,
@@ -3885,6 +3892,20 @@ pub const FunctionEffects = struct {
                     .action = .move_linear,
                 } }, .diagnostic = transfer.destination });
             }
+            if (transfer.carrier == .value and custody == null)
+                try initializeFields(allocator, destination, operations);
+        }
+
+        fn initializeFields(allocator: std.mem.Allocator, target: anytype, writes: *std.ArrayList(effect_instruction.Instruction)) !void {
+            // Occupancy belongs to the destination place, independently
+            // of the active tag, receipt or saved observation.
+            if (target.prefix.len == 0) {
+                for (target.layout) |leaf| {
+                    const path = target.member(leaf) orelse continue;
+                    if (path.len != 0 and leaf.property.kind == .local_control)
+                        try writes.append(allocator, booleanWrite(leaf.property, true));
+                }
+            }
         }
 
         fn renewField(region: u32) effect_instruction.Instruction {
@@ -3916,7 +3937,7 @@ pub const FunctionEffects = struct {
             if (choiceOwner(graph, inputs, snapshots, expression)) |region| return ownerPorts(region)[1];
             const selected = graph.node(expression).content;
             if (selected != .binding_use) return null;
-            return (findValuePort(snapshots.local_places, selected.binding_use, &.{}, .occupancy) orelse return null).property;
+            return (findValuePort(snapshots.local_places, selected.binding_use, &.{}, .value_occupied) orelse return null).property;
         }
 
         fn appendVariantPorts(
@@ -4220,13 +4241,6 @@ pub const FunctionEffects = struct {
                         try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = property, .projections = projections });
                         return false;
                     }
-                    // A movable private field has its own occupancy. Its
-                    // referent can remain live after this slot is consumed.
-                    if (self.side == .local and self.side.local == .movable) {
-                        const occupied: Property = .{ .region = region, .kind = .value_occupied };
-                        try self.ports.append(self.allocator, occupied);
-                        try self.boundary.append(self.allocator, .{ .binding = self.binding, .property = occupied, .projections = projections });
-                    }
                     const observation = referencePorts(region);
                     const referent = referentPorts(region);
                     // A replaceable field stores the observation itself. The
@@ -4435,16 +4449,7 @@ pub const FunctionEffects = struct {
                     try ev.install(target, source, reads, writes);
                 }
 
-                // Occupancy belongs to the destination place, independently
-                // of the active tag, receipt or saved observation.
-                if (target.prefix.len == 0) {
-                    for (target.layout) |leaf| {
-                        const path = target.member(leaf) orelse continue;
-                        const kind = leaf.property.kind;
-                        if (path.len != 0 and (kind == .value_occupied or kind == .local_control))
-                            try writes.append(ev.allocator, booleanWrite(leaf.property, true));
-                    }
-                }
+                try initializeFields(ev.allocator, target, writes);
             }
 
             fn claim(ev: *const Evaluation, target: Property, value: Site, writes: *Instructions) !void {
@@ -4665,8 +4670,13 @@ pub const FunctionEffects = struct {
                             std.mem.reverse(Projection, path.items);
                             if (base == .binding_use) {
                                 if (try accessPartition(ev.allocator, ev.graph, ev.snapshots, base.binding_use, path.items, site, .read, ev.sites, operations)) {
-                                    const coordinate = ev.locals.get(base.binding_use) orelse return error.UnsupportedProjection;
-                                    try readPosition(ev.allocator, ev.ports[coordinate], site, ev.sites, operations);
+                                    // Only a plain aggregate has an additional whole-value
+                                    // initialization bit. The first leaf of a structural
+                                    // value may itself be an observation.
+                                    if (valueFact(ev.graph, ev.graph.binding(base.binding_use).ty) == .initialization) {
+                                        const coordinate = ev.locals.get(base.binding_use) orelse return error.UnsupportedProjection;
+                                        try readPosition(ev.allocator, ev.ports[coordinate], site, ev.sites, operations);
+                                    }
                                     continue;
                                 }
                                 if (plainOccupancy(ev.snapshots.aggregate_ports, base.binding_use, path.items)) |occupied| {
@@ -4839,7 +4849,7 @@ pub const FunctionEffects = struct {
                 if (!selected and shape == .record and shape.record.len != 0) return true;
                 const ordinal = self.base + (self.values.items.len - self.start);
                 const region = Property.lexicalRegion(std.math.cast(u31, ordinal) orelse return error.GraphTooLarge);
-                const property: Property = .{ .region = region, .kind = if (exposed) .generation else .occupancy };
+                const property: Property = .{ .region = region, .kind = if (exposed) .generation else .value_occupied };
                 if (exposed) {
                     try appendStoragePorts(self.allocator, self.ports, region, .lexical);
                     if (self.local) try self.ports.append(self.allocator, .{ .region = region, .kind = .shared });
@@ -4876,10 +4886,10 @@ pub const FunctionEffects = struct {
                 partitioned = true;
                 if (!try pathsMayOverlap(graph, graph.binding(binding).ty, path, place.projections)) continue;
                 covered = true;
-                if (place.property.kind == .occupancy) {
+                if (place.property.kind == .value_occupied) {
                     if (mode == .take) {
                         if (place.relativeTo(path) == null) return error.UnsupportedProjection;
-                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.move_occupancy_step, booleanCheck(place.property.region, .occupancy));
+                        try appendAccessCheck(allocator, sites, operations, site, DiagnosticSite.move_occupancy_step, booleanCheck(place.property.region, .value_occupied));
                         try operations.append(allocator, booleanWrite(place.property, false));
                     } else if (mode == .read or place.relativeTo(path) == null) {
                         try readPosition(allocator, place.property, site, sites, operations);
@@ -5348,32 +5358,18 @@ pub const FunctionEffects = struct {
             const binding = base.binding_use;
             const ty = graph.binding(binding).ty;
             std.mem.reverse(Projection, path.items);
-            var tracked = false;
             if (try accessPartition(allocator, graph, snapshots, binding, path.items, expression, if (take) .take else .read, sites, operations))
                 return;
+            if (take) return error.UnsupportedProjection;
             for (snapshots.aggregate_ports) |leaf| {
                 if (leaf.binding != binding or leaf.projections.len == 0) continue;
-                const kind = leaf.property.kind;
-                if (kind != .value_occupied and kind != .local_control and !take and !leaf.privatePosition()) continue;
+                if (leaf.property.kind != .local_control and !leaf.privatePosition()) continue;
                 if (!try pathsMayOverlap(graph, ty, path.items, leaf.projections)) continue;
-                // An addressable result has one current occupancy per
-                // place. Its public bit is produced only at normal exit.
-                if (kind == .local_control and coveringPlace(snapshots.aggregate_ports, binding, leaf.projections) != null) continue;
-                if (leaf.privatePosition()) {
-                    if (take) return error.UnsupportedProjection;
-                    try readPosition(allocator, leaf.property, expression, sites, operations);
-                    continue;
-                }
-                switch (kind) {
-                    .value_occupied => tracked = true,
-                    .local_control => {},
-                    .generation_snapshot, .reference_origin, .backing_valid => continue,
-                    else => return error.UnsupportedProjection,
-                }
-                try appendAccessCheck(allocator, sites, operations, expression, if (take) DiagnosticSite.move_occupancy_step else DiagnosticSite.read_occupancy_step, booleanCheck(leaf.property.region, kind));
-                if (take) try operations.append(allocator, booleanWrite(leaf.property, false));
+                // A result has one current occupancy per position. Its
+                // public bit is produced only at normal exit.
+                if (leaf.property.kind == .local_control and coveringPlace(snapshots.aggregate_ports, binding, leaf.projections) != null) continue;
+                try readPosition(allocator, leaf.property, expression, sites, operations);
             }
-            if (take and !tracked) return error.UnsupportedProjection;
         }
 
         const Transition = struct {
@@ -5519,7 +5515,7 @@ pub const FunctionEffects = struct {
         fn commitPlaces(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph, places: []const Port, binding: Graph.GlobalBindingId, prefix: []const Projection, site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
             for (places) |place| {
                 if (place.binding != binding or place.relativeTo(prefix) == null) continue;
-                if (place.property.kind == .occupancy) {
+                if (place.property.kind == .value_occupied) {
                     try operations.append(allocator, booleanWrite(place.property, true));
                     continue;
                 }
@@ -5883,7 +5879,7 @@ pub const FunctionEffects = struct {
                 if (registry.opaqueTransfer(primitive)) |move| {
                     if (move.storage == null) return;
                     const ty = try opaquePayload(graph, f, move);
-                    if (!value_shape.transport(graph, ty).movesOwner()) return;
+                    if (!value_shape.transport(graph, ty).carriesState()) return;
                     return self.add(graph, site, ty, .{ .puts = move.source == .value, .takes = move.source != .value });
                 }
                 if (primitive != .none or f.flags.is_deinit) return;
@@ -5906,12 +5902,21 @@ pub const FunctionEffects = struct {
                 var layout: std.ArrayList(OperandPort) = .empty;
                 defer layout.deinit(allocator);
                 const start = ports.items.len;
+                // Every member consumes a position. Only a value with
+                // destruction obligations carries custody alongside it.
+                const kind = writableFact(graph, self.payload);
+                if (kind != .owner) {
+                    const occupied: Property = .{ .region = std.math.cast(u30, next.*) orelse return error.GraphTooLarge, .kind = .value_occupied };
+                    next.* += 1;
+                    try ports.append(allocator, occupied);
+                    try layout.append(allocator, .{ .binding = self.key.?, .property = occupied });
+                }
                 try appendValuePorts(graph, allocator, arena, self.key.?, self.payload, next, ports, &layout, side);
                 for (layout.items) |leaf| switch (leaf.property.kind) {
                     .acquisition_receipt, .execution_receipt, .variant_tag => return error.UnsupportedOpaquePayload,
                     else => {},
                 };
-                return .{ .target = @intCast(start), .kind = .owner, .operand = self.key.?, .layout = try arena.dupe(OperandPort, layout.items) };
+                return .{ .target = @intCast(start), .kind = kind, .operand = self.key.?, .layout = try arena.dupe(OperandPort, layout.items) };
             }
 
             fn allocate(self: PopulationShape, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, paths: std.mem.Allocator, arena: std.mem.Allocator, next: *usize, ports: *std.ArrayList(Property)) !?Population {
@@ -6029,8 +6034,8 @@ pub const FunctionEffects = struct {
                         .target = occupied(added),
                         .action = .{ .require = false },
                     });
-                    if (ev.snapshots.evaluated(operand) == null) return error.UnsupportedOpaquePayload;
-                    try ev.initializeOwner(added, operand, ops);
+                    if (added.kind == .owner and ev.snapshots.evaluated(operand) == null) return error.UnsupportedOpaquePayload;
+                    try ev.assemble(view(added), operand, ops, ops);
                     try ops.append(ev.allocator, booleanWrite(occupied(added), true));
                     return;
                 }
@@ -7315,7 +7320,8 @@ pub const FunctionEffects = struct {
             }
 
             fn moveFrom(self: ValueWrite, allocator: std.mem.Allocator, values: []const Port, source: anytype, carrier: @FieldType(Transfer, "carrier"), site: Site, sites: *Sites, operations: *std.ArrayList(effect_instruction.Instruction)) !void {
-                if (self.kind != .owner or self.field != null) return error.UnsupportedProjection;
+                if (self.field != null or (self.kind != .owner and !(self.kind == .reference and carrier == .value)))
+                    return error.UnsupportedProjection;
                 const move: Transfer = .{
                     .carrier = carrier,
                     .source = try recordDiagnostic(allocator, sites, site, DiagnosticSite.move_occupancy_step),
@@ -7408,7 +7414,7 @@ pub const FunctionEffects = struct {
             // Use one existing path as the stable prefix for that transfer.
             for (values) |port| {
                 if (port.binding != binding or port.relativeTo(path.items) == null) continue;
-                if (port.property.kind != key and !(record and port.property.kind == .occupancy)) continue;
+                if (port.property.kind != key and !(record and port.property.kind == .value_occupied)) continue;
                 if (!record and port.projections.len != path.items.len) continue;
                 return .{
                     .target = try propertyCoordinate(ports, port.property),
