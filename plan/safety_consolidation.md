@@ -86,21 +86,10 @@ A partition, an erased method producing a new view from hidden storage
 and a transfer of an owning member each require additional evidence.
 Do not infer any of them from the occupied borrow.
 
-### Checkpoint against `bcf37b525`
-
-The new controls exercise a path independent of System startup. The
-threaded loop and a local inline variant returned zero. Replacing the
-external mutable borrow with just `restrict_reference` left the loan
-unsupported. This is a missing storage proof, separate from a witnessed
-conflict. Debug LLVM for 491 forwards the pointer and the existing
-reference companion. The occupancy promise adds no runtime interval
-comparison or per-loan data.
-
-The focused run covered 192 internal tests and 59 program cases including
-the seven new fixtures. Separately, the unchanged cross-boundary matrix
-with `--run-positives` ran 30 programs and rejected 41 at the intended
-operation. Fourteen positives and five negatives remained blocked with
-no unexpected outcomes. Do not count those five as verified rejections.
+Replacing the external mutable borrow with just `restrict_reference`
+leaves the loan unsupported. Debug LLVM for 491 forwards the pointer
+and the existing reference companion. The occupancy promise adds no
+runtime interval comparison or per-loan data.
 
 ## Returned selections
 
@@ -166,28 +155,11 @@ Keep the raw control unsupported until it has an actual initialization
 protocol. For a caller-backed subrange require an overlapping lookup to
 fail and waiting on the independent receipt to succeed.
 
-### Checkpoint against `76b2164cc`
-
-* The focused program run passed 24 cases. A cold native run of 479
-  and local variants with `InlineExecutor` and the opposite selection
-  returned zero. Submitting the saved alias again failed with either
-  executor. The loan checks in 152X and 483X currently report the
-  handoff inside the library. Diagnosing the caller as well would need
-  to preserve the original operation.
-* The 332-case internal run exposed an invalid port lookup for raw graph
-  roots and a change to diagnostic attribution. After correction the
-  focused rerun passed 113 of 114, including the raw graph cases.
-  `region_loop` still loses backing evidence. This failure and two
-  earlier rejections at projected storage
-  (`projected_reference_cannot_consume_container` and
-  `erased_hidden_requirement`) reproduced independently at the baseline.
-  The full internal selection was not rerun. Global-address controls
-  79X and 189X still fail before proving their intended contract violation.
-* Selecting a plain field exercises the enclosing grant. A runtime
-  index into a borrowed array still stops in lowering. The
-  [caller slot](examples/worker_owned_result/caller_slot/main.rg)
-  also stops at replacement or cleanup. Neither provides evidence
-  about erasing an arbitrary checked subrange.
+Keep the separate controls for overlapping storage and attribution.
+152X and 483X can diagnose a handoff inside the library. Preserve the
+caller's original operation when presenting that error. A plain field
+can exercise an enclosing grant without establishing the geometry of
+a runtime index or the cleanup obligations of a [caller-owned result](examples/worker_owned_result/caller_slot/main.rg).
 
 ## Ordinary authority before handoff
 
@@ -222,25 +194,21 @@ That contains the bug while leaving the acceptance condition open.
 
 ## Cross-boundary evidence
 
-**The graph is the production checker. The open question is whether one
-evaluated value can keep its identity, dependencies and obligations when
-its original place stops being visible.** Two independently created
-owners can reach a selector without local bindings. A borrowed record
-can also give up one owner while keeping the other. Each retains the
-capture used by its destructor. The public handoff now distinguishes
-refusal, submission and release by destructor. An opaque member still
-needs its full lifecycle checked.
+The graph is the production checker. At `f70752532` an ordinary
+call can still [lose an aliased field update](#one-place-seen-through-two-arguments).
+The [matrix](safety_repros/check.sh) misses this case. On Linux Debug
+with one frontend worker and `--run-positives`, 30 programs executed,
+41 were rejected at the intended use and 19 stopped before the tested
+behavior. The latter include five negatives. Record these as missing evidence.
+The matrix and the [occupied range controls](#occupied-range-loans) are
+separate. Neither measures the general safety of the language.
 
-The Linux Debug [matrix](safety_repros/check.sh) before the receiver
-change in `e85a7b5c1`, with one frontend
-worker and `--run-positives` executed 30 programs and rejected 41 at the
-intended use across 90 controls. Fourteen positives and five negatives
-stopped at unsupported semantics. In particular, 477 executed and 478X
-failed at the aliased destructor. Both combine
-tracked initialization, erased transfer and a loan of a stored reference.
-Custody stays with the sender. In 471X the destruction edge checks for
-an outstanding receipt after composing the destructor. This check
-survives a wrapper and a later abort, and disappears on a moved leaf.
+In particular, 477 executed and 478X failed at the aliased destructor.
+Both combine tracked initialization, erased transfer and a loan of a
+stored reference. Custody stays with the sender. In 471X the destruction
+edge checks for an outstanding receipt after composing the destructor.
+This check survives a wrapper and a later abort and disappears on a
+moved leaf.
 472X rejects the end of the borrowed storage while the witness is still
 held in the outer frame. A later abort cannot erase that violation.
 The shared mode is local to a place. Sharing suspends both ordinary
@@ -255,7 +223,7 @@ the release suite.
 | --- | --- | --- |
 | Can ordinary access be suspended? | 333, 337 and 344 execute. 334X, 346X and 362X reject | Ordinary aliases through a containing reference |
 | Can fields hold independent grants? | 336 and 456 execute. 345X and 457X reject overlapping accesses. 458X and 459X reject ordinary address formation | Partial initialization, overlapping parent borrows and ownership-bearing fields |
-| Can a shared observation cross calls? | 452 delegates a read and 453 repeats it inline. 338X, 339X, 348X and 454X reject stale observations. 455X rejects owner access | Erased dispatch and pending execution loans |
+| Can a shared observation cross calls? | 452 delegates a read and 453 repeats it inline. 338X, 339X, 348X and 454X reject stale observations. 455X rejects owner access | Shared atomic operations under pending loans. Both 340 and 341X stop at a projected access in `shared_fetch_add` before the distinction between full and partial join |
 | Can a contract limit ordinary access? | 353 reads a captured shared receiver. 357X fails after recovery. 460X, 32X and 33X reject undeclared effects | Projected footprints and receiver domains |
 | Can a value cross a call? | `projected_init`, `decision_custody` and its stale control, ownership 425 through 428X | `decision_outcome` passes the Boolean read and stops at the call to `forward_ready_claim` |
 | Can an acquisition cross a loop? | Types 432 and 433X move a grant through an owner and distinguish its saved observation | Several simultaneously retained members from one acquisition site |
@@ -263,25 +231,89 @@ the release suite.
 | Can a contract hide the implementation? | 462 dispatches to two concurrent implementations. 463X and 464X reject expired and undeclared access. Polymorphism 173 relocates an owner | `array_view_two_allocators` needs the result and obligations of erased dispatch |
 | Can authority cross an execution? | Concurrency 465 and 469 recover the matching loan. 466X to 468X, 470X and 471X reject mismatches, premature reads, reuse and unspent disposal. C interop 141X and 143X reject ambient global and unknown native access | 473 to 476X cover public submission and destruction. 01 and 03 join workers. 21X and 115 still stop before reuse and forwarding |
 | Can we summarize a recursive call? | The loop controls above cover bounded sets of live identities | Polymorphism 41 encounters a pending publication |
-| Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. None of the 13 previously blocked programs stops at the network import | Eight stop at the deferred mapped result in GeneralPurposeAllocator. The other five stop in their own bodies. None has reached its acceptance criterion |
+| Can the full System entry reach those operations? | System 131 executes Network acquisition and cleanup independently. The ordinary collection probes can reach allocator code | Eight stop at GeneralPurposeAllocator. Diagnose startup separately from growth, stale views and member transfer |
 
-An independent Debug spot check of `deea3b83a` passed 20 of 52 fixture
-directories (20 of 53 Zig tests, including a wrapper check). Eight of 26
-positive and twelve of 26 negative directories passed. The sample took
-two of each polarity per category, ordered by ascending SHA-256 of
-`argi-0.5/` followed by the repository-relative fixture directory without
-a trailing slash. Categories were basics, types, ownership, collections,
-concurrency, contracts, polymorphism, execution, c_interop, system, text,
-functions and control_flow. This is a breadth check, not an estimate of
-overall pass rate. Inspect failures by first cause and distinguish a
-diagnostic mismatch from an accepted negative.
+### One place seen through two arguments
+
+The [execution control](../src/execution/tests.zig) named
+`bytecode safety preserves observations through returned reference aliases`
+exposes a false acceptance before bytecode generation. This reduced form
+also emits an object with the ordinary CLI at `f70752532`.
+
+```rg
+Resource := (.value: Int32)
+Holder := (.item: Resource)
+implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})
+
+observe := (.self: $&Holder, .other: &Resource) -> (.result: Int32) {
+    deinit(.self = $&self&.item)
+    result = other&.value
+}
+
+main := () -> (.status_code: Int32) {
+    holder :: Holder = (.item = (.value = 17))
+    status_code = observe(.self = $&holder, .other = &holder.item)
+}
+```
+
+With `argi build --frontend-jobs 1 --no-cache --just-emit-obj <object> <module>`,
+the original test's invalid cases 1, 3 and 7 also emit objects. Cases
+5 and 9 stop at unsupported lowering. Inlining the two operations with
+a saved `&holder.item` rejects the read. So does deriving the reference
+from `self` inside the helper. Reading first, or passing a live sibling,
+must remain valid. No opaque memory, thread or library promise is involved.
+
+In the reduced publication the update to `self&.item` empties
+`value_custody` and refreshes `value_generation`. The read compares
+`other`'s entry generation with its snapshot and requires entry occupancy.
+No check relates those inputs to the intervening field update. Binding
+the two actuals cannot recover that missing condition.
+[`followsStorageAlias`](../src/4_semantics/safety/effect_instruction.zig)
+exempts the value properties, even though a field encountered through
+a dereference can name caller storage.
+
+Require [one current state per place](sparse_effect_graph.md#one-current-state-per-place).
+Preserve the conditional dependence of a read on an earlier update to
+a potentially identical projected place. A by-value copy and a saved
+generation remain private. Overlap can exclude a loan without identifying
+the contents of a parent with those of a child. Verify that distinction
+with a sibling, a copied observation, a call returning the observation,
+a delayed use, cleanup and a failure before divergence. Never recover
+the missing proof by assuming different parameters are disjoint.
 
 ### What to change next
 
-**Audit at `e85a7b5c1`.** At `9dd16b2da` the public provider controls
-did not reach handoff. The current offer binds the worker, packet and
-execution identity. A suspended grant remembers its predecessor and its
-release condition. Refusal, copy completion and synchronization no longer
+Two further [architecture gates](0.5.md#architecture-gates) are triggered
+at `f70752532`.
+
+* **Intermediate histories.** [Repeated calls](../docs/compiler-performance.md#safety-work-before-publication)
+  give 256 normal exits before projection and one afterwards. Even
+  wrapping the fallible update preserves the expansion. At a join retain
+  roots needed by the continuation, including earlier violations, prefix
+  accesses, possible aliases, saved versions, captures, cleanup and
+  unsettled receipts. Prove discharge before dropping a duty. Preserve
+  correlations among the remaining roots. Demonstrate that increasing
+  the number of unobservable choices stops multiplying alternatives
+  *inside* the flow. A surviving view of an earlier backing must still
+  distinguish growth from refusal.
+* **Provider dependence.** In [`array_view_live`](safety_repros/array_view_live/main.rg),
+  before constructing the array, add `other_heap :: CAllocator = (.ffi = $&ffi)`
+  and `other ::= Virtual#(Allocator)($&other_heap)`. Never use `other`.
+  The original call now stops in `Allocator.rg` at erased dispatch.
+  Just declaring the second heap, copying the handle or constructing a
+  handle on the original heap succeeds. The two concrete type IDs differ
+  even with the same method ID. [`uniqueDescriptor`](../src/4_semantics/safety/function_effects.zig)
+  declines specialization and `erasedInterface` cannot express the
+  guarded owner result. Check the result role, dependencies and release
+  per outcome at construction. Require the same client proof across
+  provider sets. Comparing type IDs differently would still leave two
+  independently implemented providers unresolved.
+
+### Shared mechanisms and remaining limits
+
+The current offer binds the worker, packet and execution identity.
+A suspended grant remembers its predecessor and its release condition.
+Refusal, copy completion and synchronization no longer
 need parallel pending coordinates. Receipt disposal still owes completion.
 An isolated address outside a checked handoff still needs its own proof.
 
@@ -296,11 +328,11 @@ is lent. This distinction matters at all three boundaries.
 
 | Boundary | Demonstrated | First semantic limit |
 | --- | --- | --- |
-| Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. Expiring either capture or reading a destroyed child through a returned reference fails | Staged writes restrict which effects may run between selection and commit. A retargeting or retiring RHS needs a saved selection and revalidation |
+| Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. A direct read after destruction is rejected | [A second parameter can still read that child](#one-place-seen-through-two-arguments). Staged writes restrict which effects may run between selection and commit. A retargeting or retiring RHS needs a saved selection and revalidation |
 | Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. Hidden owners and their captures have no residual carrier |
 | Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` stops at insertion in MaybeUninit. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
 | Virtual | Different providers prove an exact transfer under `no_access()`. A known method now reads the saved receiver even through a forwarded handle | `uniqueDescriptor` depends on the set of implementations. `erasedInterface` excludes guarded outcomes, ownership creation, general completion and named receiver domains. A single descriptor exercises a weaker case |
-| Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. Copying bytes or finding a type witness cannot establish either |
+| Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. 433 stops at the missing verified handoff. Copying bytes or finding a type witness cannot establish either |
 | Cycles | One circulating owner can stabilize. Repeated pure lifetime bounds retain distinct origin and version pairs. A failed transfer keeps earlier checks even on divergence | Distinct retained resources, growing guards or independent selection events can keep adding terms. Recursive inference rejects a pending publication |
 
 **What changed structurally.** See the [projection laws](sparse_effect_graph.md#projection-laws-and-refutation-cases).
@@ -383,51 +415,13 @@ client's field order, provider name or index algorithm. Require
 [closure](sparse_effect_graph.md#cyclic-boundaries-with-dynamic-storage)
 before generalizing to unbounded populations or recursion.
 
-**Cost and predictability.** Lines before the first Zig test are a rough
-measure of change, including comments. They do not measure execution cost.
-
-| Production source | `9dd16b2da` | `1387dbe80` | `d6b0a93d5` | `e85a7b5c1` |
-| --- | ---: | ---: | ---: | ---: |
-| function_effects.zig | 6,780 | 7,114 | 7,239 | 7,019 |
-| effect_summary.zig | 5,164 | 5,491 | 5,504 | 5,825 |
-| value_ports.zig | 0 | 0 | 0 | 234 |
-| Seven modules | 13,689 | 14,415 | 14,561 | 14,934 |
-
-The total also includes effect_instruction, value_shape, structured_flow
-and compositional_checker. Since the previous audit the lowering lost
-220 lines but the group gained 373, or 268 excluding blanks and full-line
-comments. `compileFlow` alone spans 2,727 lines. Syntax reconstruction
-has decreased. The cost of reaching a value has moved into path resolution
-and graph evaluation. Moving another switch into a new module does not
-count as eliminating it.
-
-On Linux Debug, one frontend worker, warm module snapshots and object
-emission, median GlobalSafety over three builds of the two-owner probes
-was 13.8 ms ordinary, 17.4 ms known receiver, 21.0 ms erased, 17.7 ms
-bounded loop and 35.6 ms refusal. Peak whole-process RSS was below
-112 MiB. Repeating the three builds at `e85a7b5c1` gave 12.0, 14.7,
-18.5, 15.4 and 32.0 ms respectively. The first run of each program
-could repopulate snapshots. Peak process RSS was 130 MiB or less.
-These local probes detect gross changes only. Compare like
-outcomes. Neither earlier rejection nor fewer published alternatives
-demonstrates cheaper inference.
-
-The same Debug build configuration on one, four, sixteen and thirty-two
-unrolled permutations of three reference fields gave 3.6, 3.9, 6.7 and
-10.7 ms in GlobalSafety with staged graph writes. A discarded design
-gave every assignment a separate temporary layout and took 3.7, 7.1,
-27.6 and 83.1 ms. These are individual runs. The relevant distinction
-is whether more assignments increase the number of ports carried through
-every edge. Stage old roots only within one write. Reserve a saved layout
-for values that actually survive another effect.
-
-For the next architecture checkpoint measure producer evaluations and
-path lookups per value, live ports, provisional and retained nodes and
-checks, incoming alternatives before reduction and revisits per cycle.
-Separate scratch and publication bytes. The closure can still pair
-alternatives before factoring them. In particular, a single published
-root does not bound intermediate products. Prefer removing a second walk
-to indexing it. Measure the same programs before optimizing the graph.
+Use the [structural inventory](resource_authority.md#what-should-disappear)
+for deletion criteria. In the [flow solver](../src/4_semantics/safety/effect_summary.zig)
+compare the number of visits, alternatives, terms copied, peak live
+bytes and obligations before and after projection. Entry substitution
+and local rewrites can be efficient while `importPrefix` still copies a
+growing prefix and `closeFlow` keeps the block histories. Distinguish
+a cheaper splice from a smaller set of states that require splicing.
 
 ### What is already established
 
@@ -1021,6 +1015,14 @@ snapshot and availability against direct selection. A common outer
 restriction applies after joining the two bounded views. This removed
 the mutable parent observation ports on acquired regions.
 
+At `f70752532`, replace `get_reference` with `get` and `saved&` with
+`saved` in [`array_view_live`](safety_repros/array_view_live/main.rg).
+The direct copy stops at `UnsupportedInheritedAccess`. The [reference
+path](../core/lists/dynamic_array_views.rg) establishes occupancy, while
+[the direct copy](../core/lists/DynamicArray.rg) reads a raw selection.
+Have the representation owner establish occupancy once for either kind
+of read. Keep a bare slot or a lifetime restriction insufficient.
+
 The `array_view_live` and `array_view_stale` programs exercise the success
 payload of `get_reference` without System. The frontend test also reuses
 a position after pop with spare capacity and compares successful and failed
@@ -1224,25 +1226,24 @@ The [matrix](safety_repros/README.md) reports unsupported cases separately
 and exits 2 while any remain. Compare its results with the following
 release controls before crediting wider coverage.
 
-At `0b9287a1b` the targeted Debug run passed 303 internal tests covering
-composition, structured flow, grants, copy policy and storage layout.
-The separate entry and evaluation selection passed 52 of 62 with the
-same ten failures as at `1f8c43043`. Four of those require interactive
-session state. The focused set of 19 program tests covering execution,
-Virtual transfers and the two new ownership controls still failed
-execution 49X and polymorphism 176X. The sets overlap. Do not combine
-their counts or treat them as a full suite run.
+The [internal runner](../src/internal_tests.zig) still imports the retired checker. A failure there
+can abort the run before many current graph tests. At `f70752532`
+`relocate primitive preserves owned root identity` panics in that
+checker's `checkRelocation` adapter. Its `load` only handles authority
+and occupancy. Port the identity, vacancy and alias assertions to the
+production entry or an independent oracle. Keep CI failures in [the
+active path](#one-place-seen-through-two-arguments) visible separately.
+An unsupported session, foreign contract or projection is not a verified
+negative, even if execution never starts.
 
-* Collections 183 and 184X both stop at the System import. Run the
-  borrowed loop independently and preserve the ordinary System cases.
-* Execution 66X checks the exact second destruction before VM execution.
-  Execution 49X stops at the tracer borrow before it can test an abort.
-  Closed evaluation also leaves persistent revisions, module borrows
-  and some result projections unresolved.
-* Polymorphism 176X rejects the intended read of the moved field but
-  reports an uninitialized value. Preserve the diagnostic requirement
-  that distinguishes a move. Keep the union relocation test blocked
-  in reports until it reaches the layout check.
+Check entry selection independently of persistent submissions. The
+[session control](../src/execution/compilation_session.zig) named
+`unit selection retains dormant bodies and checks them when selected later`
+expects rejection of a newly selected function returning a local reference.
+The Linux internal run at `f70752532` accepted the preparation. Compare
+the explicitly requested roots with the roots validated by
+`analyzeProgram` when `main` is also present. The failure concerns
+preparation. It does not show that the result was executed.
 
 Record failing test names and first diagnostics, including newly unmasked
 failures. Never treat a stable failure count as equivalence. Widen to the

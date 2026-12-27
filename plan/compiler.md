@@ -302,9 +302,10 @@ should disappear before execution. If a conditional runtime action still
 needs a target, account for the field, dispatch or code duplication that
 implements it. Avoid a hidden per-element cost for a compile-time proof.
 
-Use the [previous measurements](safety_consolidation.md#what-to-change-next)
-as historical context. Establish baselines for a repeated wrapper, a
-normal System entry, a collection, a task and the larger CAD workload
+Use the [repeated call measurements](../docs/compiler-performance.md#safety-work-before-publication)
+to compare normal exits before projection with the final publication.
+Track the same counts for client code with an additional unused provider.
+Establish baselines for a normal System entry and the larger CAD workload
 before setting numeric regression budgets. Isolate time in Safety from
 frontend, backends and linking. Do not compare a rejection with a full
 build as a speedup.

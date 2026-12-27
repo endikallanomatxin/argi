@@ -989,22 +989,54 @@ diagnostic. It cannot certify safety.
 
 ### What should disappear
 
-The pre-test prefixes of `function_effects`, `effect_summary`,
-`effect_instruction`, `value_shape`, `value_ports`, `structured_flow` and
-`compositional_checker` together span 13,689 lines at `9dd16b2da`,
-14,415 at `1387dbe80` and 14,904 at `de7643ea0`. This counts lines
-before the first top-level `test` in each existing file. It measures
-surface area, not correctness or speed. The shared ordered stream and
-saved field loads remove real duplication. The following mechanisms
-still need an exit criterion.
+Measure the surface that carries the proof independently of retired
+implementations. Count lines before the first top-level `test` in
+each file. This includes comments and some test helpers.
 
-| Current mechanism | Replace when |
+| Module in [safety](../src/4_semantics/safety/) | `9dd16b2da` | `1387dbe80` | `de7643ea0` | `f70752532` |
+| --- | ---: | ---: | ---: | ---: |
+| `function_effects` | 6,780 | 7,114 | 7,019 | 7,079 |
+| `effect_summary` | 5,164 | 5,491 | 5,789 | 6,004 |
+| `effect_instruction`, `value_shape`, `value_ports`, `structured_flow`, `compositional_checker` | 1,745 | 1,810 | 2,096 | 2,127 |
+| Total | 13,689 | 14,415 | 14,904 | 15,210 |
+
+Two files contain 86% of this surface. Count the number of rules
+that must change together for one new operation. In particular,
+`compileFlow` determines both the demanded interface and the effects
+of its consumers. The [aliased field](safety_consolidation.md#one-place-seen-through-two-arguments)
+illustrates the danger of deciding alias behavior from the kind of
+port allocated at either end. Require one version relation for current
+contents and a separate frozen observation. Moving either decision into
+a helper does not remove a rule.
+
+| Current mechanism | Replace when || Current mechanism | Replace when |
 | --- | --- |
 | [Operand and origin recovery](../src/4_semantics/safety/function_effects.zig), including sentinel matching in `acquisitionGuard` and initializer inspection in `workerTarget` | The authenticated producer returns a guarded value carrying its outcome or callable identity. A copied, reassigned or forwarded value needs no syntax lookup |
-| `uniqueDescriptor` and per-caller candidate scans as proof | Every construction proves conformance and an erased call consumes the same contract with one provider or many. Code generation can still devirtualize |
+| [Descriptor inventory](safety_consolidation.md#what-to-change-next) in `uniqueDescriptor` and per-caller candidate scans as proof | Every construction proves conformance and an erased call consumes the same contract with one provider or many. Code generation can still devirtualize |
 | Consumption by searching for copies of a selection | Copies use the same obligation identity. Reselection still needs a domain premise |
 | Path-counting to reconstruct transfer coverage, pairing alternatives and looking for repeated effects | Each primitive conserves its routes, composition and projection preserve them under aliases, and cyclic claims pass the independent inclusion check |
 | Private runtime knowledge of library layouts | The backend receives the checked destination, physical geometry and conditional cleanup action. Preserve [flags and companions](sparse_effect_graph.md#execution-metadata-inventory) wherever their runtime consumers still need them |
+
+At `f70752532`, 15 of 40 modules in `src/4_semantics/safety` are reachable
+from the [internal tests](../src/internal_tests.zig) but outside the
+static import closure of `main.zig` and both benchmarks. This estimate
+follows literal relative Zig imports outside top-level tests for the
+three non-test roots. The 15 files total 37,136 lines. The retired
+[checker](../src/4_semantics/safety/checker.zig) and
+[summary inference](../src/4_semantics/safety/summary_infer.zig) account
+for 31,503 of those lines including 277 Zig tests. Classify each
+assertion by guarantee. Move behavioral controls to the production
+frontend, preserve independent concrete oracles and retire tests of
+obsolete representations with their implementations. A retired analysis
+that calls the production reducer cannot independently validate it.
+
+Review proof reuse separately. [Bytecode lowering](../src/5_codegen/bytecode/lower.zig)
+still imports the old proof batch via its cache interface. Replace
+that dependency with validated publication identities or keep reuse
+disabled where they are missing. Trace contract paths, annotations,
+physical cleanup and cache invalidation before deleting shared facts.
+An import graph measures coupling. It cannot measure generated code,
+runtime overhead or how many lines can be deleted safely.
 
 Keep the present checks until each replacement has that justification.
 A new constructor should describe its structural inputs and selected

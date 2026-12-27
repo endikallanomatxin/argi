@@ -1698,3 +1698,67 @@ obligation and deferred failure formerly received distinct IDs on different
 paths. Interning those sites before closure allowed equivalent effects to
 merge. This comparison covers a scalar array with CAllocator. It gives no
 general bound for owning payloads, different providers or recursion.
+
+## Safety work before publication
+
+At `f70752532` compare the [occupied range loan](../tests/feature_tests/concurrency/491_occupied_range_loan_growth/main.rg)
+with the same successful sequence written in straight-line code. One step
+appends, selects an element, forwards it through a virtual method, lends
+it to a worker, waits and checks the value through two observations.
+Keep the initial capacity at one. Use the same support module in every
+case. Outside the fixture tree copy the sources of
+[`returned_selection`](../tests/feature_tests/_support/returned_selection/)
+to a sibling module and adjust the import. For the straight-line variant
+replace the entire `while` statement with N copies of its body, including
+the increment. Keep the enclosing match and its cleanup outside the copies.
+
+Build once with `zig build build-frontend-benchmark -Doptimize=ReleaseSafe -j1`.
+Run `zig-out/bin/frontend-benchmark <directory> --effect-dags 1` from the
+repository root. These are medians of five fresh processes on Linux x86-64
+with Zig 0.16.0 and one frontend worker. The time covers Safety alone.
+The memory columns report cumulative bytes requested and peak simultaneously
+live bytes from the [Safety allocator](../src/frontend_benchmark.zig)
+in decimal MB. Process RSS, code generation and execution are outside
+the measurement.
+
+| Source | Safety ms | Requested MB | Peak live MB | Normal exits of main before projection | Max alternatives at one block | Terms copied during main flow |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Loop, bound 8 | 52.05 | 49.41 | 1.41 | 4 | 18 | 29,013 |
+| One step | 46.15 | 44.40 | 1.37 | 2 | 6 | 11,968 |
+| Two steps | 55.86 | 52.25 | 1.59 | 4 | 12 | 38,209 |
+| Four steps | 109.45 | 108.60 | 5.61 | 16 | 48 | 247,729 |
+| Eight steps | 1,512.54 | 1,582.14 | 101.69 | 256 | 768 | 6,332,593 |
+
+Across these rows the checker retained 285,468 bytes. The 79 publications
+had 110 alternatives, 2,195 nodes and 819 checks in total. Published
+`main` had one alternative, two nodes and zero checks. Changing the loop
+bound to 1 or 10,000 gave the same publication counts and 52.07 or 52.33 ms.
+One attempt at sixteen straight-line steps hit a 25 s timeout. These
+observations establish a cost problem for this family of programs. They
+give neither a general complexity bound nor a proof of loop convergence.
+
+The last three columns require a separate diagnostic build. In a temporary
+Debug copy, count normal results of [`closeFlow`](../src/4_semantics/safety/effect_summary.zig)
+before `projectBoundary`, the maximum length of the visited block's
+`effects` list and the sum of `copied_count` in `Builder.copyTerms`
+during that invocation for `main`. Check that the publication counts
+agree with the uninstrumented build. Terms include copies of prefixes.
+They count physical incorporation, including repetitions of the same
+term, independently of reductions triggered by changed operands.
+
+Three controls isolate the growth. Eight pushes alone still yielded
+256 normal exits. Replacing submission and wait with `s.write(target)`
+also gave 256, as did wrapping the fallible push and its match in a
+helper. Reserving capacity eight at construction left the counts unchanged.
+Using `push_assume_capacity#(Int32)($&owner, .value = 1)` instead of the
+push and match with that capacity gave one exit and 95,220 copied terms.
+This control isolates the cost of preserving possible backing changes.
+The two operations have different preconditions and failure behavior.
+
+At the end of the push-only case, comparing copies of the 256 roots
+with `sameEffect` after masking only `acquisition_origin` outputs found
+all equivalent. In the full case even masking both that and
+`reference_origin` left 254 of the other 255 different from the first.
+No masked effect was used for checking. A sound reduction must establish
+which observations, correlations and duties can still be distinguished
+at each continuation. See the [acceptance criteria](../plan/safety_consolidation.md#what-to-change-next).

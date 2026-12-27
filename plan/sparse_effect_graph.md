@@ -338,10 +338,12 @@ pass the [integration cases](safety_consolidation.md).
 
 ### One current state per place
 
-Design target. At each program point, all accesses selecting the same
-place must see the same current occupancy, generation and responsibility
-for its contents. A selection can be conditional. Keep its guard linked
-to those properties. Distinct formal names alone prove no separation.
+The [two-argument counterexample](safety_consolidation.md#one-place-seen-through-two-arguments)
+violates this requirement across a call. At each program point, all
+accesses selecting the same place must see the same current occupancy,
+generation and responsibility for its contents. A selection can be
+conditional. Keep its guard linked to those properties. Distinct formal
+names alone prove no separation.
 
 A by-value parameter has a private slot. Its contents can include an
 observation of caller storage. Replacing the slot and writing through
