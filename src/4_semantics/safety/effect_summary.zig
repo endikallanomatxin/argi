@@ -59,6 +59,9 @@ pub const EffectSummary = struct {
         absent_observation,
         absent_receipt,
         select: struct { read: u32, write: u32, value: Id, fallback: Id, relation: StorageRelation = .identity, control: bool = false },
+        /// Existential choice shared by private roots of one open frame.
+        /// Its key names a tuple, never an input or a storage coordinate.
+        choice: struct { key: u32, parts: [2]Id },
 
         fn identityName(node: *Node) ?*u32 {
             return switch (node.*) {
@@ -76,6 +79,7 @@ pub const EffectSummary = struct {
                 .suspended => |selection| .{ selection.parts[0], selection.parts[1] },
                 .borrowed => |loan| .{ loan.parts[0], loan.parts[1] },
                 .restricted, .projected => |pair| .{ pair[0], pair[1] },
+                .choice => |pair| .{ pair.parts[0], pair.parts[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
             };
@@ -95,6 +99,7 @@ pub const EffectSummary = struct {
                 .suspended => |*selection| &selection.parts[operand],
                 .borrowed => |*loan| &loan.parts[operand],
                 .restricted, .projected => |*pair| &pair[operand],
+                .choice => |*pair| &pair.parts[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
             };
@@ -571,8 +576,15 @@ pub const EffectSummary = struct {
             });
         }
 
+        fn rejectChoiceOperand(self: *const Builder, check: Check) !void {
+            const nodes = self.effect.nodes.items;
+            if (nodes[@intFromEnum(check.operand)] == .choice) return error.InvalidInterface;
+            if (check.other) |id| if (nodes[@intFromEnum(id)] == .choice) return error.InvalidInterface;
+        }
+
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, incoming: Check) !bool {
+            if (self.effect.has_choices) try self.rejectChoiceOperand(incoming);
             if (incoming.use.suspension() != null) {
                 try self.appendCheck(allocator, .{ .operand = self.followKnownDecision(incoming.operand), .origin = null, .expected = true, .use = incoming.use });
                 self.returns_grants = true;
@@ -1036,6 +1048,7 @@ pub const EffectSummary = struct {
             const index = std.math.cast(u32, self.effect.nodes.items.len) orelse return error.GraphTooLarge;
             if (index >= std.math.maxInt(u32) / 2) return error.GraphTooLarge;
             try self.effect.nodes.append(allocator, node);
+            if (node == .choice) self.effect.has_choices = true;
             const previous_len = self.uses.items.len;
             try self.uses.resize(allocator, self.effect.nodes.items.len);
             @memset(self.uses.items[previous_len..], .{});
@@ -1239,7 +1252,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .choice => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1485,7 +1498,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return error.InvalidProperty,
+                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .choice => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1680,6 +1693,19 @@ pub const EffectSummary = struct {
             }
             try self.trimDeadSuffix(allocator);
             if (self.unreferenced != .no) try self.compact(allocator);
+            if (self.effect.has_choices) {
+                // A missed demand is an internal error. Private sums may
+                // only be forwarded or dropped, never inspected as data.
+                const nodes = self.effect.nodes.items;
+                for (self.effect.checks.items) |check| try self.rejectChoiceOperand(check);
+                self.effect.has_choices = false;
+                for (nodes) |term| {
+                    if (term == .choice) self.effect.has_choices = true;
+                    for (term.operands()) |part| if (part) |id| {
+                        if (nodes[@intFromEnum(id)] == .choice) return error.InvalidInterface;
+                    };
+                }
+            }
             return self.effect.seal(allocator);
         }
 
@@ -1879,6 +1905,7 @@ pub const EffectSummary = struct {
     identity: bool = false,
     checks_only: bool = false,
     boolean_interface: bool = true,
+    has_choices: bool = false,
 
     fn initWithInterface(allocator: std.mem.Allocator, ports: []const Property, prefix: ?*const EffectSummary) !EffectSummary {
         if (prefix) |prior| {
@@ -2793,6 +2820,7 @@ pub const EffectSummary = struct {
                     const missing: Node = switch (self.ports[from].kind) {
                         .reference_origin, .generation_snapshot => .absent_observation,
                         .acquisition_origin => .absent_receipt,
+                        .local_control, .variant_tag => .{ .constant = false },
                         else => return error.InvalidInterface,
                     };
                     try builder.appendOutput(allocator, try builder.intern(allocator, missing));
@@ -3088,7 +3116,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt => false,
+            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt, .choice => false,
         };
     }
 
@@ -3892,6 +3920,15 @@ pub const EffectSummary = struct {
     pub const Closure = struct {
         effects: std.ArrayList(EffectSummary) = .empty,
 
+        // A singleton graph can still represent several outcomes.
+        fn hasAlternatives(self: *const Closure) bool {
+            return switch (self.effects.items.len) {
+                0 => false,
+                1 => self.effects.items[0].has_choices,
+                else => true,
+            };
+        }
+
         /// A call to a function with no outcomes still evaluates its
         /// arguments. Keep one terminal edge for that invocation. Ordinary
         /// unions can use the empty set to represent the same relation.
@@ -4080,7 +4117,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .ambient, .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .lifetime_root, .interior, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .fresh, .fresh_receipt, .fresh_custody => false,
+                .lifetime_root, .interior, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .choice, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -4124,6 +4161,8 @@ pub const EffectSummary = struct {
 
         fn lastDecision(effect: *const EffectSummary) ?usize {
             if (!effect.has_normal_exit) return null;
+            // Do not nest a private sum under an entry predicate.
+            if (effect.has_choices) return null;
             var end = effect.checks.items.len;
             while (end != 0) {
                 end -= 1;
@@ -4419,6 +4458,7 @@ pub const EffectSummary = struct {
                 if (maybe_producer) |producer| try pending.append(allocator, producer);
             }
             switch (node) {
+                .choice => return error.InvalidInterface,
                 .input => |port| try visitor.visit(port, .entry_value),
                 .storage_identity => |port| try visitor.visit(port, .storage_identity),
                 .select => |select| {
@@ -4436,6 +4476,7 @@ pub const EffectSummary = struct {
         const tag = std.meta.activeTag(node);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, tag);
+        if (node == .choice) std.hash.autoHash(&hash, node.choice.key);
         if (node == .borrowed) std.hash.autoHash(&hash, node.borrowed.writable);
         if (node == .suspended) {
             std.hash.autoHash(&hash, node.suspended.until);
@@ -4449,7 +4490,7 @@ pub const EffectSummary = struct {
             // The exact comparison checks the identity relation.
             .fresh_receipt => |receipt| std.hash.autoHash(&hash, receipt.worker),
             .fresh, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
-            .dependent, .restricted, .borrowed, .projected, .suspended => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
+            .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -4485,6 +4526,10 @@ pub const EffectSummary = struct {
     }
 
     fn hashRoots(self: *const EffectSummary, allocator: std.mem.Allocator) !u64 {
+        return self.hashBoundary(allocator, self.outputs.items.len);
+    }
+
+    fn hashBoundary(self: *const EffectSummary, allocator: std.mem.Allocator, visible: usize) !u64 {
         var inline_hashes: [64]u64 = undefined;
         const count = self.nodes.items.len;
         const hashes = if (count <= inline_hashes.len) inline_hashes[0..count] else try allocator.alloc(u64, count);
@@ -4496,8 +4541,15 @@ pub const EffectSummary = struct {
         for (self.checks.items) |check| hashCheck(&hash, check, hashes);
         std.hash.autoHash(&hash, self.has_normal_exit);
         std.hash.autoHash(&hash, self.outputs.items.len);
-        for (self.outputs.items) |output|
+        for (self.outputs.items, 0..) |output, i| {
+            // Pair paths that already share the same private choices.
+            // Ignore only leaves which could form a new tuple.
+            if (i >= visible) switch (self.nodes.items[@intFromEnum(output)]) {
+                .constant, .vacant_custody, .fresh_custody => continue,
+                else => {},
+            };
             std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
+        }
         return hash.final();
     }
 
@@ -4774,8 +4826,9 @@ pub const EffectSummary = struct {
         position: usize = 0,
 
         fn touch(self: Continuation, region: u32) void {
-            if (self.index.get(.{ .region = region, .kind = .reference_origin })) |i| self.last[i] = self.position;
-            if (self.index.get(.{ .region = region, .kind = .acquisition_origin })) |i| self.last[i] = self.position;
+            inline for (.{ .reference_origin, .acquisition_origin, .local_control, .variant_tag, .occupancy, .value_occupied, .custody, .value_custody }) |kind| {
+                if (self.index.get(.{ .region = region, .kind = kind })) |i| self.last[i] = self.position;
+            }
         }
 
         fn member(self: Continuation, first: ?*const Member) void {
@@ -4784,7 +4837,7 @@ pub const EffectSummary = struct {
                 // A late selection can read any matching slot in the
                 // structural layout. A named input is already public.
                 for (path.values) |leaf| {
-                    if (leaf.property.kind != .reference_origin or leaf.projections.len < path.path.len) continue;
+                    if (leaf.projections.len < path.path.len) continue;
                     const suffix = leaf.projections[leaf.projections.len - path.path.len ..];
                     if (@import("value_ports.zig").sameProjectionPath(suffix, path.path)) self.touch(leaf.property.region);
                 }
@@ -4882,6 +4935,11 @@ pub const EffectSummary = struct {
                 if (self.last[i] >= self.position) continue;
                 const region = property.region;
                 switch (property.kind) {
+                    // These slots have no storage identity. Cleanup tests,
+                    // forwarded inputs and saved copies are uses like any other.
+                    .local_control, .variant_tag => if (!effect.exitIsBooleanConstant(i, false)) {
+                        dead.set(i);
+                    },
                     .reference_origin => {
                         if (self.index.contains(.{ .region = region, .kind = .generation })) continue;
                         const saved = self.index.get(.{ .region = region, .kind = .generation_snapshot }) orelse continue;
@@ -4914,6 +4972,155 @@ pub const EffectSummary = struct {
                 try exchanges.append(allocator, .{ .a = self.ports[from].region, .b = self.ports[to].region });
             }
             return effect.projectFrame(allocator, self.index, exchanges.items, if (dead.count() != 0) dead else null);
+        }
+    };
+
+    // A private choice is a sum of correlated exit roots. Its selector
+    // belongs to this frame only. It never names a caller input. Both
+    // outcomes have the same checks and the same remaining graph, up to
+    // one bijection of fresh names.
+    const LocalChoice = struct {
+        // A constant has no hidden dependencies. A fresh token is a
+        // closed alternative only if this root is its sole use. In
+        // particular a token in a check must keep its original name.
+        fn closedToken(effect: *const EffectSummary, root: Id) bool {
+            const node = effect.nodes.items[@intFromEnum(root)];
+            if (node == .vacant_custody) return true;
+            if (node != .fresh_custody) return false;
+            if (std.mem.countScalar(Id, effect.outputs.items, root) != 1) return false;
+            for (effect.checks.items) |check| if (check.operand == root or check.other == root) return false;
+            for (effect.nodes.items) |term| {
+                for (term.operands()) |operand| if (operand == root) return false;
+            }
+            return true;
+        }
+
+        fn independent(effect: *const EffectSummary, region: u32) bool {
+            if (!Property.isLexicalRegion(region)) return false;
+            for (effect.ports) |port| if (port.region == region and port.kind == .acquisition_origin) return false;
+            for (effect.nodes.items) |node| {
+                if (node == .storage_identity and effect.ports[node.storage_identity].region == region) return false;
+            }
+            return true;
+        }
+
+        fn merge(allocator: std.mem.Allocator, left: *const EffectSummary, right: *const EffectSummary, visible: usize, demand: ?Continuation) !?EffectSummary {
+            if (left.checks.items.len != right.checks.items.len) return null;
+            var different = try std.DynamicBitSetUnmanaged.initEmpty(allocator, left.ports.len);
+            defer different.deinit(allocator);
+            for (left.outputs.items[visible..], right.outputs.items[visible..], left.ports[visible..], visible..) |a, b, prop, i| {
+                switch (prop.kind) {
+                    .occupancy, .value_occupied, .local_control, .variant_tag => {
+                        if (a == b or @intFromEnum(a) > 1 or @intFromEnum(b) > 1) continue;
+                    },
+                    .custody, .value_custody => {
+                        if ((left.nodes.items[@intFromEnum(a)] == .vacant_custody) ==
+                            (right.nodes.items[@intFromEnum(b)] == .vacant_custody)) continue;
+                        if (!closedToken(left, a) or !closedToken(right, b)) return null;
+                    },
+                    else => continue,
+                }
+                if (demand) |next| if (next.last[i] == next.position) return null;
+                if (prop.storageKind() != null and !independent(left, prop.region)) return null;
+                different.set(i);
+            }
+            const key: u32 = @intCast(different.findFirstSet() orelse return null);
+            // An earlier decision may still have other users.
+            for (left.nodes.items) |node| if (node == .choice and node.choice.key == key) return null;
+            if (!try left.compareRoots(allocator, right, true, different)) return null;
+
+            var builder = try Builder.init(allocator, left.ports, left);
+            defer builder.deinitScratch(allocator);
+            errdefer builder.effect.deinit(allocator);
+            var prior = try builder.importPrefix(allocator, left);
+            defer prior.terms.deinit(allocator);
+            if (!prior.passes) return error.InvalidInterface;
+            for (left.outputs.items, right.outputs.items, 0..) |root, alternate, slot| {
+                var value = prior.terms.root(root);
+                if (different.isSet(slot)) {
+                    const term = right.nodes.items[@intFromEnum(alternate)];
+                    const other = if (term == .fresh_custody)
+                        try builder.freshIdentity(allocator, .fresh_custody)
+                    else
+                        try builder.intern(allocator, term);
+                    value = try builder.intern(allocator, .{ .choice = .{ .key = key, .parts = .{ value, other } } });
+                }
+                try builder.appendOutput(allocator, value);
+            }
+            return try builder.seal(allocator);
+        }
+
+        // Instantiate a whole tuple together. Its discriminator can be
+        // dead already when another member of the tuple is observed.
+        fn bind(allocator: std.mem.Allocator, source: *const EffectSummary, key: u32, yes: bool) !EffectSummary {
+            var builder = try Builder.init(allocator, source.ports, source);
+            defer builder.deinitScratch(allocator);
+            errdefer builder.effect.deinit(allocator);
+            var prior = try builder.importPrefix(allocator, source);
+            defer prior.terms.deinit(allocator);
+            if (!prior.passes) return error.InvalidInterface;
+            for (source.outputs.items) |id| {
+                const node = source.nodes.items[@intFromEnum(id)];
+                const arm = if (node == .choice and node.choice.key == key)
+                    node.choice.parts[@intFromBool(!yes)]
+                else
+                    id;
+                try builder.appendOutput(allocator, prior.terms.root(arm));
+            }
+            return try builder.seal(allocator);
+        }
+
+        fn prepare(allocator: std.mem.Allocator, effects: *Closure, visible: usize, demand: *Continuation, edges: []const FlowEdge, flush: bool) !void {
+            if (!effects.hasAlternatives()) return;
+            if (!flush) {
+                demand.position += 1;
+                try demand.scan(allocator, edges);
+            }
+            if (!flush and effects.effects.items.len > 1) {
+                // One pending sibling per boundary. Missing a partner
+                // costs sharing only. A hash hit never proves equivalence.
+                var pairs: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+                defer pairs.deinit(allocator);
+                var removed = try std.DynamicBitSetUnmanaged.initEmpty(allocator, effects.effects.items.len);
+                defer removed.deinit(allocator);
+                for (effects.effects.items, 0..) |*path, i| {
+                    const key = try path.hashBoundary(allocator, visible);
+                    if (pairs.fetchRemove(key)) |prior| {
+                        const other = &effects.effects.items[prior.value];
+                        if (try merge(allocator, other, path, visible, demand.*)) |combined| {
+                            other.deinit(allocator);
+                            other.* = combined;
+                            removed.set(i);
+                            continue;
+                        }
+                    }
+                    try pairs.put(allocator, key, i);
+                }
+                effects.removeMarked(allocator, removed);
+            }
+            var i: usize = 0;
+            while (i < effects.effects.items.len) {
+                const graph = &effects.effects.items[i];
+                if (!graph.has_choices) {
+                    i += 1;
+                    continue;
+                }
+                for (graph.outputs.items, 0..) |id, slot| {
+                    const node = graph.nodes.items[@intFromEnum(id)];
+                    if (node != .choice) continue;
+                    if (slot < visible) return error.InvalidInterface;
+                    if (!flush and demand.last[slot] != demand.position) continue;
+                    var yes = try bind(allocator, graph, node.choice.key, true);
+                    errdefer yes.deinit(allocator);
+                    var no = try bind(allocator, graph, node.choice.key, false);
+                    errdefer no.deinit(allocator);
+                    try effects.effects.ensureUnusedCapacity(allocator, 1);
+                    effects.effects.items[i].deinit(allocator);
+                    effects.effects.items[i] = yes;
+                    effects.effects.appendAssumeCapacity(no);
+                    break;
+                } else i += 1;
+            }
         }
     };
 
@@ -4980,6 +5187,10 @@ pub const EffectSummary = struct {
             }
         }
 
+        const touched = try allocator.alloc(usize, coordinates.count());
+        defer allocator.free(touched);
+        @memset(touched, 0);
+        var demand: Continuation = .{ .ports = ports, .index = &coordinates, .last = touched };
         const Header = struct {
             effects: Closure = .{},
             index: EffectIndex = .empty,
@@ -5011,8 +5222,8 @@ pub const EffectSummary = struct {
                     const block = order.items[cursor];
                     cursor += 1;
                     const effects = &headers[block].effects;
-                    if (last.len != 0 and effects.effects.items.len > 1) {
-                        continuation.position = cursor;
+                    if (last.len != 0 and effects.hasAlternatives()) {
+                        continuation.position = if (block == exit) order.items.len + 1 else cursor;
                         var joined: Closure = .{};
                         errdefer joined.deinit(allocator);
                         var index: EffectIndex = .empty;
@@ -5023,6 +5234,13 @@ pub const EffectSummary = struct {
                         effects.* = joined;
                     }
                     try effects.reduceAlternatives(allocator);
+                    if (last.len != 0) {
+                        // A back edge must never reuse a previous visit's decision.
+                        const flush = block == exit or for (edges[block]) |edge| {
+                            if (incoming[edge.target] != 0) break true;
+                        } else false;
+                        try LocalChoice.prepare(allocator, effects, visible, &demand, edges[block], flush);
+                    }
                     for (effects.effects.items, 0..) |_, alternative|
                         try work.append(allocator, .{ .block = block, .alternative = alternative });
                     continue;
@@ -5165,6 +5383,10 @@ pub const EffectSummary = struct {
     }
 
     fn compareEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, diagnostics: bool) !bool {
+        return self.compareRoots(allocator, other, diagnostics, null);
+    }
+
+    fn compareRoots(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, diagnostics: bool, factored: ?std.DynamicBitSetUnmanaged) !bool {
         if (self.owner != null and self.owner == other.owner) return true;
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
@@ -5184,8 +5406,10 @@ pub const EffectSummary = struct {
             if (left.other) |second_operand| try pending.append(allocator, .{ .left = second_operand, .right = right.other.? });
             try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
         }
-        for (self.outputs.items, other.outputs.items) |left, right|
+        for (self.outputs.items, other.outputs.items, 0..) |left, right, i| {
+            if (factored) |skip| if (skip.isSet(i)) continue;
             try pending.append(allocator, .{ .left = left, .right = right });
+        }
 
         var fresh_names: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer fresh_names.deinit(allocator);
@@ -5201,6 +5425,7 @@ pub const EffectSummary = struct {
             var left = self.nodes.items[@intFromEnum(pair.left)];
             var right = other.nodes.items[@intFromEnum(pair.right)];
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            if (left == .choice and left.choice.key != right.choice.key) return false;
             if (left == .borrowed and left.borrowed.writable != right.borrowed.writable) return false;
             if (left == .suspended and (left.suspended.until != right.suspended.until or
                 left.suspended.lifetime_only != right.suspended.lifetime_only)) return false;
@@ -5223,7 +5448,7 @@ pub const EffectSummary = struct {
                 .storage_identity => |port| if (port != right.storage_identity) return false,
                 .fresh, .fresh_custody => {},
                 .fresh_receipt => |receipt| if (receipt.worker != right.fresh_receipt.worker) return false,
-                .dependent, .restricted, .borrowed, .projected, .suspended => for (left.operands(), right.operands()) |a, b|
+                .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (left.operands(), right.operands()) |a, b|
                     try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
                     const rhs = right.select;
@@ -5250,6 +5475,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
+            .choice => return null,
             .constant, .input, .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
@@ -5321,7 +5547,7 @@ pub const EffectSummary = struct {
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_receipt => |receipt| .{ .acquisition_receipt = .{ .invocation = invocation, .name = receipt.name, .worker = receipt.worker } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
-            .select => unreachable,
+            .select, .choice => unreachable,
         };
     }
 
@@ -6302,7 +6528,7 @@ pub const EffectSummary = struct {
             .vacant_custody => .vacant_custody,
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
-            .select => unreachable,
+            .select, .choice => unreachable,
         };
     }
 
@@ -11313,6 +11539,176 @@ test "compositional check indexing preserves distinct producers" {
     second.other = first.operand;
     second.expected = true;
     try std.testing.expect(try builder.knownUnequal(allocator, second));
+}
+
+test "compositional frame keeps independent choices linear and expands only the requested group" {
+    const a = std.testing.allocator;
+    var ports: [12]Property = undefined;
+    for (&ports, 0..) |*port, i| port.* = .{ .region = @intCast(i), .kind = .variant_tag };
+    var index = try EffectSummary.indexPorts(a, &ports);
+    defer index.deinit(a);
+    var touched = @as([ports.len]usize, @splat(0));
+    var demand = EffectSummary.Continuation{ .ports = &ports, .index = &index, .last = &touched };
+    var paths: EffectSummary.Closure = .{};
+    defer paths.deinit(a);
+    try paths.effects.ensureTotalCapacity(a, 2);
+    paths.effects.appendAssumeCapacity(try EffectSummary.publishIdentity(a, &ports));
+    for (ports) |port| {
+        var prefix = paths.effects.pop().?;
+        defer prefix.deinit(a);
+        for ([_]bool{ true, false }) |value| {
+            const set = elementary.Instruction{ .operation = .{ .property = .{ .target = port, .action = .{ .set = value } } } };
+            paths.effects.appendAssumeCapacity(try prefix.thenInstructions(a, &.{set}));
+        }
+        try EffectSummary.LocalChoice.prepare(a, &paths, 0, &demand, &.{}, false);
+        try std.testing.expectEqual(1, paths.effects.items.len);
+        // Two constants plus one input or decision per private slot.
+        try std.testing.expectEqual(2 + ports.len, paths.effects.items[0].nodes.items.len);
+    }
+    const guard = elementary.Instruction{ .operation = .{ .property = .{ .target = ports[5], .action = .{ .require = true } } } };
+    try EffectSummary.LocalChoice.prepare(a, &paths, 0, &demand, &.{.{ .target = 0, .accesses = &.{guard} }}, false);
+    try std.testing.expectEqual(2, paths.effects.items.len);
+    for (paths.effects.items, 0..) |*path, i| {
+        try std.testing.expect(path.exitIsBooleanConstant(5, i == 0));
+        try std.testing.expectEqual(1 + ports.len, path.nodes.items.len);
+    }
+}
+
+test "compositional frame keeps independent private outcomes correlated until their first use" {
+    const a = std.testing.allocator;
+    const Edge = EffectSummary.FlowEdge;
+    const tag: Property = .{ .region = 1, .kind = .variant_tag };
+    const flag: Property = .{ .region = 2, .kind = .local_control };
+    const token: Property = .{ .region = Property.lexicalRegion(0), .kind = .custody };
+    const occupied: Property = .{ .region = token.region, .kind = .occupancy };
+    const address: Property = .{ .region = token.region, .kind = .reference_origin };
+    const ports = [_]Property{ tag, flag, token, occupied, address };
+    const diagnostic: DiagnosticId = @enumFromInt(17);
+    const yes = [_]elementary.Instruction{
+        .{ .operation = .{ .property = .{ .target = tag, .action = .{ .set = true } } } },
+        .{ .operation = .{ .property = .{ .target = occupied, .action = .{ .set = true } } } },
+        .{ .operation = .{ .property = .{ .target = token, .action = .clear_custody } } },
+        .{ .operation = .{ .property = .{ .target = token, .action = .acquire_custody } }, .diagnostic = diagnostic },
+    };
+    const no = [_]elementary.Instruction{
+        .{ .operation = .{ .property = .{ .target = tag, .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = occupied, .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = token, .action = .clear_custody } } },
+    };
+    var yes_stream: elementary.Instruction.Cursor = .{ .remaining = &yes };
+    var present = try EffectSummary.publishInstructions(a, &ports, &yes_stream);
+    defer present.deinit(a);
+    var no_stream: elementary.Instruction.Cursor = .{ .remaining = &no };
+    var empty = try EffectSummary.publishInstructions(a, &ports, &no_stream);
+    defer empty.deinit(a);
+    const Choice = EffectSummary.LocalChoice;
+    // The discriminant is public in one interface and private in the other.
+    try std.testing.expect(try Choice.merge(a, &present, &empty, 1, null) == null);
+    var packed_pair = (try Choice.merge(a, &present, &empty, 0, null)).?;
+    defer packed_pair.deinit(a);
+    for ([_]*const EffectSummary{ &present, &empty }, 0..) |path, i| {
+        var recovered = try Choice.bind(a, &packed_pair, 0, i == 0);
+        defer recovered.deinit(a);
+        try std.testing.expect(try path.sameEffect(a, &recovered));
+        try std.testing.expect(!recovered.has_choices);
+    }
+
+    // Once the place has an address, a use need not name its slot.
+    const save = elementary.Instruction{ .operation = .{ .property = .{ .target = address, .action = .name_lexical_storage } } };
+    var saved = try present.thenInstructions(a, &.{save});
+    defer saved.deinit(a);
+    var vacant = try empty.thenInstructions(a, &.{save});
+    defer vacant.deinit(a);
+    try std.testing.expect(try Choice.merge(a, &saved, &vacant, 0, null) == null);
+
+    // No consumer can interpret an unresolved sum as evidence.
+    const drop = elementary.Instruction{ .operation = .{ .property = .{ .target = token, .action = .destroy_custody } }, .diagnostic = diagnostic };
+    try std.testing.expectError(error.InvalidInterface, packed_pair.thenInstructions(a, &.{drop}));
+
+    // The second decision can be observed independently, followed by
+    // a published edge that requires both occupancy and custody.
+    const first = [_]Edge{ .{ .target = 1, .effect = &present }, .{ .target = 1, .effect = &empty } };
+    const second = [_]Edge{
+        .{ .target = 2, .accesses = &.{.{ .operation = .{ .property = .{ .target = flag, .action = .{ .set = true } } } }} },
+        .{ .target = 2, .accesses = &.{.{ .operation = .{ .property = .{ .target = flag, .action = .{ .set = false } } } }} },
+    };
+    for ([_]bool{ true, false }) |active| for ([_]bool{ true, false }) |other| {
+        const observe = [_]elementary.Instruction{
+            .{ .operation = .{ .property = .{ .target = flag, .action = .{ .require = other } } } },
+            .{ .operation = .{ .property = .{ .target = flag, .action = .{ .set = false } } } },
+        };
+        const consume = [_]elementary.Instruction{
+            .{ .operation = .{ .property = .{ .target = tag, .action = .{ .require = active } } } },
+            .{ .operation = .{ .property = .{ .target = occupied, .action = .{ .require = active } } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .property = .{ .target = token, .action = .{ .require_available = active } } }, .diagnostic = diagnostic },
+        };
+        var consume_stream: elementary.Instruction.Cursor = .{ .remaining = &consume };
+        var check = try EffectSummary.publishInstructions(a, &ports, &consume_stream);
+        defer check.deinit(a);
+        const flow = [_][]const Edge{ &first, &second, &.{.{ .target = 3, .accesses = &observe }}, &.{.{ .target = 4, .effect = &check }}, &.{} };
+        var explicit = try EffectSummary.closeFlow(a, &ports, &flow, 0, 4);
+        defer explicit.deinit(a);
+        var reduced = try EffectSummary.closeFrame(a, &ports, 0, &flow, 0, 4);
+        defer reduced.deinit(a);
+        try std.testing.expectEqual(1, explicit.effects.items.len);
+        try std.testing.expectEqual(1, reduced.effects.items.len);
+        const result = &reduced.effects.items[0];
+        try std.testing.expect(!result.has_choices);
+        try std.testing.expect(try result.sameEffect(a, &explicit.effects.items[0]));
+        var after = try result.thenInstructions(a, &.{drop});
+        defer after.deinit(a);
+        try std.testing.expectEqual(active, after.has_normal_exit);
+        if (active) {
+            var twice = try after.thenInstructions(a, &.{drop});
+            defer twice.deinit(a);
+            try std.testing.expect(!twice.has_normal_exit);
+            try std.testing.expectEqual(diagnostic, twice.checks.getLast().origin.?);
+        }
+    };
+}
+
+test "compositional frame retains private failures before divergence and flushes before a cycle" {
+    const a = std.testing.allocator;
+    const Edge = EffectSummary.FlowEdge;
+    const flag: Property = .{ .region = 1, .kind = .local_control };
+    const ports = [_]Property{flag};
+    const first = [_]Edge{
+        .{ .target = 1, .accesses = &.{.{ .operation = .{ .property = .{ .target = flag, .action = .{ .set = true } } } }} },
+        .{ .target = 1, .accesses = &.{.{ .operation = .{ .property = .{ .target = flag, .action = .{ .set = false } } } }} },
+    };
+    var identity = try EffectSummary.publishIdentity(a, &ports);
+    defer identity.deinit(a);
+    // One arm uses the flag and stops. The other reaches the exit with
+    // just one graph, but that graph still represents both outcomes.
+    const bypass = [_][]const Edge{
+        &first,
+        &.{ .{ .target = 2, .effect = &identity }, .{ .target = 3, .effect = &identity } },
+        &.{.{ .target = 4, .accesses = &.{
+            .{ .operation = .{ .property = .{ .target = flag, .action = .{ .require = true } } } },
+            .{ .operation = .stop },
+        } }},
+        &.{},
+        &.{},
+    };
+    var bypassed = try EffectSummary.closeFrame(a, &ports, 0, &bypass, 0, 3);
+    defer bypassed.deinit(a);
+    try std.testing.expectEqual(1, bypassed.effects.items.len);
+    try std.testing.expect(bypassed.effects.items[0].has_normal_exit and !bypassed.effects.items[0].has_choices);
+
+    const failed: DiagnosticId = @enumFromInt(21);
+    const flow = [_][]const Edge{
+        &first,
+        &.{.{ .target = 2, .effect = &identity }},
+        &.{.{ .target = 3, .effect = &identity }},
+        &.{.{ .target = 3, .accesses = &.{.{ .operation = .{ .property = .{ .target = flag, .action = .{ .require = true } } }, .diagnostic = failed }} }},
+        &.{},
+    };
+    var closed = try EffectSummary.closeFrame(a, &ports, 0, &flow, 0, 4);
+    defer closed.deinit(a);
+    try std.testing.expectEqual(1, closed.effects.items.len);
+    const failure = &closed.effects.items[0];
+    try std.testing.expect(!failure.has_normal_exit and !failure.has_choices);
+    try std.testing.expectEqual(failed, failure.checks.getLast().origin.?);
 }
 
 test "compositional frame forgets only the last copy of an unused register" {

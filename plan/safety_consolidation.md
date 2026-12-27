@@ -365,8 +365,20 @@ cleanup after a transfer.
   Keep the contrasting cases where a saved version or direct use
   distinguishes paths. The looped parameter control exercises unchanged,
   refreshed and stale observations across a call. This result leaves
-  the cost of copying the widening frame and the general problem of
-  correlated live alternatives open.
+  the cost of copying the widening frame open.
+* **Independent outcomes.** [395](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
+  now keeps three erased results and consumes them out of order. Inside
+  an acyclic frame a [private choice](sparse_effect_graph.md#independent-outcomes-inside-a-frame)
+  can keep the tag, occupancy and sole fresh custody together while
+  unrelated operations proceed. The finite controls compare all four
+  combinations of two decisions against explicit paths and require
+  rejection on double destruction. A saved address prevents factoring
+  the corresponding storage. A violation on the way into a cycle
+  remains visible. [Measurements](../docs/compiler-performance.md#independent-private-outcomes)
+  separate consumed outcomes from retained owners. This still leaves
+  simultaneous demand, differing captures and obligations, and the
+  cyclic population problem open. Preserve this distinction when
+  measuring the next transfer across a boundary.
 * **Provider independence.** [395](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
   returns an owner through the public outcomes of a method with two
   implementations. The caller never needs private receiver fields for
@@ -378,6 +390,9 @@ cleanup after a transfer.
   and a private owner-valued choice. Reading just the scalar through
   `self` under `reads(self)` can still request the whole borrowed record
   and fail at the choice. This happens with one or two implementations.
+  The internal `erased_hidden_requirement` negative is also blocked.
+  Projected access fails before the intended hidden-requirement check.
+  Keep the original assertion until that obligation can be exercised.
 * **Shared method, distinct receivers.** Adding another heap handle
   to [array_view_live](safety_repros/array_view_live/main.rg) now works.
   [185](../tests/feature_tests/collections/185_dynamic_array_two_heaps/main.rg)
@@ -396,6 +411,13 @@ cleanup after a transfer.
   the array. 397X rejects the old observation after growth. 398X rejects
   cleanup after expiry of the release anchor. All use one implementation
   of `Allocator` with a known physical release policy.
+* **Loop control.** The internal [`region_loop` case](../src/4_semantics/frontend_test_support.zig)
+  in `compositional safety checks deferred native acquisition outcomes`
+  still reports a backing-liveness failure. It acquires a block, establishes
+  and retires a region, then calls a forwarded deallocator before repeating.
+  Track this separately from the program matrix. Distinguish the permission
+  to release the bytes from permission to access the retired region, and
+  verify the release capture survives each iteration before claiming closure.
 * **Next gate.** [Two different allocators](safety_repros/array_view_two_allocators/main.rg)
   still stop at dispatch. Bind the successful owner's [storage and
   release roles](virtual_execution_safety.md#checking-a-result-role)

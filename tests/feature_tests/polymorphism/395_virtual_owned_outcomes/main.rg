@@ -57,4 +57,22 @@ main := () -> () {
     use(&b, true)
     use(&a, false)
     if drops != 37 { abort }
+
+    left ::= forward(&a, true)
+    absent ::= forward(&a, false)
+    right ::= forward(&b, true)
+    match right {
+        ..some ~item {}
+        ..none { abort }
+    }
+    match absent {
+        ..some ~item { abort }
+        ..none {}
+    }
+    if drops != 377 { abort }
+    match left {
+        ..some ~item {}
+        ..none { abort }
+    }
+    if drops != 3773 { abort }
 }

@@ -369,9 +369,10 @@ on a fact established by that continuation.
   substituted ports, guards, indirect member selections and cleanup.
   A mention anywhere in the residual graph pins the name through the
   prefix. Public names stay fixed.
-* Forget a private observation register after its last use. Keep the
-  terms wherever they still feed a check, another observation, a grant
-  or a result. An addressable place cannot die like a register.
+* Forget a private observation register, control bit or variant tag
+  after its last use. Keep the terms wherever they still feed a check,
+  another observation, a grant or a result. Cleanup is a use. A dead
+  tag says nothing about whether an owner still needs destruction.
 * Retired storage can lose its non-consumable acquisition origin only
   with invalid backing, empty occupancy and vacant custody. Never infer
   discharge from the absence of a reader.
@@ -385,6 +386,57 @@ The implementation uses a topological overestimate of future use. It
 can keep extra distinctions on independent branches. Different visible
 guards, obligations and live identities can still require different
 alternatives. A finite cyclic abstraction remains a separate requirement.
+
+#### Independent outcomes inside a frame
+
+A caller can receive several unrelated outcomes before it consumes
+any of them. There may be no predicate on the caller's inputs that
+identifies which outcome occurred. Inventing an input would expose
+a private decision. Choosing each differing property independently
+would admit combinations such as an occupied payload with no owner.
+
+Use one private binary choice in the same graph for a pair of outcomes.
+A group of roots `(tag, occupied, custody)` can denote either
+`(true, true, fresh)` or `(false, false, vacant)`. Every member names
+the same decision, independently of whether the tag still exists.
+Decisions with different keys are independent only because the two
+paths agree on everything outside the new tuple. The comparison covers
+all ordered checks and all remaining roots with one fresh-name bijection.
+A boundary hash only proposes partners. Missing one keeps both paths.
+
+* Limit the differences to private control and occupancy constants
+  and a vacant versus uniquely held fresh custody token. A token
+  shared with a check, a second root or another term cannot be renamed
+  independently. For storage properties require a lexical place with
+  no materialized storage identity or acquisition origin. No assumption
+  about the separation of caller arguments enters this reduction.
+* An unrelated edge forwards the group in the ordinary graph. Before
+  an edge can read or change any member, specialize all surviving members
+  of that decision together. A single graph can still denote several
+  outcomes, so it too must lose dead registers when a branch bypasses
+  their last use. Resolve every remaining decision before frame exit
+  or transfer into the cyclic remainder. Each specialized graph goes
+  through ordinary reduction and disposal checks.
+* A private decision is neither an alias test nor an entry condition.
+  It cannot feed an expression or a check while unresolved. Never
+  publish it to the caller, use it to settle custody, or reuse it on a
+  back edge. The two specializations must recover the original pair
+  modulo renaming and projection of dead registers.
+
+For independent binary groups this can retain a linear number of
+roots while demand stays local. A block demanding `k` independent groups
+can still visit `2^k` combinations. Different obligations and captures
+can also prevent pairing. This is an exact local reduction, with no
+widening of the set of possible transitions.
+
+The solver reuses one demand stamp per port. It scans outgoing edges
+once for the block, independently of how many paths expand there.
+Pairing attempts at most one pending partner per incoming path.
+Fingerprinting scans the graph and exact comparison visits pairs of
+terms. Checking sole use can scan the graph per differing token.
+Specialization copies the surviving graph for each arm. Measure these
+costs separately from path count if wide tuples become the bottleneck.
+See the [measurement](../docs/compiler-performance.md#independent-private-outcomes).
 
 ### One current state per place
 

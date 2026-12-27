@@ -1799,3 +1799,47 @@ semantics and the join changes, so it cannot isolate their individual
 costs. The cut conservatively protects uses in cycles. This experiment
 establishes no bound on genuinely observable alternatives or cyclic
 populations of live owners.
+
+### Independent private outcomes
+
+Can the continuation forget work between two calls that return an
+optional owner? Use the two providers and forwarding function from
+[395](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
+at `e73f26ecb`. Keep both implementations. Alternate the handles in
+`main`, call `forward` with `true`, give each result a distinct name
+and match it immediately. Both arms continue and the owning arm consumes
+the payload. Use an empty destructor and omit the counter assertions.
+Compare a single body, a separate block per call and a helper containing
+one call and match. All runs report **one** final root alternative.
+
+Median `GlobalSafety` time in milliseconds over three separate Debug CLI
+processes per cell on Linux. Use the same input directories with
+`argi build --frontend-jobs 1 --stats --just-emit-obj <object> <directory>`.
+The old measurements are from the baseline review on the same machine.
+
+| Calls | Single body before | After | Blocks before | After | Helper before | After |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 16.8 | 16.3 | 16.5 | 16.0 | 11.9 | 12.4 |
+| 4 | 45.3 | 25.7 | 39.1 | 24.5 | 12.2 | 13.0 |
+| 6 | 197.2 | 39.3 | 133.5 | 36.6 | 12.6 | 13.3 |
+| 8 | 935.8 | 53.5 | 519.6 | 49.4 | 13.1 | 13.6 |
+
+At eight calls median whole-process peak RSS changed from 119,104 to
+112,936 KiB for one body, 115,328 to 113,180 KiB for separate blocks and
+110,756 to 111,240 KiB for the helper. These figures include the rest
+of the compiler. They cannot isolate memory requested by safety.
+
+Restore the original destructor and check the log `37373737` after
+eight calls. Consuming each result immediately takes 169.0 ms. Holding
+all eight before matching in call order takes 154.3 ms. Both medians
+use the same protocol and both versions executed on native and VM.
+There are two final alternatives with this observable cleanup. The
+committed fixture also checks reversed disposal and an empty outcome.
+
+The [private choice rule](../plan/sparse_effect_graph.md#independent-outcomes-inside-a-frame)
+keeps unrelated decisions out of the path product. The structural
+unit control joins twelve independent private bits into one graph of
+fourteen nodes. Demanding one bit yields two graphs of thirteen nodes
+each. This bounds representation in that control only. The widening
+frame is still copied, and joint demand, distinct earlier failures or
+unresolved aliases can still require many paths.
