@@ -10,7 +10,99 @@ The controls and limits below concern the implementations at the cited
 revisions. In particular a successful loan demonstrates neither ownership
 handoff nor a closed proof for an arbitrary population of owners.
 
+## Returned selections
+
+[Concurrency 479](../tests/feature_tests/concurrency/479_returned_selection_wait/main.rg)
+uses a [separate library](../tests/feature_tests/_support/returned_selection/selection.rg).
+It takes a field address through a function, chooses between two caller
+places, adds a lifetime restriction and forwards the observation through
+an erased provider. The worker writes the selected field. A separate
+receipt permits waiting. Ending the witness after the wait leaves the
+original storage available through another provider.
+
+* Ask the same graph term for exact identity, replaceable contents or
+  the grant holder. A field can inherit a grant without identifying
+  the entire value. A type-changing view can retain coverage without
+  proving `refers_to` (192X).
+* Verify the returned observation or transferred owner on all normal
+  exits. Verify the access bound on every reachable path. At a closed
+  forwarding call, use ordinary value transport. Compare 187X and 393
+  for changed and unchanged reassignment, 394X for a hidden receiver
+  read, and 391/392X for owners with captures.
+* Suspend the enclosing grant. A restriction also protects the lifetime
+  of its bounds until the same release, without authorizing the worker
+  to use them. Compare 480X (fresh lookup) with 483X (second submission
+  through a saved alias), 482X (early destruction) and 481X (expired
+  observation after the wait). In 484X the receipt protects two places
+  but only its target can authenticate completion. The two-reader
+  controls 151X and 153 distinguish independent outstanding receipts.
+
+Two reductions need particular care.
+
+1. A successful read proves availability at that point. Replacing the
+   grant with a constant loses its holder. A helper can read, lend,
+   destroy a second argument and complete before returning. Its exit
+   alone cannot tell the caller whether the second argument could have
+   ended a hidden bound during execution. Keep the loan use rooted at
+   the grant. At substitution, require non-overlap with competing
+   writes and let the next caller discharge that condition. The
+   `compositional loan keeps hidden restrictions` control changes only
+   the last argument of an outer wrapper. Ordinary retirement by
+   itself creates no loan obligation.
+2. Read-only erasure preserves the saved observation. Reinterpreting
+   typed bytes loses exact identity. Neither operation creates a new
+   lifetime. In a restriction the target retains its identity precision
+   while each anchor contributes only its carrier and observed version.
+   The `compositional lifetime support in loops` control also checks a
+   repeated cast and the expiry of a bound reached only through it.
+
+This is a conservative boundary. An interior loan can exclude siblings.
+The checker needs a single grant holder per reaching branch and keeps
+the union of possible lifetime bounds. It can reject a hidden bound
+exposed to another writable argument when the ordering is unknown.
+Lifetime protection can withhold writes that would preserve the bound.
+The additional work is over the relevant observation DAG and competing
+input grants. In the worst case each bound can interact with every
+writable argument. Measure that product and repeated scans of checks
+before extending this rule to populations.
+
+Keep rejecting ambiguous updates and unresolved backing. The
+[concrete heap loan](examples/worker_owned_result/concrete_heap_loan/main.rg)
+still requires a genuine source of authority for its raw selection.
+The next step is to carry such a bound from an explicit checked range
+through the same interface, then substitute a caller-backed subrange.
+Require an overlapping fresh lookup to fail and waiting on the independent
+receipt to succeed in both cases. Do not treat an opaque slot promise as
+proof of physical separation or use the provider inventory to recover it.
+
+### Checkpoint against `76b2164cc`
+
+* The focused program run passed 24 cases. A cold native run of 479
+  and local variants with `InlineExecutor` and the opposite selection
+  returned zero. Submitting the saved alias again failed with either
+  executor. The loan checks in 152X and 483X currently report the
+  handoff inside the library. Diagnosing the caller as well would need
+  to preserve the original operation.
+* The 332-case internal run exposed an invalid port lookup for raw graph
+  roots and a change to diagnostic attribution. After correction the
+  focused rerun passed 113 of 114, including the raw graph cases.
+  `region_loop` still loses backing evidence. This failure and two
+  earlier rejections at projected storage
+  (`projected_reference_cannot_consume_container` and
+  `erased_hidden_requirement`) reproduced independently at the baseline.
+  The full internal selection was not rerun. Global-address controls
+  79X and 189X still fail before proving their intended contract violation.
+* Selecting a plain field exercises the enclosing grant. A runtime
+  index into a borrowed array still stops in lowering. The
+  [caller slot](examples/worker_owned_result/caller_slot/main.rg)
+  also stops at replacement or cleanup. Neither provides evidence
+  about erasing an arbitrary checked subrange.
+
 ## Ordinary authority before handoff
+
+Rechecked with the returned selections. The CLI accepts 333, 336, 337
+and 344 and diagnoses ordinary overlap at the use in 334X, 346X and
+362X. The historical failure below no longer reproduces in these cases.
 
 At `deea3b83a` the production compiler emitted objects for concurrency
 334X, 346X and 362X. They read, replace or conditionally read a shared

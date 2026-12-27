@@ -45,7 +45,13 @@ pub const EffectSummary = struct {
         /// A denied grant retains both its previous value and the receipt
         /// responsible for suspension. Neither a grant nor an identity can
         /// be reconstructed from the fact that access is currently denied.
-        suspended: struct { until: elementary.LoanEnd, parts: [2]Id },
+        suspended: struct {
+            until: elementary.LoanEnd,
+            parts: [2]Id,
+            // Protecting the lifetime of a dependency does not make
+            // that storage part of the worker's authorized packet.
+            lifetime_only: bool = false,
+        },
         fresh: u32,
         fresh_receipt: FreshReceipt,
         fresh_custody: u32,
@@ -195,6 +201,9 @@ pub const EffectSummary = struct {
     const Use = enum {
         predicate,
         authorization,
+        // A loan checks the read grant even for an exclusive worker.
+        // Its caller may supply lifetime bounds invisible to the lender.
+        lend,
         destroy,
         // A named return needs the exact holder. End of lifetime needs
         // absence of any loan, even for an otherwise nonwritable place.
@@ -578,7 +587,7 @@ pub const EffectSummary = struct {
                         return true;
                     }
                     if (original.use == .unloaned and grant == .constant) return true;
-                    if (grant == .suspended and original.use != .unloaned and
+                    if (grant == .suspended and !grant.suspended.lifetime_only and original.use != .unloaned and
                         (original.use == .holds_copy) == (grant.suspended.until == .copied))
                         return self.recordAtomicCheck(allocator, .{
                             .operand = grant.suspended.parts[1],
@@ -673,7 +682,7 @@ pub const EffectSummary = struct {
                 try self.appendCheck(allocator, check);
                 return false;
             }
-            if (predicate == .select and predicate.select.control) {
+            if (check.use != .lend and predicate == .select and predicate.select.control) {
                 const edge = predicate.select;
                 if (self.knownValue(edge.value)) |yes| {
                     if (self.knownValue(edge.fallback)) |no| {
@@ -686,7 +695,16 @@ pub const EffectSummary = struct {
                     }
                 }
             }
-            if (self.proves(check.operand, check.expected)) return true;
+            if (self.proves(check.operand, check.expected)) {
+                // A loan implies a read grant. The converse is false. Keep
+                // the lender's duty even after an ordinary read succeeded.
+                if (check.use == .lend and (predicate == .input or predicate == .select)) {
+                    for (self.effect.checks.items) |prior|
+                        if (prior.use == .lend and prior.operand == check.operand) return true;
+                    try self.appendCheck(allocator, check);
+                }
+                return true;
+            }
             if (check.operand == (if (check.expected) Id.no else Id.yes)) {
                 try self.appendCheck(allocator, check);
                 return false;
@@ -735,7 +753,9 @@ pub const EffectSummary = struct {
         fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
             const root = self.followKnownDecision(original);
             const port = self.effect.outputs.items.len;
-            const resolved = if (self.returns_grants and self.effect.ports[port].kind.isGrant())
+            // Raw term graphs can publish roots before assigning ports.
+            const grant = port < self.effect.ports.len and self.effect.ports[port].kind.isGrant();
+            const resolved = if (self.returns_grants and grant)
                 try self.reachingGrant(allocator, root)
             else
                 root;
@@ -750,13 +770,17 @@ pub const EffectSummary = struct {
                 if (self.effect.nodes.items[representative] == .input)
                     term = @enumFromInt(representative);
             }
-            const output: Id = if (self.passed.get(term)) |value|
+            // Availability proved at an earlier access is not the grant.
+            // A subsequent loan still needs the actual holder's bounds.
+            const output: Id = if (grant)
+                term
+            else if (self.passed.get(term)) |value|
                 if (value) .yes else .no
             else
                 term;
             try self.effect.outputs.append(allocator, output);
             self.addRoot(output);
-            try self.reduceBounds(allocator, self.effect.outputs.items.len - 1);
+            if (port < self.effect.ports.len) try self.reduceBounds(allocator, port);
         }
 
         fn replaceOutput(self: *Builder, port: usize, value: Id) void {
@@ -1193,8 +1217,8 @@ pub const EffectSummary = struct {
             try pending.append(allocator, root);
             while (pending.items.len != 0) {
                 const pair = pending.items[pending.items.len - 1];
-                const left_target = self.effect.storageTarget(pair.left);
-                const right_target = self.effect.storageTarget(pair.right);
+                const left_target = self.effect.storageTarget(pair.left, .identity);
+                const right_target = self.effect.storageTarget(pair.right, .identity);
                 const lhs = self.effect.nodes.items[@intFromEnum(left_target)];
                 const rhs = self.effect.nodes.items[@intFromEnum(right_target)];
                 const value = value: {
@@ -1283,9 +1307,13 @@ pub const EffectSummary = struct {
         }
 
         fn boundStorageIdentity(self: *Builder, allocator: std.mem.Allocator, call: CallBinding, caller: *const EffectSummary, prior: *const TermCopy, binding: []const u32, formal: u32) !Id {
-            if (call.origin(formal)) |origin|
-                return self.readSelectedEntry(allocator, caller, prior, origin, .identity);
             const port = binding[formal];
+            // Authority predicates compare grant holders. A derived
+            // observation still has its own identity in every other use.
+            if (call.origin(formal)) |origin| {
+                if (port >= self.effect.ports.len or !self.effect.ports[port].kind.isGrant())
+                    return self.readSelectedEntry(allocator, caller, prior, origin, .identity);
+            }
             if (port >= self.effect.ports.len) return error.InvalidInterface;
             return self.intern(allocator, .{ .storage_identity = port });
         }
@@ -2158,7 +2186,9 @@ pub const EffectSummary = struct {
                             .other = if (claim) token else null,
                             .expected = true,
                             .origin = site,
-                            .use = if (!claim) .predicate else if (loan.until == .copied) .holds_copy else .holds_execution,
+                            .use = if (loan.phase == .lend and kind == .read_authority)
+                                .lend
+                            else if (!claim) .predicate else if (loan.until == .copied) .holds_copy else .holds_execution,
                         })) return false;
                         if (shared) continue;
                         switch (loan.phase) {
@@ -2487,7 +2517,8 @@ pub const EffectSummary = struct {
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (ordinal < origins.len and origins[ordinal] != null) {
                 if (ordinal >= input_count or prefix == null) return error.InvalidInterface;
-                if (self.has_normal_exit and !self.supportsSelectedInput(ordinal)) return error.UnsupportedBody;
+                if (self.has_normal_exit and !(formal.kind.isGrant() and index < ports.len) and
+                    !self.supportsSelectedInput(ordinal)) return error.UnsupportedBody;
                 if (origins[ordinal].?.snapshot) |snapshot| {
                     if (formal.kind != .generation or snapshot >= input_count or
                         self.ports[snapshot].kind != .generation_snapshot or self.ports[snapshot].region != formal.region) return error.InvalidInterface;
@@ -2658,8 +2689,11 @@ pub const EffectSummary = struct {
         builder.diagnostic_binding = diagnostics;
         if (!try imported.recordChecks(&builder, allocator, self))
             return builder.sealTerminal(allocator);
+        if (call) |options| if (options.origins.len != 0) {
+            if (!try self.bindLifetimes(allocator, prefix.?, substitution.?, options, &builder, &prior, &imported))
+                return builder.sealTerminal(allocator);
+        };
         builder.diagnostic_binding = null;
-
         if (!self.has_normal_exit) {
             builder.effect.has_normal_exit = false;
             return builder.seal(allocator);
@@ -2860,6 +2894,78 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    // The caller can supply a restriction unknown to the lender. Check
+    // the frame even on terminal paths. A returned suspension protects
+    // each bound with the same receipt, without lending its contents.
+    fn bindLifetimes(self: *const EffectSummary, allocator: std.mem.Allocator, caller: *const EffectSummary, binding: []const u32, call: CallBinding, builder: *Builder, prefix_terms: *const Builder.TermCopy, imported: *const Builder.TermCopy) !bool {
+        const coordinates = &caller.interface_owner.?.coordinates.?;
+        var scratch: ?Coordinates = null;
+        defer if (scratch) |*index| index.deinit(allocator);
+        for (call.origins, 0..) |maybe_source, formal| {
+            const source = maybe_source orelse continue;
+            if (self.ports[formal].kind != .authority) continue;
+            const pending = self.has_normal_exit and try self.selectsGrant(allocator, self.outputs.items[formal], null);
+            // A helper can lend and complete before it returns, or never
+            // return. Retirement alone does not start a loan.
+            const read = (try self.portIndex(allocator, &scratch)).get(.{ .region = self.ports[formal].region, .kind = .read_authority });
+            const lending: ?Check = for (self.checks.items) |check| {
+                if (check.use == .lend and read != null and try self.selectsGrant(allocator, check.operand, read))
+                    break check;
+            } else null;
+            if (lending == null and !pending) continue;
+            if (binding[formal] >= caller.ports.len) return error.UnsupportedInheritedAccess;
+            const port = coordinates.get(source.origin) orelse return error.InvalidInterface;
+            const target = caller.ports[binding[formal]].region;
+            // Each reaching view has this same grant holder. Only the
+            // other leaves can add lifetime duties. A join protects their
+            // union, without enumerating paths or duplicating a shared DAG.
+            var support: std.AutoArrayHashMapUnmanaged(Id, void) = .empty;
+            defer support.deinit(allocator);
+            try support.put(allocator, caller.outputs.items[port], {});
+            var i: usize = 0;
+            while (i < support.count()) : (i += 1) {
+                const node = caller.nodes.items[@intFromEnum(support.keys()[i])];
+                switch (node) {
+                    .interior, .lifetime_root => |base| try support.put(allocator, base, {}),
+                    .projected => |parts| try support.put(allocator, parts[1], {}),
+                    .restricted, .select => for (node.operands()) |part| try support.put(allocator, part.?, {}),
+                    else => {
+                        const anchor = selectedStorageRegion(caller.ports, coordinates, node) orelse return error.UnsupportedInheritedAccess;
+                        if (anchor == target) continue;
+                        const holder = coordinates.get(.{ .region = anchor, .kind = .authority }) orelse return error.UnsupportedInheritedAccess;
+                        // A hidden dependency must stay in the frame. An
+                        // alias writable by this callee would require an
+                        // ordering proof even if it joins before returning.
+                        for (binding[0..call.input_count], 0..) |actual, input| {
+                            if (input == formal or self.ports[input].kind != .authority or actual == absent_input or
+                                try self.onlySuspendsWrite(allocator, input)) continue;
+                            if (actual >= caller.ports.len) return error.UnsupportedInheritedAccess;
+                            if (builder.known_alias.relation(anchor, caller.ports[actual].region, .overlap) == false) continue;
+                            const requirement = lending orelse return error.UnsupportedInheritedAccess;
+                            const site = requirement.origin orelse return error.InvalidInterface;
+                            if (!try builder.requireSeparate(allocator, coordinates, .{ caller.ports[holder], caller.ports[actual] }, .overlap, site)) return false;
+                        }
+                        if (!pending) continue;
+                        var previous = try builder.readFrom(allocator, holder, caller.ports, prefix_terms.root(caller.outputs.items[holder]));
+                        var grant = self.outputs.items[formal];
+                        while (self.nodes.items[@intFromEnum(grant)] == .suspended) {
+                            const loan = self.nodes.items[@intFromEnum(grant)].suspended;
+                            previous = try builder.intern(allocator, .{ .suspended = .{
+                                .parts = .{ previous, imported.root(loan.parts[1]) },
+                                .until = loan.until,
+                                .lifetime_only = true,
+                            } });
+                            grant = loan.parts[0];
+                        }
+                        if (try self.selectsGrant(allocator, grant, null)) return error.UnsupportedInheritedAccess;
+                        if (grant != self.outputs.items[formal]) try builder.write(allocator, holder, .authority, previous);
+                    },
+                }
+            }
+        }
+        return true;
+    }
+
     fn sameInterface(left: []const Property, right: []const Property) bool {
         if (left.len != right.len) return false;
         if (left.ptr == right.ptr) return true;
@@ -2914,13 +3020,22 @@ pub const EffectSummary = struct {
         }
     };
 
-    // A lifetime restriction has one target. Only questions about
-    // identity can ignore the second component. Substitution and access
-    // retain the complete observation, even for a unique target.
-    fn storageTarget(self: *const EffectSummary, id: Id) Id {
+    // Project the same saved term for three different questions. A
+    // restricted view still names the target. An owned field has its
+    // own version and custody, but borrows the enclosing grant. A plain
+    // interior only identifies that grant, never a replaceable value.
+    const TargetRole = enum { identity, contents, grant };
+
+    fn storageTarget(self: *const EffectSummary, id: Id, role: TargetRole) Id {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
             .restricted => |parts| current = parts[0],
+            .projected => |parts| current = switch (role) {
+                .identity => return current,
+                .contents => parts[0],
+                .grant => parts[1],
+            },
+            .interior => |parent| current = if (role == .grant) parent else return current,
             else => return current,
         };
     }
@@ -2949,23 +3064,13 @@ pub const EffectSummary = struct {
         }
     };
 
-    // A projected place has its own contents. It inherits grants and
-    // lifetime from an enclosing storage, which is not the selected field.
-    fn contentsTarget(self: *const EffectSummary, root: Id) Id {
-        var term = root;
-        while (true) switch (self.nodes.items[@intFromEnum(term)]) {
-            .restricted, .projected => |parts| term = parts[0],
-            else => return term,
-        };
-    }
-
     fn selectedPosition(ports: []const Property, coordinates: *const Coordinates, node: Node) ?Property {
         if (node == .storage_identity and ports[node.storage_identity].kind == .value_generation)
             return ports[node.storage_identity];
         return .{ .kind = .generation, .region = selectedStorageRegion(ports, coordinates, node) orelse return null };
     }
 
-    fn selectedStorage(self: *const EffectSummary, allocator: std.mem.Allocator, origin: Property) !?Target {
+    fn selectedStorage(self: *const EffectSummary, allocator: std.mem.Allocator, origin: Property, role: TargetRole) !?Target {
         if (origin.kind != .reference_origin) return error.InvalidProperty;
         if (!self.has_normal_exit) return null;
         const owner = self.interface_owner orelse return error.InvalidInterface;
@@ -2973,11 +3078,11 @@ pub const EffectSummary = struct {
             owner.coordinates = try indexPorts(owner.lifetime.allocator, self.ports);
         const coordinates = &owner.coordinates.?;
         const port = coordinates.get(origin) orelse return error.InvalidInterface;
-        return self.uniqueTarget(allocator, coordinates, self.outputs.items[port]);
+        return self.uniqueTarget(allocator, coordinates, self.outputs.items[port], role);
     }
 
-    fn uniqueTarget(self: *const EffectSummary, allocator: std.mem.Allocator, coordinates: *const Coordinates, root: Id) !?Target {
-        const target = self.contentsTarget(root);
+    fn uniqueTarget(self: *const EffectSummary, allocator: std.mem.Allocator, coordinates: *const Coordinates, root: Id, role: TargetRole) !?Target {
+        const target = self.storageTarget(root, role);
         const node = self.nodes.items[@intFromEnum(target)];
         if (node != .select) {
             const place = selectedPosition(self.ports, coordinates, node) orelse return null;
@@ -2994,7 +3099,7 @@ pub const EffectSummary = struct {
         while (pending.pop()) |id| {
             const entry = try visited.getOrPut(allocator, id);
             if (entry.found_existing) continue;
-            const actual = self.contentsTarget(id);
+            const actual = self.storageTarget(id, role);
             bounded = bounded or actual != id;
             const candidate = self.nodes.items[@intFromEnum(actual)];
             if (candidate == .select) {
@@ -3603,7 +3708,7 @@ pub const EffectSummary = struct {
             }
         }
         if (access.use == .read and access.use.read.consume == .storage) {
-            const target = try builder.effect.uniqueTarget(allocator, coordinates, builder.followKnownDecision(location)) orelse return error.UnsupportedStorageEstablishment;
+            const target = try builder.effect.uniqueTarget(allocator, coordinates, builder.followKnownDecision(location), .contents) orelse return error.UnsupportedStorageEstablishment;
             if (target.kind != .generation) return error.UnsupportedStorageEstablishment;
             var retire: elementary.Instruction.Cursor = .{ .remaining = &.{.{
                 .operation = .{ .retire_storage = target.region },
@@ -4195,7 +4300,10 @@ pub const EffectSummary = struct {
         const tag = std.meta.activeTag(node);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, tag);
-        if (node == .suspended) std.hash.autoHash(&hash, node.suspended.until);
+        if (node == .suspended) {
+            std.hash.autoHash(&hash, node.suspended.until);
+            std.hash.autoHash(&hash, node.suspended.lifetime_only);
+        }
         switch (node) {
             .constant => |value| std.hash.autoHash(&hash, value),
             .ambient => |permission| std.hash.autoHash(&hash, permission),
@@ -4371,7 +4479,8 @@ pub const EffectSummary = struct {
             defer allocator.free(mapping);
             const symbolic = try allocator.dupe(?Selection, call.origins);
             defer allocator.free(symbolic);
-            var regions: std.AutoHashMapUnmanaged(Property, ?Target) = .empty;
+            const Query = struct { origin: Property, role: TargetRole };
+            var regions: std.AutoHashMapUnmanaged(Query, ?Target) = .empty;
             defer regions.deinit(allocator);
             var has_symbolic = false;
             var has_selected_member = false;
@@ -4381,12 +4490,15 @@ pub const EffectSummary = struct {
                 // be exact even when the observation it holds is conditional.
                 var concrete_target: ?Target = null;
                 while (true) {
-                    const region = try regions.getOrPut(allocator, selection.origin);
+                    // A stored reference must be loaded from its own slot
+                    // before asking which grant protects the final target.
+                    const role: TargetRole = if (formal.kind.isGrant() and selection.through == null and selection.member == null) .grant else .contents;
+                    const region = try regions.getOrPut(allocator, .{ .origin = selection.origin, .role = role });
                     if (!region.found_existing)
                         region.value_ptr.* = if (selection.origin.kind == .generation)
                             .{ .region = selection.origin.region, .bounded = false }
                         else
-                            try prefix.selectedStorage(allocator, selection.origin);
+                            try prefix.selectedStorage(allocator, selection.origin, role);
                     const concrete = region.value_ptr.* orelse break;
                     const member = selection.nextLoad() orelse {
                         if (concrete.kind == .generation or selection.member != null) concrete_target = concrete;
@@ -4739,7 +4851,8 @@ pub const EffectSummary = struct {
             var left = self.nodes.items[@intFromEnum(pair.left)];
             var right = other.nodes.items[@intFromEnum(pair.right)];
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
-            if (left == .suspended and left.suspended.until != right.suspended.until) return false;
+            if (left == .suspended and (left.suspended.until != right.suspended.until or
+                left.suspended.lifetime_only != right.suspended.lifetime_only)) return false;
             if (left.identityName()) |name| {
                 const right_name = right.identityName().?.*;
                 const binding = try fresh_names.getOrPut(allocator, name.*);
@@ -4993,7 +5106,7 @@ pub const EffectSummary = struct {
             if (check.use == .unloaned or check.use == .holds_copy or check.use == .holds_execution) {
                 const grant = self.resolveLeafWithInput(check.operand, mapping, overlap, input).?;
                 if (check.use == .unloaned and grant != .suspended) continue;
-                if (check.use != .unloaned and grant == .suspended and
+                if (check.use != .unloaned and grant == .suspended and !grant.suspended.lifetime_only and
                     (check.use == .holds_copy) == (grant.suspended.until == .copied) and
                     std.meta.eql(self.valueAt(grant.suspended.parts[1], mapping, input, invocation, overlap), self.valueAt(check.other.?, mapping, input, invocation, overlap))) continue;
                 return if (check.origin) |origin| .{ .failure = origin } else .disabled;
@@ -5089,7 +5202,7 @@ pub const EffectSummary = struct {
             .guard = condition,
         });
         while (pending.pop()) |pair| {
-            const value = self.nodes.items[@intFromEnum(if (predicate == .backing) self.storageTarget(pair.value) else pair.value)];
+            const value = self.nodes.items[@intFromEnum(if (predicate == .backing) self.storageTarget(pair.value, .identity) else pair.value)];
             const guard = self.nodes.items[@intFromEnum(pair.guard)];
             if (if (guarded_by_custody) guard == .vacant_custody else pair.guard == .no) continue;
             if (guard != .select) reachable = true;
@@ -5669,6 +5782,7 @@ pub const EffectSummary = struct {
     /// Check every obligation, including those on paths without an exit.
     pub fn requiresOnlyAccess(self: *const EffectSummary, bounds: AccessBounds) bool {
         for (self.checks.items) |check| {
+            if (check.use == .lend and !bounds.retains_checks) return false;
             if (check.origin == null and check.use != .copied) continue;
             const term = self.sufficientOperand(check);
             if (term != .input or term.input >= bounds.writable.capacity()) return false;
@@ -10183,7 +10297,7 @@ test "compositional storage selection keeps a shared destination across decision
     try builder.appendOutput(allocator, try builder.intern(allocator, .{ .input = 2 }));
     var effect = try builder.seal(allocator);
     defer effect.deinit(allocator);
-    try std.testing.expectEqualDeep(EffectSummary.Target{ .region = 0, .bounded = false }, (try effect.selectedStorage(allocator, origin)).?);
+    try std.testing.expectEqualDeep(EffectSummary.Target{ .region = 0, .bounded = false }, (try effect.selectedStorage(allocator, origin, .contents)).?);
 }
 
 test "compositional storage publication rejects duplicate backing destinations" {
@@ -10359,7 +10473,7 @@ test "compositional storage establishment consumes one receipt and leaves bytes 
 
     var caller = try projected.effects.items[0].composeCall(allocator, &caller_ports, &binding, null, null, 9, null);
     defer caller.deinit(allocator);
-    try std.testing.expectEqualDeep(EffectSummary.Target{ .region = 10, .bounded = false }, (try caller.selectedStorage(allocator, caller_ports[binding[9]])).?);
+    try std.testing.expectEqualDeep(EffectSummary.Target{ .region = 10, .bounded = false }, (try caller.selectedStorage(allocator, caller_ports[binding[9]], .contents)).?);
     var caller_access = access;
     caller_access.operation.access_observation.source = .stored(caller_ports[binding[9]].region);
     var caller_live = try caller.thenInstructions(allocator, &.{caller_access});
@@ -11002,7 +11116,7 @@ test "compositional subplace dependencies survive rebinding but prove no element
         try std.testing.expectEqual(i + 2, rebound.nodes.items[@intFromEnum(node.dependent.parts[0])].input);
         try std.testing.expectEqual(i, rebound.nodes.items[@intFromEnum(node.dependent.parts[1])].input);
     }
-    try std.testing.expect(try rebound.selectedStorage(a, ports[0]) == null);
+    try std.testing.expect(try rebound.selectedStorage(a, ports[0], .contents) == null);
     var compare: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .property = .{ .target = ports[1], .other = ports[3], .action = .{ .require_identity = true } } }, .diagnostic = @enumFromInt(0) },
     } };
@@ -11824,7 +11938,7 @@ test "compositional lifetime projection is idempotent and preserves the entry sn
     try std.testing.expect(twice.exitForwardsEntry(2));
     const origin = twice.nodes.items[@intFromEnum(twice.outputs.items[0])];
     try std.testing.expectEqual(@as(u32, 0), twice.nodes.items[@intFromEnum(origin.lifetime_root)].input);
-    try std.testing.expect(try twice.selectedStorage(a, ports[0]) == null);
+    try std.testing.expect(try twice.selectedStorage(a, ports[0], .contents) == null);
     var compare: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .property = .{ .target = ports[0], .other = ports[3], .action = .{ .require_identity = true } } }, .diagnostic = @enumFromInt(0) },
     } };

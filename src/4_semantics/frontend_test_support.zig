@@ -8032,6 +8032,38 @@ test "compositional worker handoff checks types before erasure without granting 
     }
 }
 
+test "compositional loan keeps hidden restrictions across a read and local completion" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Witness := (.value: Int32)
+        \\implement Deinit#(Witness) (.deinit = (.self: $&Witness) -> () {})
+        \\run := (.item: $&Int32, .ending: $&Witness) -> () {
+        \\    before ::= item&
+        \\    receipt ::= execution_begin(.storage = item)
+        \\    deinit(.self = ending)
+        \\    trusted_execution_complete(.storage = item, .witness = ~receipt)
+        \\}
+        \\via := (.item: $&Int32, .key: $&Witness, .other: $&Witness) -> () {
+        \\    restricted ::= restrict_reference#(.t: $&Int32)(.input = item, .on = key)
+        \\    run(restricted, other)
+        \\}
+        \\main := () -> () {
+        \\    cell :: Int32 = 1
+        \\    key :: Witness = (.value = 1)
+        \\    other :: Witness = (.value = 2)
+    ;
+    _ = try environment.check(.{
+        .name = "end_distinct_witness",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    via($&cell, $&key, $&other)\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "end_loan_bound",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n    via($&cell, $&key, $&key)\n}" }},
+        .diagnostic = .{ .message = "execution requires a matching live witness and storage authority", .marker = "execution_begin(" },
+    });
+}
+
 test "compositional execution disposal checks the live leaf on the cleanup edge" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
