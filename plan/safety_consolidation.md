@@ -627,6 +627,20 @@ inside cleanup. Keep unrelated outstanding loans suspended.
   moves the hidden retirement of 443X into a helper that never returns.
   An empty exit vector cannot discharge this obligation.
 
+On `0b6eb5e6d`, repeat the 497–499X protocol with both transfers
+spelled as direct moves, calls to an ordinary identity function, or
+calls through the erased relay. The second member stays hidden when
+the first crosses the boundary and the worker starts. Each accepted
+combination below also ran natively. Each rejection identified the
+destructor's counter read during the outstanding write loan.
+
+| Captures | Synchronize | Direct | Helper | Virtual |
+|---|---|---|---|---|
+| Distinct | Before second extraction | Pass | Pass | Pass |
+| Distinct | After second cleanup | Pass | Pass | Pass |
+| Aliased | Before second extraction | Pass | Pass | Pass |
+| Aliased | After second cleanup | Reject | Reject | Reject |
+
 **Calling convention in the graph.** Let R denote the rest of the domain.
 Use one structural input for a removed member and one structural output
 for an added member, independently. A closed frame owns R. An open
@@ -684,14 +698,77 @@ decision and proves closure on both growth and failure. Compare against
 these exact finite cases. Remove the register expansion when the general
 proof preserves their correlations and negative controls.
 
-**Cost check.** A local serial Debug probe unrolled three, four and five
-insertions of owners with distinct captures through helpers, then took
-all members before any cleanup. One warm CLI object build per width
-reported 208, 309 and 629 ms in GlobalSafety and 121–141 MB peak
-process RSS. The compiler also performed unrelated frontend and codegen
-work. These are small stress observations, insufficient to establish a
-scaling law. Measure the live alternatives on extraction before expanding
-the exact population representation further.
+**Intermediate cost at `0b6eb5e6d`.** Repeat the audit workload with
+the [Item, put and take](../tests/feature_tests/_support/opaque_row/row.rg)
+definitions in the same source module. In a helper with a borrowed
+allocation, unroll N locals and N owners. Owner i has weight i and
+captures counter i modulo K, spelled as a direct reference. Mark empty,
+put all N, take all N into separate locals, mark empty, then destroy
+the results in order. Call the helper twice on an eight-slot C heap
+allocation. Build each module once in Debug with one frontend job,
+`--stats` and `--just-emit-obj`. Use the same on-disk caches throughout.
+
+Temporary counters in [closeFrame](../src/4_semantics/safety/effect_summary.zig)
+sampled the helper. Peak counts distinct alternatives at one destination
+immediately after a successful edge reaches the header index, before
+the next join reduction. Visits count dequeued block/alternative pairs.
+Exit counts alternatives after the final frame reduction, still before
+function interface projection. GlobalSafety time covers the whole module.
+RSS is the CLI process maximum in MiB, including unrelated compiler work.
+These single observations are diagnostic, with instrumentation removed
+from the published compiler.
+
+| N | K | Peak | Visits | Exit | GlobalSafety ms | RSS MiB |
+|---|---|---|---|---|---|---|
+| 3 | 1 | 3 | 57 | 1 | 185 | 136 |
+| 3 | 3 | 6 | 100 | 3 | 212 | 116 |
+| 4 | 1 | 6 | 93 | 1 | 202 | 116 |
+| 4 | 4 | 24 | 254 | 4 | 308 | 117 |
+| 5 | 1 | 10 | 154 | 1 | 253 | 116 |
+| 5 | 5 | 60 | 719 | 5 | 632 | 118 |
+| 6 | 1 | 20 | 264 | 1 | 328 | 116 |
+| 6 | 2 | 64 | 721 | 2 | 621 | 119 |
+| 6 | 3 | 144 | 1,443 | 3 | 1,113 | 122 |
+| 6 | 4 | 224 | 2,039 | 4 | 1,533 | 125 |
+| 6 | 5 | 300 | 2,628 | 5 | 2,061 | 124 |
+| 6 | 6 | 360 | 3,229 | 6 | 2,703 | 125 |
+| 7 | 1 | 35 | 471 | 1 | 508 | 118 |
+| 7 | 7 | 1,260 | 13,297 | 7 | 12,268 | 217 |
+
+Every entry reported one alternative. At N = 7 both helpers had 142
+blocks. Changing K from one to seven grew their ports from 291 to 333
+and their peak by 36 times. Even identical captures leave many choices
+of vacant registers. The experiment exposes intermediate growth before
+any loop or recursive call. It does not establish a general growth law.
+
+**Next representation gate.** Stop expanding the exact row. Express
+extraction as a guarded split into one actual member and a remainder.
+Keep the member's observation and optional token on the same selection.
+Two simultaneously extracted members consume distinct positions. To
+justify concurrent use of their captures the proof also needs the
+relation between those captures. Challenge an arbitrary other member
+against the selected one, including an aliasing substitution at a later
+call. A unary set of possible targets loses the distinction between 497
+and 499X. A consumed member must leave the remainder exactly once,
+including on paths that immediately transfer it to a new domain.
+
+Require the [finite interface proof](resource_authority.md#finite-interfaces-for-loops-and-recursion)
+before accepting repeated net growth. Fix roles for the entry, named
+members, domain, backing, lifetime bound, pending grants and arbitrary
+retained obligations. Track presence and exhaustion separately from
+custody. For each back edge prove `Id ⊔ (H then Back) ⊑ H` under every
+admissible input binding, including newly issued obligations and
+violations on nonreturning paths. Check every member of a recursive
+group against the same candidate summaries. A missing proof must
+remain explicit. An iteration count, a vacant register or identical
+published entry sizes cannot discharge these checks.
+
+Retire exact routing only after the replacement preserves 438–449 and
+497–499X, composes through wrappers without identifying indices and
+avoids enumerating all possible residual subsets in the one-capture
+series. Compare the peak, visits, total time and memory at fixed N
+while varying K. Include the size of any new symbolic constraints to
+detect moving the expansion into a single graph.
 
 **Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
 the selection, alias the captures, refuse the transfer and terminate
