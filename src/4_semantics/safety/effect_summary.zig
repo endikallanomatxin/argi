@@ -943,8 +943,18 @@ pub const EffectSummary = struct {
                 if (!edge.control and edge.relation == .identity and edge.read < self.effect.ports.len and edge.write < self.effect.ports.len) {
                     const kind = self.effect.ports[edge.read].kind;
                     if (kind.followsStorageAlias() and self.effect.ports[edge.write].kind == kind) {
-                        const hit = self.effect.nodes.items[@intFromEnum(edge.value)];
-                        const miss = self.effect.nodes.items[@intFromEnum(edge.fallback)];
+                        var hit = self.effect.nodes.items[@intFromEnum(edge.value)];
+                        var miss = self.effect.nodes.items[@intFromEnum(edge.fallback)];
+                        // The same restriction applied to equal grants is
+                        // equal too. Keep distinct receipts and phases apart.
+                        while (hit == .suspended and miss == .suspended and
+                            hit.suspended.until == miss.suspended.until and
+                            hit.suspended.lifetime_only == miss.suspended.lifetime_only and
+                            hit.suspended.parts[1] == miss.suspended.parts[1])
+                        {
+                            hit = self.effect.nodes.items[@intFromEnum(hit.suspended.parts[0])];
+                            miss = self.effect.nodes.items[@intFromEnum(miss.suspended.parts[0])];
+                        }
                         if (hit == .input and hit.input == edge.write and miss == .input and miss.input == edge.read)
                             return edge.fallback;
                     }
@@ -1997,8 +2007,8 @@ pub const EffectSummary = struct {
         return coordinates;
     }
 
-    // Hold only the new DAG roots until all sibling projections have
-    // observed the old value. No extra interface coordinates survive.
+    // Hold new DAG roots until every sibling copy or grant has read
+    // the same pre-state. No extra interface coordinates survive.
     const ParallelCopy = struct {
         const Update = struct { port: u32, kind: Property.Kind, value: Id };
         pending: std.ArrayList(Update) = .empty,
@@ -2172,15 +2182,31 @@ pub const EffectSummary = struct {
                     if (!try builder.checkAvailable(allocator, receipt, true, site))
                         return false;
                     const token = try builder.read(allocator, receipt, ports);
-                    for ([_]Property.Kind{ .read_authority, .authority }) |kind| {
-                        const port = coordinates.get(.{ .region = loan.region, .kind = kind }) orelse return error.InvalidInterface;
+                    const targets = loan.grants();
+                    // The submitter reclaims its source on copy. Captures
+                    // survive until completion. Only shared reads with the
+                    // same lifetime can use a common grant.
+                    if (loan.phase == .lend) for (targets, 0..) |target, i| {
+                        if (target.sharedCapture()) continue;
+                        for (targets, 0..) |other, j| {
+                            if (i == j or (j < i and !other.sharedCapture())) continue;
+                            if (!try builder.requireSeparate(allocator, coordinates, .{
+                                .{ .region = target.region, .kind = .authority },
+                                .{ .region = other.region, .kind = .authority },
+                            }, .overlap, loan.separation orelse site)) return false;
+                        }
+                    };
+                    // One handoff. Every grant reads the same pre-state,
+                    // including when two reads name the same storage.
+                    for (targets) |target| for ([_]Property.Kind{ .read_authority, .authority }) |kind| {
+                        const port = coordinates.get(.{ .region = target.region, .kind = kind }) orelse return error.InvalidInterface;
                         const prior = try builder.read(allocator, port, ports);
-                        const shared = loan.mode == .read and kind == .read_authority;
+                        const shared = target.mode == .read and kind == .read_authority;
                         const claim = loan.phase != .lend and !shared;
                         // A reader only borrows read access. Writes remain
                         // suspended until the last matching reader returns,
                         // even if the original grant was already absent.
-                        const restrict_only = loan.phase == .lend and loan.until == .completed and loan.mode == .read and kind == .authority;
+                        const restrict_only = loan.phase == .lend and target.sharedCapture() and kind == .authority;
                         if (!restrict_only and !try builder.recordCheck(allocator, .{
                             .operand = prior,
                             .other = if (claim) token else null,
@@ -2188,17 +2214,18 @@ pub const EffectSummary = struct {
                             .origin = site,
                             .use = if (loan.phase == .lend and kind == .read_authority)
                                 .lend
-                            else if (!claim) .predicate else if (loan.until == .copied) .holds_copy else .holds_execution,
+                            else if (!claim) .predicate else if (target.until == .copied) .holds_copy else .holds_execution,
                         })) return false;
                         if (shared) continue;
                         switch (loan.phase) {
-                            .lend => try builder.write(allocator, port, kind, try builder.intern(allocator, .{
-                                .suspended = .{ .parts = .{ prior, token }, .until = loan.until },
+                            .lend => try copies.write(allocator, builder, true, port, kind, try builder.intern(allocator, .{
+                                .suspended = .{ .parts = .{ prior, token }, .until = target.until },
                             })),
-                            .enter_worker => try builder.write(allocator, port, kind, if (loan.mode == .exclusive) .yes else .no),
+                            .enter_worker => try copies.write(allocator, builder, true, port, kind, if (target.mode == .exclusive) .yes else .no),
                             .require => {},
                         }
-                    }
+                    };
+                    try copies.commit(allocator, builder);
                     continue;
                 },
                 .end_storage_lifetime, .retire_storage => {

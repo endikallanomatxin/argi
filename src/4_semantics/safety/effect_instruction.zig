@@ -261,21 +261,45 @@ pub const Instruction = struct {
     /// ordinary completion needs only the receipt. A named restoration
     /// additionally checks that it is returning this particular loan.
     pub const LoanMode = enum { read, exclusive };
-    pub const Loan = struct {
+    pub const Grant = struct {
         region: u32,
-        receipt: Property,
         mode: LoanMode,
         until: LoanEnd,
+
+        /// The copy source must be reusable at a different deadline.
+        pub fn sharedCapture(self: Grant) bool {
+            return self.mode == .read and self.until == .completed;
+        }
+    };
+    pub const Loan = struct {
+        receipt: Property,
         phase: enum { lend, enter_worker, require },
+        targets: union(enum) { one: Grant, many: []const Grant },
+        separation: ?DiagnosticId = null,
+
+        pub fn grants(self: *const Loan) []const Grant {
+            return switch (self.targets) {
+                .one => |*target| @as(*const [1]Grant, target),
+                .many => |targets| targets,
+            };
+        }
+
+        pub fn instruction(self: Loan, diagnostic: DiagnosticId) !Instruction {
+            if (self.receipt.kind != .execution_receipt) return error.InvalidProperty;
+            for (self.grants()) |target| {
+                if (target.until == .copied and (self.phase == .enter_worker or target.mode != .read))
+                    return error.InvalidProperty;
+            }
+            return .{ .operation = .{ .loan = self }, .diagnostic = diagnostic };
+        }
     };
 
     pub fn executionLoan(mode: LoanMode, region: u32, receipt: Property, until: LoanEnd, phase: @FieldType(Loan, "phase"), diagnostic: DiagnosticId) !Instruction {
-        if (receipt.kind != .execution_receipt or (until == .copied and (phase == .enter_worker or mode != .read)))
-            return error.InvalidProperty;
-        return .{
-            .operation = .{ .loan = .{ .region = region, .mode = mode, .receipt = receipt, .until = until, .phase = phase } },
-            .diagnostic = diagnostic,
-        };
+        return Loan.instruction(.{
+            .targets = .{ .one = .{ .region = region, .mode = mode, .until = until } },
+            .receipt = receipt,
+            .phase = phase,
+        }, diagnostic);
     }
 
     /// One receipt can suspend several grants. Check every named

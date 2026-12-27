@@ -10,6 +10,34 @@ The controls and limits below concern the implementations at the cited
 revisions. In particular a successful loan demonstrates neither ownership
 handoff nor a closed proof for an arbitrary population of owners.
 
+## Separation at handoff
+
+The [inference boundary](resource_authority.md#when-separation-matters)
+applies before asking the caller for a proof. The previous packet
+lowering emitted an overlap test for **every** pair of references,
+including two readers. Deleting those checks alone left the worker
+claiming each grant against the state changed by the previous claim.
+
+* One loan now checks its targets against the same entry state on
+  issuance and on worker admission. It commits their restrictions
+  together. The copy source must be reusable earlier and stays separate.
+  An exclusive capture still requires separation from every other
+  capture. Multiple ordinary aliases within a sequential body remain
+  legal. Relaxing admission of overlapping exclusive captures would
+  require a single combined grant for their common footprint.
+* Equal places under the same restriction have equal grants. Fold the
+  corresponding alias choice only with matching receipts, deadlines and
+  lifetime roles over the respective entry grants. Never merge the
+  observations or their bounds. For `n` readonly captures the handoff
+  needs `n` source checks and zero capture-pair checks. This counts
+  predicates, not total work. Graph reads still consider possible
+  aliasing writes.
+* [485](../tests/feature_tests/concurrency/485_aliased_packet_readers/main.rg)
+  passes the same target under two witnesses and a second receipt.
+  486X ends a witness too early, 487X lends a conflicting writer and
+  488X writes with one reader outstanding. Keep all three failures at
+  the conflicting operation. None needs an assumption of disjointness.
+
 ## Returned selections
 
 [Concurrency 479](../tests/feature_tests/concurrency/479_returned_selection_wait/main.rg)

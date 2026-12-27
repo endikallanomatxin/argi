@@ -348,38 +348,40 @@ pub const FunctionEffects = struct {
 
     /// Only the issuing and worker sides need the typed packet. After
     /// erasure the sealed receipt alone identifies the suspended grants.
-    fn packetLoans(
+    fn packetLoan(
         graph: *const Graph.GlobalSemanticGraph,
-        allocator: std.mem.Allocator,
-        operations: *std.ArrayList(effect_instruction.Instruction),
+        scratch: std.mem.Allocator,
         inputs: []const Port,
-        source_region: u32,
         receipt: Property,
-        event: enum { lend, enter_worker },
         diagnostic: DiagnosticId,
-    ) !void {
+        event: union(enum) { lend: DiagnosticId, enter_worker },
+    ) !effect_instruction.Instruction {
+        const I = effect_instruction.Instruction;
+        var grants: std.ArrayList(I.Grant) = .empty;
         var source_found = false;
         for (inputs) |port| {
             if (port.property.kind != .generation) continue;
-            const source = port.property.region == source_region;
+            const source = port.projections.len == 0;
             if (source) {
                 if (source_found) return error.InvalidInterface;
                 source_found = true;
+                if (event == .enter_worker) continue;
             }
-            if (event == .enter_worker and source) continue;
             const shape = value_shape.describe(graph, try Publisher.portType(graph, port));
             if (shape != .reference) return error.InvalidInterface;
-            const mode: effect_instruction.Instruction.LoanMode = if (source or shape.reference.mutability != .read_write) .read else .exclusive;
-            try operations.append(allocator, try effect_instruction.Instruction.executionLoan(
-                mode,
-                port.property.region,
-                receipt,
-                if (source) .copied else .completed,
-                if (event == .lend) .lend else .enter_worker,
-                diagnostic,
-            ));
+            try grants.append(scratch, .{
+                .region = port.property.region,
+                .mode = if (source or shape.reference.mutability != .read_write) .read else .exclusive,
+                .until = if (source) .copied else .completed,
+            });
         }
         if (!source_found) return error.InvalidInterface;
+        return I.Loan.instruction(.{
+            .targets = .{ .many = grants.items },
+            .receipt = receipt,
+            .phase = if (event == .lend) .lend else .enter_worker,
+            .separation = if (event == .lend) event.lend else null,
+        }, diagnostic);
     }
 
     /// One publication session per immutable Semantic Graph.
@@ -562,6 +564,8 @@ pub const FunctionEffects = struct {
             var paths: std.heap.ArenaAllocator = .init(allocator);
             errdefer paths.deinit();
             var next_region = storage_formals.items.len;
+            var edge_arena = std.heap.ArenaAllocator.init(allocator);
+            defer edge_arena.deinit();
             const loan_boundary = signature.safety_primitive;
             if (loan_boundary == .execution_refuse or loan_boundary == .execution_start or loan_boundary == .execution_complete) {
                 const start = loan_boundary == .execution_start;
@@ -626,23 +630,12 @@ pub const FunctionEffects = struct {
                 defer operations.deinit(allocator);
                 // Keep the source readable but stable until the synchronous
                 // copy or refusal. Only captures enter the worker branch.
-                const count = boundary.items.len;
-                for (0..count) |i| {
-                    const leaf = boundary.items[i];
+                for (boundary.items) |leaf| {
                     if (leaf.property.kind != .generation) continue;
                     const region = leaf.property.region;
                     if (leaf.projections.len == 0)
                         try appendAccessCheck(allocator, &sites, &operations, null, DiagnosticSite.read_occupancy_step, booleanCheck(region, .occupancy));
                     try requireLiveObservation(allocator, .{ .region = region, .observation = .{ .region = region, .kind = .generation_snapshot } }, null, &sites, &operations);
-                    // The submitter can still copy the packet. Its bytes and
-                    // each exclusive loan must be disjoint during that copy.
-                    for (boundary.items[0..i]) |prior| {
-                        if (prior.property.kind != .generation) continue;
-                        try operations.append(allocator, .{
-                            .operation = .{ .require_separation = .{ .relation = .overlap, .operands = .{ prior.property, leaf.property } } },
-                            .diagnostic = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step),
-                        });
-                    }
                 }
                 var outputs: std.ArrayList(Port) = .empty;
                 defer outputs.deinit(allocator);
@@ -669,7 +662,12 @@ pub const FunctionEffects = struct {
                         };
                         try operations.append(allocator, .{ .operation = .{ .property = .{ .target = port.property, .action = action } }, .diagnostic = denied });
                     }
-                    if (packet) try packetLoans(graph, allocator, &operations, boundary.items[0..count], boundary.items[0].property.region, receipt.property, .lend, denied) else try operations.append(allocator, try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[0].property.region, receipt.property, .completed, .lend, denied));
+                    try operations.append(allocator, if (packet)
+                        try packetLoan(graph, edge_arena.allocator(), boundary.items, receipt.property, denied, .{
+                            .lend = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step),
+                        })
+                    else
+                        try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[0].property.region, receipt.property, .completed, .lend, denied));
                 }
                 const inputs = try boundary.toOwnedSlice(allocator);
                 errdefer allocator.free(inputs);
@@ -828,8 +826,6 @@ pub const FunctionEffects = struct {
                 try appendValuePorts(graph, allocator, paths.allocator(), binding, ty, &next_region, &ports, &boundary, .input);
             }
 
-            var edge_arena = std.heap.ArenaAllocator.init(allocator);
-            defer edge_arena.deinit();
             const Uses = struct {
                 address: enum { none, read, write } = .none,
                 field_address: bool = false,
@@ -3290,7 +3286,7 @@ pub const FunctionEffects = struct {
                 } } });
             }
             const mismatch: DiagnosticId = @enumFromInt(worker.diagnostic_sites.len);
-            try packetLoans(self.graph, scratch, &grants, lend.inputs, lend.inputs[0].property.region, receipt, .enter_worker, mismatch);
+            try grants.append(scratch, try packetLoan(self.graph, scratch, lend.inputs, receipt, mismatch, .enter_worker));
             var entry = try prior.thenInstructions(allocator, grants.items);
             defer entry.deinit(allocator);
             for (worker.effects.effects.items) |*alternative| {

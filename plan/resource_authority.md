@@ -175,6 +175,54 @@ When two plausible programs need opposite conclusions from the same
 exposed information, find the smallest fact that distinguishes them
 and expose it at the producer. Do not search more caller bodies.
 
+### When separation matters
+
+Start with the operation and its lifetime. Two ordinary mutable
+references can name the same place. Keep their observations separate
+and apply their effects in order, even if an earlier write changes what
+a later read sees. Require separation when the operation relies on it,
+for example moving a live value into a vacant slot, or reserving storage
+against another execution's incompatible access. Two readers can share
+one target. Check the validity and bounds of **both** routes.
+
+Use the cheapest sufficient evidence.
+
+1. Compare typed places and checked grants. Respect overlapping layouts,
+   including unions. Different names, addresses of handles, logical keys
+   or indices alone prove nothing about the selected bytes. A wrapper
+   can carry a conditional requirement on its evaluated arguments.
+2. With no finer bound, reserve the enclosing grant. Ordinary collection
+   use and handing the whole range to one worker need no partition proof.
+   Never assume two unknown selections are independent. If the operation
+   needs independence and it is missing, reject it without inserting a
+   runtime check.
+3. If the implementation needs *simultaneous independent* access, let
+   it justify the split where it knows the layout. It can check the split
+   in Argi or take responsibility at an audited primitive. Trust only
+   containment and non-overlap of these evaluated extents within this
+   live parent. A one-use promise ends at the operation. For reusable
+   results, restrict the parent and return bounded child grants. A saved
+   parent alias cannot bypass the restriction. An unrelated third view
+   still needs its own coverage. Retiring a bound invalidates dependent
+   observations even after all workers return.
+
+For example, a library can validate a cut against a slice it controls
+and return two views for parallel work. Its summary carries their
+common parent, restricted authority and separate footprints. A worker
+receipt restores only its own grant. Neither the cut nor a successful
+join proves initialization, cancels cleanup or supplies synchronization
+for an unrelated resource. Zero-byte slots still have logical duties.
+`$$&T` permits operations under the defining module's synchronization
+promise. It cannot certify this split.
+
+Do not add an ambient `trust_disjoint(a, b)`, a global table of range
+pairs, a general arithmetic solver or a new pointer kind just to express
+this. First exercise the existing operation with a whole grant. Introduce
+an explicit partition transition only when a real client needs two
+independently usable results. Require the same interface for an external
+library and for core. This is a design constraint, not a claim that
+arbitrary range splitting is implemented.
+
 ### The minimum interface
 
 The following are semantic signatures for the target design. They specify
