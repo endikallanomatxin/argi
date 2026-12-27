@@ -57,6 +57,65 @@ construction and import paths. Then remove the dependence on the set of
 candidates in the calling unit. Neither a unique descriptor nor proof
 about one receiver can authorize a different receiver's hidden references.
 
+## Carrying a stronger guarantee without splitting every type
+
+Consider [String](../core/strings/string.rg). One constructor takes
+`Virtual#(Allocator)` and another takes `$$&CAllocator`. The
+[C allocator](../core/memory/heap_allocation/CAllocator.rg) can capture
+the FFI capability directly or capture the shared provider for release.
+The [erased release interface](../core/memory/heap_allocation/Deallocator.rg)
+currently declares `where {}`. Even an isolated native free with a closed
+access bound does not establish those properties for that erased method.
+Special constructors for each transferable allocator would multiply
+across every collection and wrapper.
+
+The design target is a **verified guarantee on the particular operation**
+carried by a value. Keep the common data representation. This is a
+proposed extension where the existing contract cannot state the relation.
+
+1. At construction, allow a provider to opt into a stronger public bound
+   on a method, using the existing access, isolation and capture rules.
+   Verify every implementation claiming that bound. The ordinary weaker
+   contract remains usable alone. Never infer the stronger public promise
+   from one implementation body being available.
+2. Let a factory promising that capability on success bind it to the
+   release operation in the returned owner. The capability can differ
+   from the factory receiver. Prove that relation on every success.
+   No output promise follows merely from the factory being safe to call
+   concurrently. A pure forwarding helper transports the evidence with
+   the value. A method returning a newly chosen provider has to promise
+   the bound again.
+3. Keep the stronger method contract as a static requirement on an
+   operation through a formal role. A wrapper forwards that requirement
+   rather than specializing its body per provider. At a join retain only
+   guarantees common to all possibilities under the surviving guard.
+   Changing the release handle changes its evidence. No table lookup
+   or authentication by pointer comparison is implied.
+4. At a worker boundary require the stronger declared view for every
+   operation actually needed, including cleanup. Apply its declared
+   footprint and isolation, then check actual authority and affinity.
+   A caller with only the base contract cannot upgrade it by assertion.
+   It may keep the owner local and lend a bounded payload instead.
+
+First try expressing this as ordinary contract evidence attached to a
+known result role. If that cannot survive a private result layout, require
+an explicit refined capability selected before erasure. Do not silently
+change the [existing dispatch rule](../description/134_virtual_types.md#access-bounds).
+The two-pointer handle need not grow for facts proved at construction.
+If selection really depends on a runtime property, the library must
+expose a checked result distinguishing success and failure or decline
+the stronger operation. Retire provider-specific constructor families
+only once the common API can communicate the guarantee.
+
+**Discriminating case.** Build two Strings through identical helper code.
+One can release only on its origin. The other can release remotely.
+Move either through a choice, an erased exact forwarder and a collection.
+If the choice is still known the selected guarantee can survive. An
+arbitrary extraction with no common guarantee cannot authorize worker
+cleanup. A collection meant to support that operation can instead require
+the bound at every insertion and edit. One unchecked mutation through a
+saved reference would invalidate the whole argument.
+
 ## Implementation map and confirmed gaps
 
 Start from descriptor validation in

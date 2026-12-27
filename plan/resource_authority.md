@@ -24,7 +24,8 @@ a soundness proof. The [language description](../description/34_safety_model.md)
 defines intended behavior. The [integration record](safety_consolidation.md#cross-boundary-evidence)
 distinguishes existing demonstrations from open obligations.
 
-[Language choices](#language-choices) · [Inference and primitives](#where-inference-stops) ·
+[Language choices](#language-choices) · [Inference](#when-to-ask-the-programmer) ·
+[Primitives](#the-minimum-interface) · [Contract guarantees](#what-must-survive-a-public-interface) ·
 [Kernel](#the-transition-kernel) ·
 [Effects](#what-a-function-must-publish) · [Hidden members](#a-population-of-live-values) ·
 [Execution](#execution-and-publication) · [Closure](#finite-interfaces-for-loops-and-recursion) ·
@@ -103,6 +104,64 @@ contract. Even a verified precondition on a function cannot authorize
 its own caller. A private assumption disappears at the operation. Only
 ordinary consequences can appear in the summary.
 
+### When to ask the programmer
+
+Use three distinctions to decide where a missing fact belongs.
+
+* **Observable to an ordinary caller.** Infer exact forwarding, projected
+  references, moves, captures, cleanup and authority demands under the
+  program's existing choices. Preserve a requirement such as “writing
+  through this input requires it to be outside that outstanding loan”.
+  Check it on the actual inputs. Reject a wrapper that silently strengthens
+  a declared interface, even when today's callers happen to satisfy it.
+* **Required after hiding a representation.** Publish the weakest
+  checked relation sufficient for the client. A function returning a
+  borrowed element need only communicate a valid observation and its
+  bounds if the client just reads it. To write in parallel the caller
+  needs coverage and separation as well. Make a library operation produce
+  two related views. Do not ask the end user to state a fact about the
+  library's internal indices.
+* **Known only from an algorithm or external service.** Require evidence
+  at the decision itself. Keep numeric tests and failure handling in
+  ordinary Argi. The trusted operation may bind that decision to a
+  specific position, partition or event. Never infer meaning from the
+  name of a predicate, the shape of an index loop or an error code.
+
+**A safe wrapper owns the entire premise.** For example, an external
+library might take a pointer and a caller-supplied length, test `i < len`
+and use a trusted offset. That proves no relationship between `len` and
+the actual backing. The wrapper must receive a bounded view, validate
+against authenticated geometry, or remain an explicitly audited
+low-level interface. Wrapping a trusted operation in an ordinary
+function does not establish a safe abstraction.
+
+Keep a reviewable inventory at the originating declarations and calls.
+Record the promised fact, its operand and version, why it is true,
+which writers or callbacks can falsify it and the resulting transition.
+Distinguish a private representation premise discharged by the module
+from an obligation on its caller. The latter must be expressible in
+the checked interface or visibly manual at the public boundary. The
+current [authentication rule](../description/34_safety_model.md#trusted-boundary)
+recognizes core declarations. It cannot certify the truth of a library's
+promise. A naming convention alone cannot enforce that distinction.
+Prefer explicit acknowledgement at the particular low-level call when
+an API still relies on a human promise. Resolve the operation before
+checking that acknowledgement. A generic default, implicit copy,
+destructor, operator, erased implementation or assumed argument cannot
+silently add a manual obligation for an ordinary client. Such a provider
+needs a checked or audited wrapper that takes responsibility itself.
+Never use an unchecked lexical block to authorize unrelated operations.
+The spelling and compatibility of this rule remain open.
+
+**Hard limit on inference.** Accept an automatic rule when it follows
+from the typed operation, is stable under every admitted substitution,
+and has a terminating representation at a cycle. Keep optional precision
+improvements local. Adding an optimizer, changing inlining, importing
+another provider or warming a cache must not be required for acceptance.
+When two plausible programs need opposite conclusions from the same
+exposed information, find the smallest fact that distinguishes them
+and expose it at the producer. Do not search more caller bodies.
+
 ### The minimum interface
 
 The following are semantic signatures for the target design. They specify
@@ -112,7 +171,7 @@ spelling where it already supplies all required inputs.
 
 | Transition | Irreducible evidence | Checked consequence |
 | --- | --- | --- |
-| Acquire physical storage | A producer reports success for this extent, alignment, origin and release policy. External imports audit those facts and separation from conflicting live grants | Success issues a spendable receipt. Failure issues none. Two copies of the address cannot spend it twice |
+| Acquire physical storage | A producer reports success for this extent, alignment and origin. External imports audit those facts and separation from conflicting live grants | Success issues a spendable receipt. Failure issues none. Two copies of the address cannot spend it twice. The receipt alone has no release policy |
 | Establish or partition | Spend that receipt or restrict a live parent grant to an authorized extent. The implementation justifies physical containment and any claimed separation | Establish a range with its own end condition. A child retains the parent dependency and restricts conflicting parent uses. Neither route initializes elements |
 | Select a position | A range, layout, logical key and lifetime bound with justified physical geometry | Produce a repeatable handle. Check the original backing and bound again at use. No load or custody follows from selection |
 | Use a hidden position | Bind a position to the current domain with a vacancy or membership premise. Give both endpoints for relocation | Temporarily expose a vacant destination or the actual member and residual domain. Perform the ordinary operation and account for the remainder on every continuation |
@@ -137,8 +196,8 @@ as long as they do.
   bounded child derivation through public operations for external owners.
   Only authenticated producers may issue receipts. A raw pointer plus
   a lifetime anchor supplies no independent acquisition. Keep inherited
-  address integration limited
-  to its declared physical promise and the rights of its source.
+  address integration limited to its declared physical promise and
+  the rights of its source.
 * Use [one position representation](../core/memory/MaybeUninit.rg) for
   potentially vacant storage. A handle copy repeats a designation.
   A copy of an already authorized transfer still names the same duty.
@@ -425,6 +484,26 @@ represented obligation and footprint. Shared operations must preserve a
 protocol invariant under interference. Keep other reentrant or concurrent
 traces unsupported until they have a checked or audited interface.
 
+**Where a final relation loses information.** Compare two functions
+that temporarily remove a member, restore it, then return. One invokes a
+caller-supplied callback while the slot is vacant. The other invokes it
+after restoring the slot. Even an identical final map and identical set
+of touched locations cannot establish interchangeability. The callback
+might read that very slot. For a known callback compose the actual
+transition at invocation. For an unknown one compose its checked bound
+there, including permitted retention and reentry. Before dropping the
+intermediate state, prove either that it is inaccessible to all permitted
+callbacks or that every accessible invariant holds at that point.
+Apply the same rule to a destructor, allocation attempt, synchronous
+inline execution or wait that runs other work.
+
+This sets a limit on the three relations above. They describe a closed
+interaction once the external actions have been accounted for. A plain
+post-state and footprint cannot summarize an open protocol with arbitrary
+callbacks. Keep a bound continuation in the interface if the client must
+choose it later, or reject that abstraction. A foreign access declaration
+alone never supplies a callback or retention protocol.
+
 ### Composition and erasure
 
 Use one interface of typed roles, guarded equalities, requirements and
@@ -485,15 +564,58 @@ meet a closed bound. Without proved order, authorize all public accesses
 at entry. Foreign access bounds remain audited and cannot license hidden
 reference writes, acquisition, callback isolation or publication.
 
-`owns(result)` promises no origin. `transfers` can preserve a specific
-input. The [Allocator contract](../core/memory/heap_allocation/Allocator.rg)
-describes an owning success with dependencies. To prepare typed storage
-after erased success, the caller also needs **a usable range under its
-control**. Prefer a checked output condition on a public role. Each
-producer must establish the actual phase, exclusions, dependencies and
-release duties. A grant to establish storage and an already established
-child range support different operations. Neither implies a new physical
-allocation. Validate sizes in library code.
+### What must survive a public interface
+
+Respect the direction of each [existing clause](../description/134_virtual_types.md#safety-across-implementations).
+A permission overapproximates what an implementation may do. A guarantee
+must hold on every applicable return. Never upgrade one to the other
+after substitution.
+
+| What a caller needs | Enough evidence | Tempting but insufficient |
+| --- | --- | --- |
+| Keep a possibly borrowed result usable | Bound all possible dependencies and retain their observations | A live receiver with an expired captured target |
+| Write to the original input via the output | Exact referent relation such as `refers_to` plus current authority | `depends_on` allows other origins |
+| Recover the same by-value owner | `transfers` with the actual leaves and obligations | `owns` permits fresh ownership |
+| Destroy an owner extracted from hidden storage | A valid result with all possible release duties and dependencies, checked on every alternative | `from_storage` alone permits dependencies. It cannot identify a member or guarantee ownership |
+| Discharge the source population | Proved `empties` after all applicable cleanup, with the member routes accounted for | `retains` permits retention or disposal. A lookup miss gives no global information |
+| Use a range returned by an erased provider | An established range bound to a result role and an accessible grant over its usable extent | `owns`, a raw address, or a fresh temporal identity |
+| Act after a wait | A guarantee for the matching invocation and phase, including publication and remaining result custody | A successful method call, a completed sibling or an access bound |
+
+**Example of the missing positive guarantee.** The current
+[Allocator contract](../core/memory/heap_allocation/Allocator.rg)
+allows an owning success with dependencies. A heap can create a backing,
+an arena can delegate a subrange and a pool can reissue a retired slot.
+Requiring a fresh physical allocation excludes two of these. Assuming
+that every instance of the result type contains an accessible range
+would grant access without evidence.
+
+Prefer a checked guarantee on the success payload identifying a range
+under its control. Use an existing explicit resource carrier in the
+public result when it suffices. For private layouts allow an abstract
+output role mapped at construction, analogous to the named receiver
+region. Bind the backing coverage, parent restrictions, lifetime,
+usable mode and release disposition together. The provider may hide the
+exact base. The library still checks actual size and alignment before
+access. The checker must distinguish an unspent acquisition from an
+established range. The former cannot be read. The latter cannot be spent
+to establish a second independent range. Require this same distinction
+when a result crosses a recursive or generic boundary.
+
+Require a separate bound for what the provider can do **during** the
+call. A result guarantee cannot stop an allocator from calling back
+into the growing collection. For a provider with unknown effects keep
+the collection closed during the call, check all possible impacts,
+then revalidate the saved operands or reject the operation. Do not
+strengthen `where {}` or inspect one lucky dispatch target.
+
+**An owner retains its own operation requirements.** A factory can be
+portable while its release method is confined. Preserve an operation's
+proved access bound, execution requirements and capture mapping on the
+particular value. Use the common guarantee after joining values unless
+a surviving guard distinguishes them. If a contract leaves portability
+unspecified, sequential use can still work. Remote use requires a
+stronger checked interface or a different provider. Do not synthesize
+a runtime provider lookup to save a static proof.
 
 ## A population of live values
 
@@ -522,20 +644,14 @@ contents and captures on each exit. This uses a restricted form of
 
 ### What the implementer supplies
 
-| Boundary | Author's evidence at this operation | Checker obligation |
-| --- | --- | --- |
-| Reserve and establish | Successful acquisition, authorized child partition or explicitly trusted physical import. Range and alignment checks | Spend the matching receipt, create a root or retain the parent. Failure grants nothing. Discarding an unused receipt does not free storage |
-| Select | Range, logical position, layout and additional lifetime bounds | Preserve backing and anchor. A repeatable position grants no access to contents |
-| Open | Membership or vacancy under the private representation, plus physical separation where required | Match the current domain and position. Check access, lifetime and occupancy evidence. Preserve the actual leaves. Reject a known contradiction |
-| Traverse | The physical selection covers the remaining domain as described below | Check both alternatives, the action on the selected value and the remaining responsibility |
-| External execution | Audited event for the specific start, refusal or synchronization | Check actor, identity, phase, actual transfers and disposal |
-
-Expose authenticated public operations equally to external implementers.
-Leave arithmetic, free lists, initialized prefixes and scheduler behavior
-to the library. It can check the premise explicitly or rely on its
-private invariant. Audit every writer, including privileged peers. A
-false premise can break safety. Only ordinary effects and outstanding
-obligations escape. No retroactive trust or implicit runtime checks.
+Use the [minimum interface](#the-minimum-interface) equally inside and
+outside core. The first grant of administration for a population needs
+a vacant range, an authorized partition or a transfer of an existing
+set of values and their duties. An imported initialized representation
+needs explicit foreign evidence for those values and their dispositions.
+A lifetime anchor, an empty struct and a second pointer into the same
+bytes cannot each establish a new population. Repacking or changing
+element layout first accounts for live occupants and outstanding views.
 
 **Position.** [Current selection](../core/memory/heap_allocation/StorageRange.rg)
 exposes `$&T` before occupancy is established. Prefer the
@@ -553,26 +669,45 @@ A mutable projection must record new captures and cannot leave a hidden
 hole. Retain all possible external dependencies, even stale ones, until
 exhaustion. A member can block destruction of a root owned by another.
 
-**Exhaustion.** The candidate addition for storage is a trusted selection with
-two cases on the *incoming* domain, `empty | selected(k, v, R)`. The
-library vouches that the physical decision gives exhaustion exactly
-for an empty domain and otherwise selects a real member. The checker
-verifies the empty continuation with zero members and the other with an
-arbitrary selected member and remainder. It must still account for both.
+**Exhaustion.** Prefer one consuming selection with outcomes
+`empty | selected(k, v, R)` on the *incoming* domain. The physical
+decision can use an existing index, free list or length. The library
+vouches that it reports exhaustion exactly on an empty domain and
+otherwise selects a real member. A lookup for a specific key has a
+weaker absent case and cannot substitute for this operation.
 
-The physical implementation can use its existing index and length test.
-At the checking boundary the consumer sees an abstract choice from that
-specific observation of `D`. It cannot pick the arm with a Boolean,
-construct an equivalent-looking tag or reuse one after mutation. No
-transition sends an occupied input straight to empty. A lookup miss
-or a `break` proves nothing about exhaustion.
+| Decision on this version | What the continuation receives | What it owes |
+| --- | --- | --- |
+| Exhausted | The same domain with no members. The range and release obligation still exist | Dispose or reuse the range. Preserve all earlier extracted duties |
+| Selected | The actual member at the chosen position and the remaining domain | Restore the member, route it to a destination or run its cleanup. Keep responsibility for the remainder |
+| Interrupted or failed before selection | The actual incoming domain | No conclusion about emptiness. Keep or dispose the entire remainder |
 
-This still trusts the reported decision to match reality. A broken
-enumerator can skip an owner physically, even when both continuations
-are correct. Limit `trusted_opaque_mark_empty` to clearing conservative
-retention after proved exhaustion. If the interface cannot enforce the
-two continuations, prefer a consuming fold with a checked body and
-audited enumeration. Do not keep both mechanisms.
+The split can be entirely logical. Keep `v` at its current address until
+the selected operation moves, edits or destroys it. No list of identities,
+new runtime iterator or extra element copy is necessary. For a fallible
+operation after selection the selected value is already accounted for.
+Any temporary owner and outstanding remainder need a disposition on
+the error edge. Moving to a second domain needs both endpoint rights.
+Moving within one domain opens it once and updates the residual map
+with both changes. Two independent post-states for the same map would
+lose one change.
+
+The compiler binds the choice to the evaluated domain version. A copied
+decision can describe that past observation. It cannot open a second
+member, clear a later insertion or turn an early `break` into exhaustion.
+Even if the library supplies the runtime tag, check the selected
+continuation for every possible member allowed by the schema. Reject
+known contradictions and a reachable nonempty exit lacking a carrier.
+No operation turns a live domain directly into an empty one by assertion.
+
+A false report can still skip real owners. The traversal and every
+writer that could invalidate it belong to the audit. If this degree of
+trust is unacceptable, restrict the representation to a checked
+enumerator with control of all changes to occupancy. Merely wrapping an
+unverified traversal in a fold does not prove coverage. Retire
+`trusted_opaque_mark_empty` as an independent proof for such populations
+when the new choice is available. The clearing of retained dependencies
+is a consequence of proved exhaustion.
 
 ### Working through growth and destruction
 
@@ -616,6 +751,17 @@ storage transfers its existing cleanup and excludes conflicting ordinary
 use. Require separation of independently usable ranges at grant or
 partition, allowing parent containment. Retain the current `preserve`
 protection until every producer supplies that evidence.
+
+**Change the allocator during growth.** Suppose a list backed by an
+arena grows on the heap. One String in it also uses the arena. After
+migration, old element views are stale and the new list backing can be
+independent. Resetting the arena can still invalidate a String's release
+route. Check the retained member dependencies independently of the old
+backing. Conversely, if only the former list backing depended on the
+arena, keeping that dependency forever would make this migration
+pointless. Distinguish the old range's dependencies from those of
+the members when folding. After extraction, emptying the list cannot
+release a provider still required by the returned value.
 
 ## Execution and publication
 
@@ -831,32 +977,24 @@ rollback.
 
 ## Decisions before implementation
 
-The architecture is settled. The following recommendations change
-low-level interfaces or their obligations and need separate review.
+The architectural choice is settled. These proposed source and trust
+changes need review before changing the language or library. They are
+independent. In particular, improving the compiler's representation of a
+borrow does not approve any new manual precondition.
 
-1. **Low-level source compatibility.** Prefer migrating vacant opaque
-   selection to the existing handle and binding the domain at each use.
-   Keep the ordinary reference modes and the public collection interface.
-   Decide whether breaking low-level signatures is acceptable before
-   changing them. Do not introduce a fourth pointer mode just for slots.
-2. **Representation trust.** Prefer a two-case consuming observation with
-   an explicit audit of the implementation's representation decision.
-   If a library must never be trusted for that decision, require stronger
-   structure in its storage API. A fold can check that each delivered
-   member is handled, but even it needs evidence of physical coverage.
-3. **Erased guarantees.** Preserve the current meaning of `owns`. Require
-   a proved output role for granting a resource through erasure. Assess
-   the smallest contract spelling separately from the semantic rule.
-   Retain the public fallible submission result and keep the actual
-   handoff phase private.
+| Decision | Recommendation | Cost or alternative |
+| --- | --- | --- |
+| Can a public low-level API leave a manual premise to its caller? | Require [explicit acknowledgement](#when-to-ask-the-programmer) for a manual call, even outside core. Keep a safe wrapper ordinary once it owns every premise | Adds syntax or declaration metadata and requires migration. Documentation alone leaves a hidden trust boundary. Defer a general assumption language |
+| Can a position with unknown occupancy be an ordinary reference? | Migrate low-level selection to `MaybeUninit#(T)` with the domain bound at each use | Breaks low-level signatures and may widen arguments. Keeps ordinary references and public collections unchanged |
+| Who vouches for complete traversal? | Let the implementer report the next [member or exhaustion](#what-the-implementer-supplies). Require the checker to account for every selected and remaining duty | Lying about physical coverage is unsafe. Eliminating that trust requires controlling every writer to the representation |
+| How can a provider return usable storage without revealing its layout? | Require a checked result role on the relevant outcome when no existing carrier expresses the grant. Keep `owns` unchanged | A new contract relation costs author effort. Without it, use an explicit carrier or keep the operation generic and statically dispatched |
+| How should an executor promise progress? | Keep ordinary `async` eligible for inline work. Offer a [stronger request](concurrency.md#progress-and-reentry) that can refuse before acceptance. Bind completion to the actual provider | A stronger interface excludes some schedulers for those uses. A single weak promise makes some ordinary producer and consumer programs unimplementable |
+| May a submission error trigger automatic fallback? | Keep public errors conservative. Expose a distinct proved refusal with returned input only for APIs needing retry | Adds an outcome if clients require it. Retrying every error can execute the same work twice |
 
-Before implementation, require a consistent account of each case above
-and explicit agreement on any source or trust change. The proposed rules
-explain the transitions. The open risks are the sufficiency of the finite
-claims for real collections, the proof that projection preserves all
-obligations and the cost of discharging them. The
-[bounded authority model](../tools/RESOURCE_AUTHORITY_MODEL.md) covers
-only part of this problem.
+The [bounded authority model](../tools/RESOURCE_AUTHORITY_MODEL.md)
+does not prove these interfaces sufficient. Before relying on the
+decisions, check representation independence, projection of duties,
+closure on real collections and the cost of the proof.
 
 For a subsequent implementation review, demand three things together.
 

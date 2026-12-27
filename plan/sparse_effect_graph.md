@@ -188,9 +188,11 @@ substitutions, including aliases and active restrictions in the caller.
 
 Let x and y own distinct resources with destructors that use observations
 of p and q respectively. The observations can alias after substitution.
-Move both into d, extract one into z, retire p, then clean up z and d.
+Move both into d, extract one into z, attempt to retire p, then clean
+up z and d.
 A second program swaps the extracted element. Both programs have one
-owner left in d and one in z. Their possible failing cleanup sites differ.
+owner left in d and one in z. A still-hidden dependency may prevent
+retirement itself. A visible observation can instead fail on later use.
 A count plus a set of roots loses which destructor needs which observation.
 That approximation may require checking both roots at both sites. It
 cannot justify choosing a convenient live root at either site.
@@ -253,7 +255,7 @@ per writer. Bind the test to the place even if a read-only parameter
 omits the write grant. Retain the writers, their checks and any earlier
 accesses. This proves a frame for the final state only.
 
-### Implementation order and deletion criteria
+### Current mechanisms and deletion criteria
 
 The current publisher has one inference entry, `inferFlow`. A statement
 outside structured lowering fails explicitly. The independent oracles
@@ -488,12 +490,13 @@ argument to its old place without letting a new result overwrite it.
 A body that produces into the same occupied slot on the next iteration
 must retain that failure even if the loop has no normal exit.
 
-An opaque selection is permission to access a slot under the library's
-local premise. It cannot serve as the destination token itself. The
-selection is spent during insertion, while responsibility for the payload
-must survive in its containing domain. Extraction needs a corresponding
-transfer out of that domain. Keep these endpoints unsupported until the
-domain can retain the obligation through growth and partial cleanup.
+A slot handle is repeatable and has no access authority by itself.
+Insertion consumes a vacancy in the current domain, leaving responsibility
+for the payload in that domain. A copied handle cannot reuse the vacancy.
+Extraction needs the corresponding occupied opening. See the
+[membership decision](resource_authority.md#what-the-implementer-supplies).
+Keep owning endpoints unsupported until the domain can retain the
+obligation through growth and partial cleanup.
 
 For a retention domain D, model insertion as transferring an obligation
 into D and extraction as splitting D into one selected value and a
@@ -737,7 +740,65 @@ world, checked responsibility routing and terminating implication checks.
 A finite dictionary alone proves none of these. In particular a clause
 about `d` cannot be proved by discarding the case where `d` was lost.
 
-#### Two discriminating derivations
+#### Choosing claims without inspecting callers
+
+The finite dictionary needs a construction rule. Selecting predicates
+only because the current caller needs them defeats modular analysis.
+Enumerating every predicate over the interface defeats sparsity.
+
+1. Use the specialized semantic graph to collect the fields, tags and
+   observations used by actual operations, including implicitly selected
+   cleanup. Keep abstract residual roles for unopened contents, foreign
+   targets, effects on globals and restrictions in the surrounding frame.
+   The caller may inspect a field the callee never reads. Preserve an
+   untouched subtree by an entry link or a moved subtree by its route.
+   Absence from the callee's demand set never means absence of duties.
+2. Seed implications at the consumers. A dereference needs matching
+   observation, backing, occupancy and access. A pending loan needs a
+   frame exclusion. A move needs a destination, its displaced obligations
+   and a unique route. Connect those demands to the actual arguments,
+   selected providers, guards and possible intervening writes. Propagate
+   through mutually recursive signatures over their fixed role sets
+   before effect iteration. Bound path growth at a recursive role by
+   the declared interface or a conservative residual, never a depth cap.
+3. Keep branch distinctions shared by dependent consumers. Independent
+   conditional edits need no joint list of return worlds. An operation
+   touching both edits must consider all feasible combinations at that
+   operation. Carry the distinguishing guard across the cut only when
+   it names an entry or surviving value. Two visits to one branch can
+   choose differently. Forget an unobservable decision by unioning
+   possibilities, never by choosing one branch. Track permissions and
+   duties in that same projection.
+4. Freeze the support for the group. Reuse the ordinary graph on edges
+   between interfaces. To validate a proposed result, show that each
+   retained consequence holds after one traversal for every admissible
+   input and frame. Include failure and access labels even on edges
+   with no successor. Retain the derivation site of a lost requirement
+   for diagnostics. A missing proof calls for a better interface or a
+   conservative rejection. Never keep extending the vocabulary inside
+   an iteration until the program passes.
+
+**A useful frame query.** Consider any restriction in the entry frame
+that might conflict with a write. Each such restriction must be disjoint,
+compatible or already discharged on the path to the write. Check locally
+created restrictions as well. If the callee waits on receipt `r` first,
+it may exclude exactly the restriction discharged by that wait. Keep a
+condition on the rest of the frame. The caller substitutes the evaluated
+receipt and proves the residual condition. If the order is hidden by a
+contract, require compatibility at entry. Replacing this universal query
+by one witness with no conflict would miss a second reader. Losing the
+identity of `r` loses the exemption.
+
+**Do not speculate a callee's success.** A provisional recursive summary
+with no known return makes a dependent continuation unreachable for that
+assessment. It does not certify cleanup or permit irreversible emission
+of codegen facts. If a later assessment discovers a return, revisit the
+continuation and its earlier assumptions. Publish annotations only after
+the whole group passes inclusion. If an inferred entry requirement would
+exclude the offending recursive call, that very call must discharge the
+requirement under its own guard.
+
+#### Discriminating derivations
 
 Take `read(p)` then replace through `q` in a loop. The condition may
 permit any number of visits. Start with a current observation `p`.
@@ -769,6 +830,22 @@ actual identity, and a return claiming a completed migration must route
 every designation from the original population to the destination with
 the required captures. If the projection cannot express this, the proof
 fails even when the result graph is well typed.
+
+Finally consider [recursive partitioning](concurrency.md#scoped-work-without-one-proof-per-task).
+For any authorized view `P`, the proposed call effect confines element
+writes to `P`, preserves its backing and returns without escaping child
+loans. Include the callback's other demands separately. A verified split
+produces `L` and `R` within `P`. While `L` is delegated, the recursive
+call on `R` can meet the frame query for element writes by disjointness.
+It cannot meet the query for a captured counter that both calls write.
+On the returning path the induction hypothesis closes duties created by
+the call on `R`. The caller still owes completion of `L`, including if
+the right side returned an error. A failed join cannot prove the stated
+postcondition. Returning a still-pending receipt requires a different
+interface. The next recursive invocation can reuse the same local roles
+because it cannot settle or replace the suspended caller's duties.
+This argument requires no bound on the number of elements and does not
+prove that a blocking scheduler provides progress.
 
 ### Limits of the current reductions
 

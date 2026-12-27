@@ -10,6 +10,8 @@ workloads. Only version plans schedule work. Language rules live in
 | Question | Working document |
 | --- | --- |
 | Which safety architecture did we choose? | [Safety architecture and decisions](resource_authority.md) |
+| What must a programmer say explicitly? | [Responsibilities](0.5.md#what-an-argi-programmer-should-have-to-say), [manual obligations](resource_authority.md#when-to-ask-the-programmer) |
+| Where could it fail as a whole? | [Architecture gates](0.5.md#architecture-gates), [compiler costs](compiler.md#performance-validation), [executor independence](concurrency.md#executor-independence) |
 | What does the current compiler demonstrate? | [Integration and acceptance](safety_consolidation.md#cross-boundary-evidence) |
 | What should the checker infer, verify or trust? | [Inference boundary](sparse_effect_graph.md#inference-boundary), [opaque storage audit](safety_consolidation.md#opaque-storage-audit) |
 | What does a graph mean and when may it shrink? | [Compositional effects](sparse_effect_graph.md) |

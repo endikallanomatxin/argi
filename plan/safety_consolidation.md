@@ -4,6 +4,8 @@
 [Programs](safety_repros/README.md)
 
 Use the [architecture decision](resource_authority.md) for design decisions.
+The [architecture gates](0.5.md#architecture-gates) supersede earlier
+recommendations about what to implement next in this record.
 The controls and limits below concern the implementations at the cited
 revisions. In particular a successful loan demonstrates neither ownership
 handoff nor a closed proof for an arbitrary population of owners.
