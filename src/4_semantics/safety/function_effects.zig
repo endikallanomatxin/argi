@@ -3039,7 +3039,7 @@ pub const FunctionEffects = struct {
             defer entry_effect.deinit(allocator);
             const entry = [_]EffectSummary.FlowEdge{.{ .effect = &entry_effect, .target = flow.entry }};
             edges[flow.blocks.len] = &entry;
-            var effects = try EffectSummary.closeFlow(allocator, ports.items, edges, flow.blocks.len, exit);
+            var effects = try EffectSummary.closeFrame(allocator, ports.items, input_count + result_count, edges, flow.blocks.len, exit);
             errdefer effects.deinit(allocator);
             // Owner arguments are transferred into the callee. A
             // published normal return must account for their disposal.

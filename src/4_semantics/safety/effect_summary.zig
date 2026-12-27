@@ -2734,6 +2734,7 @@ pub const EffectSummary = struct {
     const BoundaryProjection = struct {
         producers: []const u32,
         framed: []const BoundaryOutput,
+        dead: ?std.DynamicBitSetUnmanaged = null,
 
         fn output(self: BoundaryProjection, port: usize) BoundaryOutput {
             return if (port < self.framed.len) self.framed[port] else .publish;
@@ -2779,6 +2780,15 @@ pub const EffectSummary = struct {
             // cannot introduce new aliases or merge two formal updates.
             for (0..ports.len) |to| {
                 const from = if (projection) |p| p.producers[to] else to;
+                if (projection) |p| if (p.dead) |dead| if (dead.isSet(from)) {
+                    const missing: Node = switch (self.ports[from].kind) {
+                        .reference_origin, .generation_snapshot => .absent_observation,
+                        .acquisition_origin => .absent_receipt,
+                        else => return error.InvalidInterface,
+                    };
+                    try builder.appendOutput(allocator, try builder.intern(allocator, missing));
+                    continue;
+                };
                 const frame: BoundaryOutput = if (projection) |p| p.output(from) else .publish;
                 if (frame == .preserve and !self.exitPreservesEntry(from)) {
                     // A direct change cannot be hidden. The all-miss
@@ -4691,23 +4701,7 @@ pub const EffectSummary = struct {
                 const coordinates = &prefix.interface_owner.?.coordinates.?;
                 if (!try retired(allocator, &bound, coordinates, temporary)) {
                     if (!try retired(allocator, &bound, coordinates, previous)) return error.UnsupportedStorageEstablishment;
-                    const permutation = try allocator.alloc(u32, bound.ports.len);
-                    defer allocator.free(permutation);
-                    for (bound.ports, permutation, 0..) |property, *slot, index| {
-                        const other = if (property.region == previous) temporary else if (property.region == temporary) previous else {
-                            slot.* = @intCast(index);
-                            continue;
-                        };
-                        slot.* = coordinates.get(.{ .region = other, .kind = property.kind }) orelse return error.InvalidInterface;
-                    }
-                    for (bound.nodes.items) |node| {
-                        const port = switch (node) {
-                            .input => |port| port,
-                            else => continue,
-                        };
-                        if (permutation[port] != port) return error.UnsupportedStorageEstablishment;
-                    }
-                    const renamed = try bound.composeTerms(allocator, bound.ports, permutation, null, null, null, null, null);
+                    const renamed = try bound.projectFrame(allocator, coordinates, &.{.{ .a = previous, .b = temporary }}, null);
                     bound.deinit(allocator);
                     bound = renamed;
                 }
@@ -4724,10 +4718,197 @@ pub const EffectSummary = struct {
         accesses: []const elementary.Instruction = &.{},
     };
 
+    // A private storage name is bound in the current graph. A
+    // transposition changes every coordinate, occurrence in a check
+    // and saved selection together. It cannot change any entry name.
+    const Exchange = struct { a: u32, b: u32 };
+
+    fn projectFrame(self: *const EffectSummary, allocator: std.mem.Allocator, coordinates: *const Coordinates, exchanges: []const Exchange, dead: ?std.DynamicBitSetUnmanaged) !EffectSummary {
+        if (exchanges.len == 0 and dead == null) return self.share();
+        const permutation = try allocator.alloc(u32, self.ports.len);
+        defer allocator.free(permutation);
+        for (self.ports, permutation, 0..) |property, *slot, i| {
+            slot.* = @intCast(i);
+            for (exchanges) |swap| {
+                const other = if (property.region == swap.a) swap.b else if (property.region == swap.b) swap.a else continue;
+                slot.* = coordinates.get(.{ .region = other, .kind = property.kind }) orelse return error.InvalidInterface;
+                break;
+            }
+        }
+        if (exchanges.len != 0) for (self.nodes.items) |node| {
+            if (node == .input and permutation[node.input] != node.input) return error.UnsupportedStorageEstablishment;
+        };
+        // Disjoint swaps are their own inverse.
+        return self.composeTerms(allocator, self.ports, permutation, null, null, .{
+            .producers = permutation,
+            .framed = &.{},
+            .dead = dead,
+        }, null, null);
+    }
+
+    // Only the private part of a frame has a last use. Future calls can
+    // select storage indirectly, so a place, a grant or a linear duty is
+    // never a scratch register. An observation *value* can die even if
+    // another copy of its snapshot is still live.
+    const Continuation = struct {
+        ports: []const Property,
+        index: *const Coordinates,
+        last: []usize,
+        position: usize = 0,
+
+        fn touch(self: Continuation, region: u32) void {
+            if (self.index.get(.{ .region = region, .kind = .reference_origin })) |i| self.last[i] = self.position;
+            if (self.index.get(.{ .region = region, .kind = .acquisition_origin })) |i| self.last[i] = self.position;
+        }
+
+        fn member(self: Continuation, first: ?*const Member) void {
+            var next = first;
+            while (next) |path| : (next = path.next) {
+                // A late selection can read any matching slot in the
+                // structural layout. A named input is already public.
+                for (path.values) |leaf| {
+                    if (leaf.property.kind != .reference_origin or leaf.projections.len < path.path.len) continue;
+                    const suffix = leaf.projections[leaf.projections.len - path.path.len ..];
+                    if (@import("value_ports.zig").sameProjectionPath(suffix, path.path)) self.touch(leaf.property.region);
+                }
+            }
+        }
+
+        fn observation(self: Continuation, source: elementary.ObservationSource) void {
+            self.touch(source.region);
+            self.touch(source.observation.region);
+            if (source.bundle_region) |region| self.touch(region);
+            self.member(source.through);
+            if (source.projection) |projection| self.member(projection.member);
+        }
+
+        fn stream(self: Continuation, instructions: []const elementary.Instruction) void {
+            for (instructions) |instruction| switch (instruction.operation) {
+                .property => |op| {
+                    self.touch(op.target.region);
+                    self.touch(op.operand().region);
+                    if (op.other) |other| self.touch(other.region);
+                },
+                .observe => |op| {
+                    self.observation(op.source);
+                    self.touch(op.destination);
+                    switch (op.mode) {
+                        .restrict, .select_slot => |source| self.observation(source),
+                        .borrow => |loan| self.observation(loan.bound),
+                        .copy, .share, .move, .lifetime => {},
+                    }
+                },
+                .access_observation => |op| {
+                    self.observation(op.source);
+                    switch (op.use) {
+                        .write => |write| self.stream(write.operands),
+                        .available => |query| self.member(query.member),
+                        .read, .observe, .commit => {},
+                    }
+                },
+                .reflect_projection => |op| {
+                    for (op.containers) |region| self.touch(region.region);
+                    self.touch(op.source.region);
+                    self.touch(op.target.region);
+                },
+                .require_separation => |op| for (op.operands) |operand| self.touch(operand.region),
+                .establish_storage => |op| self.touch(op.region),
+                .loan => |loan| for (loan.grants()) |grant| self.touch(grant.region),
+                .require_entry => |req| if (req == .module_access) self.touch(req.module_access.region),
+                .retire_storage => |region| self.touch(region),
+                inline .open_lexical_storage, .end_storage_lifetime => |op| self.touch(op.region),
+                .stop => {},
+            };
+        }
+
+        pub fn visit(self: Continuation, port: u32, _: BoundaryDependency) !void {
+            if (port >= self.ports.len) return error.InvalidInterface;
+            self.touch(self.ports[port].region);
+        }
+
+        fn scan(self: Continuation, allocator: std.mem.Allocator, edges: []const FlowEdge) !void {
+            for (edges) |edge| {
+                self.stream(edge.accesses);
+                if (edge.call_transition) |call| {
+                    if (call.staging) |staging| self.touch(staging);
+                    self.stream(call.arguments);
+                    for (call.coordinates) |port| if (port < self.ports.len) try self.visit(port, .entry_value);
+                    for (call.origins) |maybe| if (maybe) |source| {
+                        self.touch(source.origin.region);
+                        self.member(source.through);
+                        self.member(source.member);
+                    };
+                    self.stream(call.continuation);
+                } else if (edge.effect) |effect| {
+                    if (effect.identity) continue;
+                    var pending: std.ArrayList(Id) = .empty;
+                    defer pending.deinit(allocator);
+                    for (effect.outputs.items, 0..) |out, i| {
+                        if (effect.exitForwardsEntry(i)) continue;
+                        self.touch(self.ports[i].region);
+                        try pending.append(allocator, out);
+                    }
+                    var seen = try effect.walkEntryDependencies(allocator, &pending, self);
+                    seen.deinit(allocator);
+                }
+            }
+        }
+
+        fn forget(self: Continuation, allocator: std.mem.Allocator, start: usize, effect: *const EffectSummary) !EffectSummary {
+            var dead = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.ports.len);
+            defer dead.deinit(allocator);
+            var vacant: std.ArrayList(usize) = .empty;
+            defer vacant.deinit(allocator);
+            var active: std.ArrayList(usize) = .empty;
+            defer active.deinit(allocator);
+            for (self.ports[start..], start..) |property, i| {
+                if (self.last[i] >= self.position) continue;
+                const region = property.region;
+                switch (property.kind) {
+                    .reference_origin => {
+                        if (self.index.contains(.{ .region = region, .kind = .generation })) continue;
+                        const saved = self.index.get(.{ .region = region, .kind = .generation_snapshot }) orelse continue;
+                        if (saved < start) continue;
+                        for ([_]usize{ i, saved }) |slot| {
+                            if (effect.nodes.items[@intFromEnum(effect.outputs.items[slot])] != .absent_observation) dead.set(slot);
+                        }
+                    },
+                    .acquisition_origin => {
+                        if (!Property.isLexicalRegion(region)) continue;
+                        // Only the non-consumable provenance of retired
+                        // storage can die. Keep every slot, its generation
+                        // and outstanding grants, even after retirement.
+                        if (try CallTransition.retired(allocator, effect, self.index, region)) {
+                            if (effect.nodes.items[@intFromEnum(effect.outputs.items[i])] != .absent_receipt) dead.set(i);
+                            try vacant.append(allocator, i);
+                        } else try active.append(allocator, i);
+                    },
+                    else => {},
+                }
+            }
+            // Pack anonymous live places into the first available
+            // coordinates. Never coalesce two places or independently
+            // rename the two halves of a saved observation.
+            var exchanges: std.ArrayList(Exchange) = .empty;
+            defer exchanges.deinit(allocator);
+            for (vacant.items) |to| {
+                const from = active.pop() orelse break;
+                if (from < to) break;
+                try exchanges.append(allocator, .{ .a = self.ports[from].region, .b = self.ports[to].region });
+            }
+            return effect.projectFrame(allocator, self.index, exchanges.items, if (dead.count() != 0) dead else null);
+        }
+    };
+
     /// Publish all returning effects and reachable failures of a graph.
     /// Edges use the flow interface. A call binds its separate
     /// callee interface to the reaching state before composing.
     pub fn closeFlow(allocator: std.mem.Allocator, ports: []const Property, edges: []const []const FlowEdge, entry: usize, exit: usize) !Closure {
+        return closeFrame(allocator, ports, ports.len, edges, entry, exit);
+    }
+
+    pub fn closeFrame(allocator: std.mem.Allocator, ports: []const Property, visible: usize, edges: []const []const FlowEdge, entry: usize, exit: usize) !Closure {
+        if (visible > ports.len) return error.InvalidInterface;
         if (entry >= edges.len or exit >= edges.len or edges[exit].len != 0)
             return error.InvalidInterface;
         // A flow has one immutable interface. Check each edge once,
@@ -4756,6 +4937,29 @@ pub const EffectSummary = struct {
             for (edges[order.items[ordered]]) |edge| {
                 incoming[edge.target] -= 1;
                 if (incoming[edge.target] == 0) try order.append(allocator, edge.target);
+            }
+        }
+
+        // Numbered blocks form a topological prefix. A mention anywhere
+        // in the residual cyclic graph keeps the value across every cut.
+        // This is a conservative last use, with one number per port.
+        var coordinates = try indexPorts(allocator, if (visible == ports.len) &.{} else ports);
+        defer coordinates.deinit(allocator);
+        const last = try allocator.alloc(usize, coordinates.count());
+        defer allocator.free(last);
+        @memset(last, 0);
+        var continuation: Continuation = .{ .ports = ports, .index = &coordinates, .last = last };
+        if (last.len != 0) {
+            for (order.items, 1..) |block, position| {
+                continuation.position = position;
+                try continuation.scan(allocator, edges[block]);
+            }
+            continuation.position = order.items.len + 1;
+            // A public name pins the entire region, even if a private
+            // property of that region is laid out later in the frame.
+            for (ports[0..visible]) |port| continuation.touch(port.region);
+            for (incoming, 0..) |count, block| {
+                if (count != 0) try continuation.scan(allocator, edges[block]);
             }
         }
 
@@ -4790,6 +4994,17 @@ pub const EffectSummary = struct {
                     const block = order.items[cursor];
                     cursor += 1;
                     const effects = &headers[block].effects;
+                    if (last.len != 0 and effects.effects.items.len > 1) {
+                        continuation.position = cursor;
+                        var joined: Closure = .{};
+                        errdefer joined.deinit(allocator);
+                        var index: EffectIndex = .empty;
+                        defer index.deinit(allocator);
+                        for (effects.effects.items) |*path|
+                            try joined.appendDistinct(allocator, &index, try continuation.forget(allocator, visible, path));
+                        effects.deinit(allocator);
+                        effects.* = joined;
+                    }
                     try effects.reduceAlternatives(allocator);
                     for (effects.effects.items, 0..) |_, alternative|
                         try work.append(allocator, .{ .block = block, .alternative = alternative });
@@ -4808,6 +5023,14 @@ pub const EffectSummary = struct {
             } orelse break;
             var prefix = headers[visit.block].effects.effects.items[visit.alternative].share();
             defer prefix.deinit(allocator);
+            // The acyclic scheduler pops alternatives in reverse order.
+            // No later incoming edge can enter a completed header.
+            if (!solving_cycles and visit.alternative == 0) {
+                const done = &headers[visit.block];
+                done.effects.deinit(allocator);
+                done.index.deinit(allocator);
+                done.* = .{};
+            }
             if (visit.block == exit) {
                 try result.appendDistinct(allocator, &results, prefix.share());
                 continue;
@@ -10890,6 +11113,138 @@ test "compositional check indexing preserves distinct producers" {
     second.other = first.operand;
     second.expected = true;
     try std.testing.expect(try builder.knownUnequal(allocator, second));
+}
+
+test "compositional frame forgets only the last copy of an unused register" {
+    const allocator = std.testing.allocator;
+    const a = Property.lexicalRegion(0);
+    const b = Property.lexicalRegion(1);
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = 0, .kind = .backing_valid },
+        .{ .region = 1, .kind = .reference_origin },
+        .{ .region = 1, .kind = .generation_snapshot },
+        .{ .region = 1, .kind = .backing_valid },
+    } ++ make: {
+        var cells: [8]Property = undefined;
+        for ([_]u32{ a, b }, 0..) |region, i| {
+            for ([_]Property.Kind{ .generation, .authority, .read_authority, .backing_valid }, 0..) |kind, j|
+                cells[i * 4 + j] = .{ .region = region, .kind = kind };
+        }
+        break :make cells;
+    };
+    const Edge = EffectSummary.FlowEdge;
+    const open = [_]Edge{.{ .target = 1, .accesses = &.{
+        .{ .operation = .{ .open_lexical_storage = .{ .region = a, .writable = true } } },
+        .{ .operation = .{ .open_lexical_storage = .{ .region = b, .writable = true } } },
+    } }};
+    const select = [_]Edge{
+        .{ .target = 2, .accesses = &.{.{ .operation = .{ .observe = .{ .source = .current(a), .destination = 1 } } }} },
+        .{ .target = 2, .accesses = &.{.{ .operation = .{ .observe = .{ .source = .current(b), .destination = 1 } } }} },
+    };
+    const unused = [_][]const Edge{ &open, &select, &.{} };
+    var raw = try EffectSummary.closeFlow(allocator, &ports, &unused, 0, 2);
+    defer raw.deinit(allocator);
+    try std.testing.expectEqual(2, raw.effects.items.len);
+    var cut = try EffectSummary.closeFrame(allocator, &ports, 3, &unused, 0, 2);
+    defer cut.deinit(allocator);
+    try std.testing.expectEqual(1, cut.effects.items.len);
+    for (cut.effects.items[0].nodes.items) |node| try std.testing.expect(node != .storage_identity);
+
+    // One edge with a published effect reads the register after the join.
+    // The exported snapshot must distinguish the two paths after renewal.
+    const expired: DiagnosticId = @enumFromInt(17);
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .observe = .{ .source = .stored(1), .destination = 0 } } },
+        .{ .operation = .{ .property = .{ .target = .{ .region = a, .kind = .generation }, .action = .fresh } } },
+    } };
+    var save = try EffectSummary.publishInstructions(allocator, &ports, &stream);
+    defer save.deinit(allocator);
+    const used = [_][]const Edge{ &open, &select, &.{.{ .target = 3, .effect = &save }}, &.{} };
+    var copied = try EffectSummary.closeFrame(allocator, &ports, 3, &used, 0, 3);
+    defer copied.deinit(allocator);
+    try std.testing.expectEqual(2, copied.effects.items.len);
+    var failures: usize = 0;
+    for (copied.effects.items) |*path| {
+        var read = try path.thenInstructions(allocator, &.{.{ .operation = .{ .access_observation = .{
+            .source = .stored(0),
+            .use = .{ .observe = .{ .backing = @enumFromInt(16), .temporal = expired } },
+        } } }});
+        defer read.deinit(allocator);
+        if (!read.has_normal_exit) {
+            try std.testing.expectEqual(expired, read.checks.items[read.checks.items.len - 1].origin.?);
+            failures += 1;
+        }
+    }
+    try std.testing.expectEqual(1, failures);
+}
+
+test "compositional frame renames private storage with its custody and observations only after last named use" {
+    const allocator = std.testing.allocator;
+    const diagnostic: DiagnosticId = @enumFromInt(42);
+    const receipt: Property = .{ .region = 1, .kind = .acquisition_receipt };
+    const regions = [_]u32{ Property.lexicalRegion(0), Property.lexicalRegion(1) };
+    const kinds = [_]Property.Kind{ .custody, .acquisition_origin, .generation, .backing_valid, .occupancy, .read_authority, .authority };
+    var ports: [4 + regions.len * kinds.len]Property = undefined;
+    ports[0..4].* = .{
+        .{ .region = 0, .kind = .reference_origin },
+        .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = 0, .kind = .backing_valid },
+        receipt,
+    };
+    var init: [ports.len - 4 + 2]elementary.Instruction = undefined;
+    init[0] = .{ .operation = .{ .property = .{ .target = receipt, .action = .clear_receipt } } };
+    init[1] = .{ .operation = .{ .property = .{ .target = receipt, .action = .fresh } }, .diagnostic = diagnostic };
+    const Edge = EffectSummary.FlowEdge;
+    var paths: [2][2]elementary.Instruction = undefined;
+    var select: [2]Edge = undefined;
+    for (regions, 0..) |region, i| {
+        for (kinds, 0..) |kind, j| {
+            const offset = i * kinds.len + j;
+            ports[4 + offset] = .{ .region = region, .kind = kind };
+            init[2 + offset] = .{ .operation = .{ .property = .{
+                .target = ports[4 + offset],
+                .action = switch (kind) {
+                    .generation => .fresh,
+                    .custody => .clear_custody,
+                    .acquisition_origin => .clear_receipt,
+                    else => .{ .set = false },
+                },
+            } } };
+        }
+        paths[i] = .{
+            .{ .operation = .{ .establish_storage = .{ .receipt = receipt, .region = region, .vacant = diagnostic } }, .diagnostic = diagnostic },
+            .{ .operation = .{ .observe = .{ .source = .current(region), .destination = 0 } }, .diagnostic = diagnostic },
+        };
+        select[i] = .{ .target = 2, .accesses = &paths[i] };
+    }
+    const start = [_]Edge{.{ .target = 1, .accesses = &init }};
+    const flow = [_][]const Edge{ &start, &select, &.{} };
+    var cut = try EffectSummary.closeFrame(allocator, &ports, 3, &flow, 0, 2);
+    defer cut.deinit(allocator);
+    try std.testing.expectEqual(1, cut.effects.items.len);
+    const live = &cut.effects.items[0];
+    try std.testing.expect((try live.exitExposesBacking(allocator, 4, 0)).?);
+    try std.testing.expect(try live.exitProvesVacantCustody(allocator, 4 + kinds.len, null));
+    const retire: elementary.Instruction = .{ .operation = .{ .retire_storage = regions[0] }, .diagnostic = diagnostic };
+    const use: elementary.Instruction = .{ .operation = .{ .access_observation = .{
+        .source = .stored(0),
+        .use = .{ .observe = .{ .backing = diagnostic, .temporal = diagnostic } },
+    } } };
+    var ok = try live.thenInstructions(allocator, &.{use});
+    defer ok.deinit(allocator);
+    try std.testing.expect(ok.has_normal_exit);
+    var stale = try live.thenInstructions(allocator, &.{ retire, use });
+    defer stale.deinit(allocator);
+    try std.testing.expect(!stale.has_normal_exit);
+
+    // A continuation that still names a particular site distinguishes them.
+    const named = [_][]const Edge{ &start, &select, &.{.{ .target = 3, .accesses = &.{retire} }}, &.{} };
+    var result = try EffectSummary.closeFrame(allocator, &ports, 3, &named, 0, 3);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(2, result.effects.items.len);
+    try std.testing.expect(result.effects.items[0].has_normal_exit != result.effects.items[1].has_normal_exit);
 }
 
 test "compositional repeated acquisition requires disposal even after ending validity" {
