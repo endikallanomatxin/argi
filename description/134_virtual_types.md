@@ -465,6 +465,30 @@ post-value facts and remains unsupported.
 fields and choice payloads. It grants no safe address, acquisition receipt or
 permission to retain input storage. Declare validity dependencies separately.
 
+`acquires(output)` includes `owns(output)` and guarantees exactly one fresh,
+unspent [acquisition receipt](35_allocation.md#acquisition-receipts) in the
+selected result. Each implementation must prove this when the handle is
+constructed. Ownership alone, an input receipt and a spent receipt all fail
+that proof. A fallible provider can declare the guarantee on success.
+
+```rg
+writes(self)
+on result ..ok { acquires(result) }
+on result ..error {}
+```
+
+The error outcome carries no receipt. Establishing storage consumes the
+success receipt once. The provider and its client still have to agree on a
+compatible release operation. The clause supplies neither an initialized
+element nor a bound on the requested extent.
+
+> [!IMPLEMENTATION]
+> This guarantee currently requires an explicit access bound and a single
+> self-contained owning result, optionally guarded by one outer choice.
+> Captured references, an erased release operation and execution witnesses
+> require their own proofs. A contract returning an already established
+> owner cannot use this clause to recover the spent authorization.
+
 `transfers(output, input)` guarantees transfer of a by-value input into an output
 of the same type. Reference inputs cannot transfer ownership. This relation
 preserves the input's structure and validity dependencies. It cannot be combined

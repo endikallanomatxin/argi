@@ -234,7 +234,7 @@ pub fn methodSafetyContractFailure(self: *Resolver, inputs: global_sg.FieldRange
             reason = "transfers requires matching input and output value types";
             break;
         }
-        for (contract.owned_outputs) |owned| if (owned == transfer.output_index) {
+        for (contract.owned_outputs) |owned| if (owned.output_index == transfer.output_index) {
             reason = "fresh and transferred ownership require separate outcome contracts";
             break;
         };

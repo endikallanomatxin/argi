@@ -1647,9 +1647,9 @@ pub const FunctionEffects = struct {
                                             for (0..shape.alternatives) |tag| {
                                                 reads.shrinkRetainingCapacity(prefix);
                                                 if (update.layout) |layout| {
-                                                    try evaluate.construct(OperandPort.view(layout, update.operand, &.{}), shape, @intCast(tag), call_site, &reads);
+                                                    try evaluate.construct(OperandPort.view(layout, update.operand, &.{}), shape, @intCast(tag), capture.contract, call_site, &reads);
                                                 } else {
-                                                    try evaluate.construct(Port.view(value_ports.items, update.binding orelse return error.UnsupportedVirtual, &.{}), shape, @intCast(tag), call_site, &reads);
+                                                    try evaluate.construct(Port.view(value_ports.items, update.binding orelse return error.UnsupportedVirtual, &.{}), shape, @intCast(tag), capture.contract, call_site, &reads);
                                                 }
                                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                             }
@@ -4243,7 +4243,8 @@ pub const FunctionEffects = struct {
             // Use the ordinary discriminant and vacancy operations. A
             // verified, self-contained result introduces only the tokens
             // belonging to the selected variant.
-            fn construct(ev: *const Evaluation, destination: anytype, shape: value_shape.Construction, tag: u32, site: Site, operations: *Instructions) !void {
+            fn construct(ev: *const Evaluation, destination: anytype, shape: value_shape.Construction, tag: u32, contract: MethodContract, site: Site, operations: *Instructions) !void {
+                const role = ownership(contract, 0, tag);
                 try ev.selectVariant(destination, tag, site, operations);
                 for (destination.layout) |leaf| {
                     const path = destination.member(leaf) orelse continue;
@@ -4252,6 +4253,13 @@ pub const FunctionEffects = struct {
                         .occupancy, .value_occupied => try operations.append(ev.allocator, booleanWrite(leaf.property, true)),
                         .custody, .value_custody => if (shape.hasToken(ev.graph, tag, path))
                             try ev.claim(leaf.property, site, operations),
+                        .acquisition_receipt => if (shape.hasToken(ev.graph, tag, path)) {
+                            if (role == null or !role.?.acquisition) return error.VirtualAcquisitionUndeclared;
+                            try appendAccessCheck(ev.allocator, ev.sites, operations, site, DiagnosticSite.result_vacancy_step, .{
+                                .target = leaf.property,
+                                .action = .fresh,
+                            });
+                        },
                         else => return error.UnsupportedVirtual,
                     }
                 }
@@ -6232,13 +6240,18 @@ pub const FunctionEffects = struct {
             try self.proveVirtualResults(publication, inputs, contract, if (rule != null and rule.? == .construct) rule.?.construct else null);
         }
 
-        fn permitsOwnership(contract: MethodContract, ordinal: u32, tag: ?u32) bool {
-            if (std.mem.indexOfScalar(u32, contract.owned_outputs, ordinal) != null) return true;
+        fn ownership(contract: MethodContract, ordinal: u32, tag: ?u32) ?MethodContract.Ownership {
+            var result: ?MethodContract.Ownership = null;
+            for (contract.owned_outputs) |role| {
+                if (role.output_index == ordinal) result = role;
+            }
             if (tag) |variant| for (contract.outcomes) |outcome| {
-                if (outcome.output_index == ordinal and outcome.variant_index == variant and
-                    std.mem.indexOfScalar(u32, outcome.owned_outputs, ordinal) != null) return true;
+                if (outcome.output_index != ordinal or outcome.variant_index != variant) continue;
+                for (outcome.owned_outputs) |role| {
+                    if (role.output_index == ordinal and (result == null or role.acquisition)) result = role;
+                }
             };
-            return false;
+            return result;
         }
 
         fn proveVirtualResults(self: *Publisher, publication: *const FunctionEffects, inputs: []const Graph.GlobalBindingId, contract: MethodContract, construction: ?value_shape.Construction) !void {
@@ -6269,7 +6282,10 @@ pub const FunctionEffects = struct {
                             allowed[coordinate] = true;
                     }
                     if (construction != null and variants != 0 and active == null) return error.UnsupportedVirtual;
-                    const owns = permitsOwnership(contract, @intCast(ordinal), if (active == null) null else @intCast(variant));
+                    const role = ownership(contract, @intCast(ordinal), if (active == null) null else @intCast(variant));
+                    const owns = role != null;
+                    const acquired = if (role) |r| r.acquisition else false;
+                    var receipts: usize = 0;
                     for (publication.inputs, 0..) |port, coordinate| {
                         for (contract.dependencies) |dep| {
                             if (dep.output_index == ordinal and inputs[dep.input_index] == port.binding) allowed[coordinate] = true;
@@ -6285,38 +6301,46 @@ pub const FunctionEffects = struct {
                         if (port.binding != result) continue;
                         // A closed result must account for every leaf. In particular,
                         // permission to own cannot supply a missing grant or receipt.
+                        const live = if (construction) |shape| shape.hasToken(self.graph, @intCast(variant), port.projections) else false;
                         if (construction != null) switch (port.property.kind) {
                             .variant_tag => if (port.projections.len != 1) return error.UnsupportedVirtual,
                             .value_occupied, .value_custody => {},
+                            .acquisition_receipt => if (live) {
+                                if (!acquired) return error.VirtualAcquisitionUndeclared;
+                                receipts += 1;
+                            },
                             else => return error.UnsupportedVirtual,
                         };
                         for (publication.effects.effects.items) |*effect| {
                             switch (port.property.kind) {
+                                .acquisition_receipt => if (construction != null and !try effect.exitProvesAcquisition(allocator, coordinate, active, live))
+                                    return error.VirtualAcquisitionNotProven,
                                 .value_occupied => if (construction != null and effect.has_normal_exit and !effect.exitIsBooleanConstant(coordinate, true))
                                     return error.UnsupportedVirtual,
                                 .reference_origin, .generation_snapshot => if (!try effect.exitUsesOnly(allocator, coordinate, active, allowed))
                                     return error.VirtualDependencyNotProven,
                                 .value_custody, .custody => {
-                                    if (construction) |shape| {
-                                        if (shape.hasToken(self.graph, @intCast(variant), port.projections)) {
-                                            if (!owns or !try effect.exitProvesFreshCustody(allocator, coordinate, active))
-                                                return error.VirtualOwnershipNotProven;
-                                            continue;
-                                        }
-                                    } else if (owns) continue;
-                                    if (!try effect.exitProvesVacantCustody(allocator, coordinate, active))
+                                    if (construction == null and owns) continue;
+                                    if (live) {
+                                        if (!owns or !try effect.exitProvesFreshCustody(allocator, coordinate, active))
+                                            return error.VirtualOwnershipNotProven;
+                                    } else if (!try effect.exitProvesVacantCustody(allocator, coordinate, active))
                                         return error.VirtualOwnershipNotProven;
                                 },
                                 else => {},
                             }
                         }
                     }
+                    // A single role identifies one authority. Splitting it
+                    // across several outputs would require distinctness proof.
+                    if (acquired and receipts != 1) return error.VirtualAcquisitionNotProven;
                 }
             }
         }
 
-        fn proveVirtualOwnership(self: *Publisher, publication: *const FunctionEffects, outputs: []const u32, active: ?usize) !void {
-            for (outputs) |output| {
+        fn proveVirtualOwnership(self: *Publisher, publication: *const FunctionEffects, outputs: []const MethodContract.Ownership, active: ?usize) !void {
+            for (outputs) |role| {
+                const output = role.output_index;
                 if (output >= publication.results.len) return error.InvalidInterface;
                 const binding = publication.results[output];
                 const coordinate = for (publication.outputs, publication.inputs.len..) |port, index| {

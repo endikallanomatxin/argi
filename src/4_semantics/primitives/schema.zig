@@ -276,7 +276,7 @@ pub const MethodSafetyContract = struct {
     invalidates: []const u32 = &.{},
     domain_dependencies: []const DomainDependency = &.{},
     invalidated_domains: []const DomainInput = &.{},
-    owned_outputs: []const u32 = &.{},
+    owned_outputs: []const Ownership = &.{},
     transfers: []const Dependency = &.{},
     execution_transfers: []const Dependency = &.{},
     completed_executions: []const u32 = &.{},
@@ -297,6 +297,7 @@ pub const MethodSafetyContract = struct {
         }
     }
 
+    pub const Ownership = struct { output_index: u32, acquisition: bool = false };
     pub const Relocation = struct { destination: u32, source: u32 };
     pub const AccessProjection = union(enum) { field: u32, dereference };
     pub const AccessBound = struct {
@@ -324,7 +325,7 @@ pub const MethodSafetyContract = struct {
         execution_transfers: []const Dependency = &.{},
         completed_executions: []const u32 = &.{},
         domain_dependencies: []const DomainDependency = &.{},
-        owned_outputs: []const u32 = &.{},
+        owned_outputs: []const Ownership = &.{},
         storage_sources: []const StorageDependency = &.{},
         emptied_inputs: []const StorageInput = &.{},
         consumed_inputs: []const u32 = &.{},

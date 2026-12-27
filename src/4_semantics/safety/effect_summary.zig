@@ -5492,6 +5492,13 @@ pub const EffectSummary = struct {
         return try self.exitImplies(allocator, active, port, .vacant_custody) != false;
     }
 
+    /// A returned acquisition has to originate in this invocation. An
+    /// incoming receipt or an execution witness cannot prove this role.
+    pub fn exitProvesAcquisition(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, active: ?usize, issued: bool) !bool {
+        if (self.ports[port].kind != .acquisition_receipt) return error.InvalidInterface;
+        return try self.exitImplies(allocator, active, port, .{ .acquisition = issued }) != false;
+    }
+
     /// null means no reachable obligation. A live backing must be named
     /// by the returned observation under the same control and alias choices.
     pub fn exitExposesBacking(self: *const EffectSummary, allocator: std.mem.Allocator, custody: usize, observation: usize) !?bool {
@@ -5511,6 +5518,7 @@ pub const EffectSummary = struct {
         entry: struct { index: usize, matches: bool },
         fresh_custody,
         vacant_custody,
+        acquisition: bool,
         backing: u32,
         permitted_sources: []const bool,
     };
@@ -5568,6 +5576,7 @@ pub const EffectSummary = struct {
                 .backing => |region| value == .storage_identity and self.ports[value.storage_identity].region == region,
                 .fresh_custody => value == .fresh_custody,
                 .vacant_custody => value == .vacant_custody,
+                .acquisition => |issued| if (issued) value == .fresh_receipt and value.fresh_receipt.worker == null else value == .absent_receipt,
                 .permitted_sources => |allowed| switch (value) {
                     .input, .storage_identity => |port| allowed[port],
                     .absent_observation, .fresh => true,
@@ -10281,6 +10290,13 @@ test "compositional acquisition receipts remain distinct from storage generation
     var composed = try issued.then(allocator, &forwarded);
     defer composed.deinit(allocator);
 
+    // An input forwarded intact is not a new acquisition. The same
+    // move after authenticated issuance returns that one receipt.
+    try std.testing.expect(!try forwarded.exitProvesAcquisition(allocator, 1, null, true));
+    try std.testing.expect(try composed.exitProvesAcquisition(allocator, 1, null, true));
+    try std.testing.expect(try composed.exitProvesAcquisition(allocator, 0, null, false));
+    try std.testing.expect(!try composed.exitProvesAcquisition(allocator, 0, null, true));
+
     const prior: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
     const prior_receipt: EffectSummary.Value = .{ .acquisition_receipt = .{ .invocation = 0, .name = 1 } };
     var output: [ports.len]EffectSummary.Value = undefined;
@@ -10400,7 +10416,13 @@ test "compositional acquisition issues a receipt only on success" {
     var composed = try issue.then(allocator, &consume);
     defer composed.deinit(allocator);
 
+    try std.testing.expect(!try issue.exitProvesAcquisition(allocator, 1, null, true));
+    try std.testing.expect(!try composed.exitProvesAcquisition(allocator, 1, null, true));
     for ([_]bool{ false, true }) |ok| {
+        var selected = try issue.rebind(allocator, &.{receipt}, &.{ EffectSummary.literalControlBinding(ok), 0 });
+        defer selected.deinit(allocator);
+        try std.testing.expect(try selected.exitProvesAcquisition(allocator, 0, null, ok));
+        try std.testing.expect(!try selected.exitProvesAcquisition(allocator, 0, null, !ok));
         var bound = try composed.rebind(allocator, &.{receipt}, &.{ EffectSummary.literalControlBinding(ok), 0 });
         defer bound.deinit(allocator);
         var output: [1]EffectSummary.Value = undefined;

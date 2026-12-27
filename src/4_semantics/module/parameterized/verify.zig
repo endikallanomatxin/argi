@@ -32,7 +32,7 @@ fn verifyOutcome(graph: *const graph_mod.ModuleSemanticGraph, outcome: @import("
     }
     for (outcome.storage_sources) |source| try require(source.output_index < output_count and source.storage.input_index < input_count);
     for (outcome.emptied_inputs) |storage| try require(storage.input_index < input_count);
-    for (outcome.owned_outputs) |index| try require(index < output_count);
+    for (outcome.owned_outputs) |index| try require(index.output_index < output_count);
     for (outcome.consumed_inputs) |index| try require(index < input_count);
     for (outcome.relocations) |relocation| try require(relocation.destination < input_count and relocation.source < input_count);
     for (outcome.invalidates) |index| try require(index < input_count);
@@ -131,7 +131,7 @@ pub fn verifyParameterizedForms(graph: *const graph_mod.ModuleSemanticGraph) !vo
             const input = views.signatureFields(graph, requirement.signature.?.input) orelse return error.InvalidModuleSemanticGraph;
             const output = views.signatureFields(graph, requirement.signature.?.output) orelse return error.InvalidModuleSemanticGraph;
             try require(contract.output_count == output.count());
-            for (contract.owned_outputs) |index| try require(index < contract.output_count);
+            for (contract.owned_outputs) |index| try require(index.output_index < contract.output_count);
             for (contract.outcomes) |outcome| try verifyOutcome(graph, outcome, contract.output_count, input.count());
             for (contract.transfers) |transfer| {
                 try require(transfer.output_index < contract.output_count);

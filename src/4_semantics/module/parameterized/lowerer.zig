@@ -517,7 +517,7 @@ pub const Context = struct {
         defer dependencies.deinit(self.allocator);
         var referents: std.ArrayList(primitives.MethodSafetyContract.Dependency) = .empty;
         defer referents.deinit(self.allocator);
-        var owned_outputs: std.ArrayList(u32) = .empty;
+        var owned_outputs: std.ArrayList(primitives.MethodSafetyContract.Ownership) = .empty;
         defer owned_outputs.deinit(self.allocator);
         var transfers: std.ArrayList(primitives.MethodSafetyContract.Dependency) = .empty;
         defer transfers.deinit(self.allocator);
@@ -596,7 +596,7 @@ pub const Context = struct {
                     for (effect.storage_sources) |source| if (output_index == null or source.output_index != output_index.?) {
                         general_conditions = true;
                     };
-                    for (effect.owned_outputs) |owned| if (output_index == null or owned != output_index.?) {
+                    for (effect.owned_outputs) |owned| if (output_index == null or owned.output_index != output_index.?) {
                         general_conditions = true;
                     };
                     try outcomes.append(self.allocator, .{
@@ -673,8 +673,8 @@ pub const Context = struct {
         return error.Reported;
     }
 
-    fn lowerDependencyClause(self: *Context, requirement: syn.ContractFunctionRequirement, node: syn.NodeIndex, dependencies: *std.ArrayList(primitives.MethodSafetyContract.Dependency), referents: *std.ArrayList(primitives.MethodSafetyContract.Dependency), invalidates: *std.ArrayList(u32), domains: []const primitives.StringRange, domain_dependencies: *std.ArrayList(primitives.MethodSafetyContract.DomainDependency), invalidated_domains: *std.ArrayList(primitives.MethodSafetyContract.DomainInput), owned_outputs: *std.ArrayList(u32), transfers: *std.ArrayList(primitives.MethodSafetyContract.Dependency), execution_transfers: *std.ArrayList(primitives.MethodSafetyContract.Dependency), completed_executions: *std.ArrayList(u32), consumed_inputs: *std.ArrayList(u32), relocations: *std.ArrayList(primitives.MethodSafetyContract.Relocation), retained_inputs: *std.ArrayList(primitives.MethodSafetyContract.Retention), emptied_inputs: *std.ArrayList(primitives.MethodSafetyContract.StorageInput), storage_sources: *std.ArrayList(primitives.MethodSafetyContract.StorageDependency), bounded_access: *bool, access_bounds: *std.ArrayList(primitives.MethodSafetyContract.AccessBound)) !void {
-        const call = self.tree.functionCall(node) orelse return self.contractError(node, "expected reads, writes, no_access, depends_on, refers_to, owns, transfers, carries_execution, completes_execution, consumes, relocates, invalidates, retains, empties or from_storage in a safety contract");
+    fn lowerDependencyClause(self: *Context, requirement: syn.ContractFunctionRequirement, node: syn.NodeIndex, dependencies: *std.ArrayList(primitives.MethodSafetyContract.Dependency), referents: *std.ArrayList(primitives.MethodSafetyContract.Dependency), invalidates: *std.ArrayList(u32), domains: []const primitives.StringRange, domain_dependencies: *std.ArrayList(primitives.MethodSafetyContract.DomainDependency), invalidated_domains: *std.ArrayList(primitives.MethodSafetyContract.DomainInput), owned_outputs: *std.ArrayList(primitives.MethodSafetyContract.Ownership), transfers: *std.ArrayList(primitives.MethodSafetyContract.Dependency), execution_transfers: *std.ArrayList(primitives.MethodSafetyContract.Dependency), completed_executions: *std.ArrayList(u32), consumed_inputs: *std.ArrayList(u32), relocations: *std.ArrayList(primitives.MethodSafetyContract.Relocation), retained_inputs: *std.ArrayList(primitives.MethodSafetyContract.Retention), emptied_inputs: *std.ArrayList(primitives.MethodSafetyContract.StorageInput), storage_sources: *std.ArrayList(primitives.MethodSafetyContract.StorageDependency), bounded_access: *bool, access_bounds: *std.ArrayList(primitives.MethodSafetyContract.AccessBound)) !void {
+        const call = self.tree.functionCall(node) orelse return self.contractError(node, "expected reads, writes, no_access, depends_on, refers_to, owns, acquires, transfers, carries_execution, completes_execution, consumes, relocates, invalidates, retains, empties or from_storage in a safety contract");
         const name = self.tree.tokenTextFromSource(self.source, call.callee_token);
         if ((std.mem.eql(u8, name, "reads") or std.mem.eql(u8, name, "writes") or std.mem.eql(u8, name, "no_access")) and call.module_qualifier == null and call.specialization_arguments == null) {
             const arguments = self.tree.structValueLiteral(call.input).?;
@@ -757,20 +757,22 @@ pub const Context = struct {
             return;
         }
         const is_referent = std.mem.eql(u8, name, "refers_to");
-        if ((std.mem.eql(u8, name, "owns") or std.mem.eql(u8, name, "transfers")) and call.module_qualifier == null and call.specialization_arguments == null) {
+        const acquires = std.mem.eql(u8, name, "acquires");
+        const owns = acquires or std.mem.eql(u8, name, "owns");
+        if ((owns or std.mem.eql(u8, name, "transfers")) and call.module_qualifier == null and call.specialization_arguments == null) {
             const arguments = self.tree.structValueLiteral(call.input).?;
-            const owns = std.mem.eql(u8, name, "owns");
-            if (arguments.fields.len != (if (owns) @as(usize, 1) else 2)) return self.contractError(node, "owns requires one output; transfers requires one output and one input");
+            if (arguments.fields.len != (if (owns) @as(usize, 1) else 2))
+                return self.contractError(node, if (acquires) "acquires requires one output" else "owns requires one output; transfers requires one output and one input");
             const output_field = self.tree.valueField(arguments.fields[0]).?;
             if (output_field.name_token != null) return self.contractError(node, "safety contract arguments must be positional names");
             const output_index = (try self.contractFieldIndex(requirement.output, output_field.value)) orelse return self.contractError(node, "ownership contracts must name a method output first");
             if (owns) {
-                var found = false;
-                for (owned_outputs.items) |existing| if (existing == output_index) {
-                    found = true;
-                    break;
-                };
-                if (!found) try owned_outputs.append(self.allocator, output_index);
+                for (owned_outputs.items) |*existing| {
+                    if (existing.output_index != output_index) continue;
+                    existing.acquisition = existing.acquisition or acquires;
+                    return;
+                }
+                try owned_outputs.append(self.allocator, .{ .output_index = output_index, .acquisition = acquires });
             } else {
                 const input_field = self.tree.valueField(arguments.fields[1]).?;
                 if (input_field.name_token != null) return self.contractError(node, "safety contract arguments must be positional names");
@@ -831,7 +833,7 @@ pub const Context = struct {
         }
         if (call.module_qualifier != null or call.specialization_arguments != null or
             (!is_referent and !std.mem.eql(u8, name, "depends_on") and !std.mem.eql(u8, name, "carries_execution")))
-            return self.contractError(node, "expected reads, writes, no_access, depends_on, refers_to, owns, transfers, carries_execution, completes_execution, consumes, relocates, invalidates, retains, empties or from_storage in a safety contract");
+            return self.contractError(node, "expected reads, writes, no_access, depends_on, refers_to, owns, acquires, transfers, carries_execution, completes_execution, consumes, relocates, invalidates, retains, empties or from_storage in a safety contract");
         const literal = self.tree.structValueLiteral(call.input).?;
         if (std.mem.eql(u8, name, "carries_execution")) {
             if (literal.fields.len != 2) return self.contractError(node, "carries_execution requires one output and one input");

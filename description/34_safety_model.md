@@ -295,9 +295,12 @@ existing permission rather than minting a new permission at an abstraction bound
 `transfers` can preserve a complete input acquisition receipt through a virtual
 forwarder. An abstract factory declaring only `owns(result)` does not publish a
 fresh acquisition guarantee, even if its hidden implementation happens to acquire
-memory. Such an output is conservatively rejected by checked establishment.
-Providing a reusable verified guarantee for that factory remains separate work;
-this restriction is not a proof of physical containment for arbitrary references.
+memory. A factory can instead declare [`acquires(result)`](134_virtual_types.md#owning-and-fallible-results)
+on the outcome that returns an unspent acquisition. Every reachable normal
+return on that outcome must supply the fresh authorization. On other outcomes
+the inactive receipt must be absent. The caller can then establish storage
+under the same conditions as after a direct acquisition. Physical containment
+and compatibility of the release operation remain separate obligations.
 
 Uses on mutually exclusive branches are alternatives, even when the caller
 supplies aliases for their inputs. Loops and recursive forwarding must not allow

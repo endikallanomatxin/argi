@@ -89,7 +89,7 @@ pub fn fromDeclaration(allocator: std.mem.Allocator, declaration: @import("../pr
             if (dependency.output_index == index) try domains.append(allocator, .{ .path = .{ .input_index = dependency.input.input_index }, .domain_index = dependency.input.domain_index });
         }
         output.domains = try domains.toOwnedSlice(allocator);
-        for (declaration.owned_outputs) |owned| if (owned == index) {
+        for (declaration.owned_outputs) |owned| if (owned.output_index == index) {
             output.fresh_owner = true;
             break;
         };

@@ -124,6 +124,11 @@ private to bundled core. `acquire_heap_storage(size, alignment, ffi)` and
 Neither publishes a receipt on failure. A zero-size request is valid and grants
 no readable bytes, even when acquisition reserves heap or page padding.
 
+An erased provider can return the same authorization under a checked
+[`acquires` outcome](134_virtual_types.md#owning-and-fallible-results).
+Keep the choice of release operation with the code that knows which
+physical sources it accepts.
+
 `establish_allocation(storage: AcquiredStorage, size, alignment, deallocator,
 anchor)` checks that the requested prefix fits the acquired extent and that
 its address satisfies the requested alignment. It consumes the acquisition's

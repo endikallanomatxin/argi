@@ -183,6 +183,16 @@ pub const Checker = struct {
                 try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove transfers(output, input) preserves the input owner and its dependencies", .{});
                 return error.Reported;
             }
+            if (err == error.VirtualAcquisitionUndeclared) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "returning a fresh acquisition receipt through Virtual requires acquires(output) on the selected outcome", .{});
+                return error.Reported;
+            }
+            if (err == error.VirtualAcquisitionNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation must prove acquires(output) returns one fresh acquisition receipt on the declared outcome", .{});
+                return error.Reported;
+            }
             if (err == error.VirtualOwnershipNotProven) {
                 const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                 try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared output ownership", .{});

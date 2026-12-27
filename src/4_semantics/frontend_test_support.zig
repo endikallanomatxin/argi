@@ -783,6 +783,73 @@ test "compositional receipt transfer follows the selected owner through results 
     }
 }
 
+test "compositional Virtual acquisition rejects a receipt spent on one returning path" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    try environment.extendCore("/heap_allocation/AcquiredStorage.rg",
+        \\test_produce := (.ffi: $&ForeignFunctionInterface, .root: &Any, .spend: Bool) -> (.result: AcquiredStorage) {
+        \\    address ::= _acquire_zeroed_c_heap(.alignment = 8, .size = 8, .ffi = ffi).address
+        \\    if address == 0 { abort }
+        \\    owner :: AcquiredStorage = (._receipt = (.address = address), ._size = 8, ._alignment = 8)
+        \\    if spend { trusted_establish_inherited_storage(.address = owner._receipt.address, .root = root) }
+        \\    result = ~owner
+        \\}
+    );
+    const prefix =
+        \\Source#(.T: Type): Contract = (
+        \\    .produce: (.self: &T, .ffi: $&ForeignFunctionInterface, .root: &Any, .spend: Bool) -> (.result: AcquiredStorage) where {
+        \\        reads(root)
+    ;
+    const method =
+        \\    }
+        \\)
+        \\Producer := (.value: Int32)
+        \\implement Source#(Producer) (
+        \\    .produce = (.self: &Producer, .ffi: $&ForeignFunctionInterface, .root: &Any, .spend: Bool) -> (.result: AcquiredStorage) {
+        \\        result = test_produce(ffi, root,
+    ;
+    const start =
+        \\)
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    producer ::= Producer(1)
+        \\    source ::= Virtual#(Source)(&producer)
+    ;
+    const suffix = start ++ "\n}";
+    const first_use = prefix ++ "\n        acquires(result)\n" ++ method ++ "false" ++ start ++ "\n" ++
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    root ::= erase_reference#(ForeignFunctionInterface)(.base = &ffi).reference
+        \\    storage ::= produce(&source, $&ffi, root, false)
+        \\    release ::= Virtual#(Deallocator)($&ffi)
+        \\    established ::= establish_allocation(.storage = ~storage, .size = 8, .alignment = 8, .deallocator = release, .anchor = root)
+    ;
+    _ = try environment.check(.{
+        .name = "virtual_acquisition_single_use",
+        .files = &.{.{ .path = "main.rg", .code = first_use ++ "\n}" }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_acquisition_repeated_use",
+        .files = &.{.{ .path = "main.rg", .code = first_use ++ "\n    again ::= establish_allocation(.storage = ~storage, .size = 4, .alignment = 8, .deallocator = release, .anchor = root)\n}" }},
+        .diagnostic = .{ .message = "cannot move a value from an empty slot", .marker = "~storage, .size = 4" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_acquisition_ownership_only",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        owns(result)\n" ++ method ++ "false" ++ suffix }},
+        .diagnostic = .{ .message = "requires acquires(output) on the selected outcome" },
+    });
+    inline for (.{ "false", "spend" }) |condition| {
+        _ = try environment.check(.{
+            .name = "virtual_acquisition_" ++ condition,
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        acquires(result)\n" ++ method ++ condition ++ suffix }},
+            .diagnostic = if (comptime std.mem.eql(u8, condition, "spend"))
+                .{ .message = "must prove acquires(output) returns one fresh acquisition receipt" }
+            else
+                null,
+        });
+    }
+}
+
 test "compositional receipt authority stays attached to the issued address" {
     const allocator = std.testing.allocator;
     inline for ([_]struct { []const u8, ?[]const u8 }{
@@ -5411,6 +5478,11 @@ test "production compositional safety verifies outcome-dependent Virtual custody
         .name = "virtual_choice_lacks_declared_custody_on_failure",
         .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..none { owns(result) }\n" ++ implementation }},
         .diagnostic = .{ .message = "Virtual implementation does not prove the declared output ownership" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_custody_without_acquisition",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        reads(self) on result ..some { acquires(result) }\n" ++ implementation }},
+        .diagnostic = .{ .message = "must prove acquires(output) returns one fresh acquisition receipt" },
     });
     _ = try environment.check(.{
         .name = "virtual_choice_closed_custody",
