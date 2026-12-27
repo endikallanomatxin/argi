@@ -583,13 +583,65 @@ against the ordered write frontier, committing simultaneous copies at the
 original instruction boundary. Keep shared headers immutable and reduce
 alternatives before the next demand or cyclic cut.
 
-Compare split and uninterrupted execution with aliased and independent
-bindings, intermediate failures, suspension and renewal. Measure prefix
-imports, exit materializations, seals and live memory separately from
-the number of paths. Use a single small call with a growing independent
-frame to distinguish reprocessing from physical incorporation. Keep the
-population closure gate independent of these costs. This change is
-confined to safety analysis after global semantizing.
+The [builder](../src/4_semantics/safety/effect_summary.zig) keeps two
+root vectors in local node coordinates. When just independent slots
+change and no new check constrains the exit, the write frontier lists
+every possible difference between them. Refresh the old vector at those
+indices before the next transfer. Stage writes in actual coordinates,
+including multiple formals bound to the same slot. A selected write,
+possible reflection, paired observation or new fact can affect other
+roots. In that case compute the complete exit and retire the difference
+list. Apply the same decision reduction to every root in either case.
+
+Collect only at a cut. Pin the final outputs and the operands of ordered
+checks, disconnect dead consumers, then pack surviving indices. A long
+exclusive path also cuts when its term array doubles since reopening.
+This pays for rebuilding the term index out of new terms. A wide vector
+or a growing list of obligations can still cost more than the terms.
+This threshold makes no claim about coverage of another loop iteration.
+Keep joins, residual cycles, private decisions and storage guards that
+inspect live names on immutable publications.
+
+#### Work at the boundary
+
+The [owner oracle](../src/4_semantics/safety/owner_transfer_test.zig)
+checks 343 sequences and 32 entry states apiece against both groupings
+and a call between two instruction streams. Other controls cover late
+aliasing, returning a grant before divergence, concurrent readers and
+1,025 renewals with a snapshot of the first generation still reachable.
+
+Local comparison with `dff3eeb14` using temporary counters in Debug,
+Linux x86-64, Zig 0.16.0, single worker. Count source nodes visited by
+`copyTerms` excluding the two constants, the subset from opening a
+prefix, and builder seals inside `closeFrame`. The two population rows
+measure the widest function, the heap loop sums all frames.
+
+| Workload | Source visits before → after | Prefix visits before → after | Seals before → after |
+|---|---:|---:|---:|
+| 64 calls, 256 ports | 16,385 → 320 | 16,321 → 256 | 65 → 2 |
+| 64 calls, 2,560 ports | 163,841 → 2,624 | 163,777 → 2,560 | 65 → 2 |
+| 64 calls, 25,600 ports | 1,638,401 → 25,664 | 1,638,337 → 25,600 | 65 → 2 |
+| [Heap loop](safety_repros/array_loop_heap/main.rg) | 66,501 → 44,040 | 37,904 → 35,389 | 781 → 764 |
+| Seven owners, same capture | 130,048 → 121,203 | 118,282 → 115,806 | 1,424 → 1,399 |
+| Seven owners, distinct captures | 5,389,700 → 4,082,873 | 5,052,356 → 3,754,706 | 48,171 → 34,864 |
+
+For the width probe use an identity frame of independent local controls
+and 64 consecutive calls binding a copy of port 0 into port 1. Check
+the result and the last untouched port. The new path opens the frame
+once and imports one term per call. Initializing and copying the two
+vectors still costs linear space and time in the width. Full output
+appends at width 25,600 fell from 1,664,000 to 25,600, plus the two
+bulk vector copies and updates of at most two slots per call. A single
+instrumented run took 1,831 ms before and 75 ms after. This is a probe
+of independence, not a bound for arbitrary call graphs.
+
+Seven different captures still peak at 1,260 alternatives and return
+seven exits. Frame time in one run fell from 12.21 to 10.54 seconds,
+but process peak RSS rose from 217 to 241 MiB. There were 4,459 term
+queue pops in both runs. The remaining priority is to bound intermediate
+populations while preserving a selected member's captures and the
+obligations of the remainder. Keep the exact routing oracle until the
+[closure gate](safety_consolidation.md#owner-populations-across-calls) holds.
 
 ### Linear transport
 

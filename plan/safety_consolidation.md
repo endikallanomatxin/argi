@@ -741,6 +741,12 @@ and their peak by 36 times. Even identical captures leave many choices
 of vacant registers. The experiment exposes intermediate growth before
 any loop or recursive call. It does not establish a general growth law.
 
+The [active graph measurements](sparse_effect_graph.md#work-at-the-boundary)
+repeat the two N = 7 rows. Keeping versions inside a mutable DAG reduces
+reconstruction. Both peaks remain unchanged. Evaluate the remainder
+abstraction against these peaks and the controls above, separately from
+the cost of each graph composition.
+
 **Next representation gate.** Stop expanding the exact row. Express
 extraction as a guarded split into one actual member and a remainder.
 Keep the member's observation and optional token on the same selection.

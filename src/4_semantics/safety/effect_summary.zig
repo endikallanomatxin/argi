@@ -252,6 +252,9 @@ pub const EffectSummary = struct {
         // next transfer. Both vectors refer to this builder's local DAG.
         previous: std.ArrayList(Id) = .empty,
         streaming: bool = false,
+        // When set, the two complete versions differ only at writes.
+        mirrored: bool = false,
+        entry_checks: usize = 0,
         write_order: std.EnumArray(Property.Kind, WriteOrder) = .initFill(.{}),
         next_fresh: u32 = 0,
         scratch_index: ?Coordinates = null,
@@ -352,13 +355,19 @@ pub const EffectSummary = struct {
         fn advance(self: *Builder) void {
             std.debug.assert(!self.streaming and self.effect.has_normal_exit);
             std.mem.swap(std.ArrayList(Id), &self.previous, &self.effect.outputs);
-            self.effect.outputs.clearRetainingCapacity();
+            if (self.mirrored) {
+                var changed = self.writes.keyIterator();
+                while (changed.next()) |port| self.effect.outputs.items[port.*] = self.previous.items[port.*];
+                self.mirrored = false;
+            } else self.effect.outputs.clearRetainingCapacity();
+            self.entry_checks = self.effect.checks.items.len;
             self.writes.clearRetainingCapacity();
             self.write_order = .initFill(.{});
         }
 
         fn stop(self: *Builder) void {
             self.effect.has_normal_exit = false;
+            self.effect.outputs.clearRetainingCapacity();
             self.streaming = false;
         }
 
@@ -378,16 +387,49 @@ pub const EffectSummary = struct {
             try self.extend(allocator, &stream);
         }
 
-        // Calls observe all argument versions simultaneously. Completing
-        // that vector does not discard the use index or replay checks.
+        // A write to a value slot has no aliases. Paired observations
+        // and their backing predicates must still reduce together.
+        fn independent(property: Property) bool {
+            return property.storageKind() == null and switch (property.kind) {
+                .reference_origin, .generation_snapshot, .backing_valid => false,
+                else => true,
+            };
+        }
+
+        // New evidence can constrain any existing root, even one whose
+        // slot is never written. Otherwise the direct write frontier is
+        // complete when none of its members can reflect into other slots.
+        fn commitFrontier(self: *Builder, allocator: std.mem.Allocator) !bool {
+            if (self.previous.items.len == 0 or self.entry_checks != self.effect.checks.items.len) return false;
+            var keys = self.writes.keyIterator();
+            while (keys.next()) |port| if (!independent(self.effect.ports[port.*])) return false;
+            if (self.effect.outputs.items.len == 0) {
+                try self.effect.outputs.ensureTotalCapacityPrecise(allocator, self.previous.items.len);
+                self.effect.outputs.appendSliceAssumeCapacity(self.previous.items);
+            }
+            var changed = self.writes.iterator();
+            while (changed.next()) |entry| {
+                const port = entry.key_ptr.*;
+                self.effect.outputs.items[port] = try self.normalizeOutput(allocator, port, entry.value_ptr.value);
+            }
+            self.mirrored = true;
+            return true;
+        }
+
         fn flush(self: *Builder, allocator: std.mem.Allocator) !void {
             if (!self.streaming) return;
             self.streaming = false;
+            self.effect.checks_only = self.effect.checks_only and self.writes.count() == 0;
+            return self.commitWrites(allocator);
+        }
+
+        fn commitWrites(self: *Builder, allocator: std.mem.Allocator) !void {
+            if (try self.commitFrontier(allocator)) return;
             const ports = self.effect.ports;
+            self.effect.outputs.clearRetainingCapacity();
             try self.effect.outputs.ensureTotalCapacityPrecise(allocator, ports.len);
             for (ports, 0..) |_, port|
                 try self.appendOutput(allocator, try self.read(allocator, @intCast(port), ports));
-            self.effect.checks_only = self.effect.checks_only and self.writes.count() == 0;
         }
 
         fn open(allocator: std.mem.Allocator, effect: *const EffectSummary) !Builder {
@@ -905,11 +947,16 @@ pub const EffectSummary = struct {
         }
 
         fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
+            const port = self.effect.outputs.items.len;
+            try self.effect.outputs.append(allocator, try self.normalizeOutput(allocator, port, original));
+            if (port < self.effect.ports.len) try self.reduceBounds(allocator, port);
+        }
+
+        fn normalizeOutput(self: *Builder, allocator: std.mem.Allocator, port: usize, original: Id) !Id {
             // Both a local write and a call can expose an earlier occurrence
             // of the same decision below an unrelated selection. Eliminate
             // impossible arms before testing the root for a surviving duty.
             const root = self.followKnownDecision(try self.reduceDecisionRoot(allocator, original));
-            const port = self.effect.outputs.items.len;
             // Raw term graphs can publish roots before assigning ports.
             const grant = port < self.effect.ports.len and self.effect.ports[port].kind.isGrant();
             const resolved = if (self.returns_grants and grant)
@@ -929,14 +976,12 @@ pub const EffectSummary = struct {
             }
             // Availability proved at an earlier access is not the grant.
             // A subsequent loan still needs the actual holder's bounds.
-            const output: Id = if (grant)
+            return if (grant)
                 term
             else if (self.passed.get(term)) |value|
                 if (value) .yes else .no
             else
                 term;
-            try self.effect.outputs.append(allocator, output);
-            if (port < self.effect.ports.len) try self.reduceBounds(allocator, port);
         }
 
         // A backing predicate is a conjunction of live bits. A temporal
@@ -2975,6 +3020,7 @@ pub const EffectSummary = struct {
         builder.diagnostic_binding = null;
         builder.effect.checks_only = self.checks_only and builder.effect.checks_only;
         if (substitution == null or projection != null) {
+            builder.effect.outputs.clearRetainingCapacity();
             // A projection is injective. Unlike an arbitrary call binding it
             // cannot introduce new aliases or merge two formal updates.
             for (0..ports.len) |to| {
@@ -3029,9 +3075,10 @@ pub const EffectSummary = struct {
                     return builder.stop();
             }
         }
-        const exits = try allocator.alloc(?Id, ports.len);
-        defer allocator.free(exits);
-        @memset(exits, null);
+        // Stage simultaneous updates in actual coordinates. The number of
+        // candidates is bounded by the callee interface, even in a wide frame.
+        var exits: std.AutoArrayHashMapUnmanaged(u32, Id) = .empty;
+        defer exits.deinit(allocator);
         for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (port == absent_input or port == discarded_result or port == symbolic_storage or boundControl(port) != null) continue;
             // A bound entry supplies a view for the callee. Never install
@@ -3045,7 +3092,7 @@ pub const EffectSummary = struct {
             const kind = self.ports[formal].kind;
             if (call) |results| {
                 if (formal >= results.input_count and (kind == .value_custody or kind.isReceipt())) {
-                    const previous = exits[port] orelse try builder.callEntry(allocator, port);
+                    const previous = exits.get(port) orelse try builder.callEntry(allocator, port);
                     const diagnostic = results.diagnostic orelse return error.MissingResultVacancyDiagnostic;
                     if (!try builder.checkAvailability(allocator, previous, kind, false, diagnostic))
                         return builder.stop();
@@ -3066,20 +3113,21 @@ pub const EffectSummary = struct {
             if (field or ports[port].kind == .generation_snapshot or ports[port].kind == .reference_origin) {
                 const node = self.nodes.items[@intFromEnum(output)];
                 if (node == .input and node.input == formal) continue;
-                if (exits[port]) |previous| {
+                if (exits.get(port)) |previous| {
                     const same = try builder.reduceIdentityCheck(allocator, previous, candidate);
                     if (same != .yes) return if (field) error.UnsupportedProjection else error.ConflictingObservationUpdates;
                 }
             }
-            exits[port] = candidate;
+            try exits.put(allocator, port, candidate);
         }
         // Lifetime restrictions extend the caller's write frontier even
         // when all its places already appear in the callee's interface.
         const views = call != null and call.?.origins.len != 0;
-        if (!self.checks_only and (views or std.mem.indexOfScalar(?Id, exits, null) != null)) {
+        if (!self.checks_only and (views or exits.count() != ports.len)) {
             for (binding, 0..) |port, formal| {
                 if (port == absent_input or port == discarded_result or boundControl(port) != null or port == symbolic_storage or ports[port].storageKind() == null or self.ports[formal].kind == .generation_snapshot) continue;
-                if (exits[port] == null or self.exitPreservesEntry(formal)) continue;
+                const exit = exits.get(port) orelse continue;
+                if (self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
                 // second write. Its producer already reaches every alias.
                 if (self.reflections(formal)) |chain| {
@@ -3088,7 +3136,7 @@ pub const EffectSummary = struct {
                         if (binding[producer] >= ports.len) break;
                     } else continue;
                 }
-                try builder.write(allocator, port, ports[port].kind, exits[port].?);
+                try builder.write(allocator, port, ports[port].kind, exit);
             }
         }
         const SelectedWrite = struct { property: Property, location: Id, member: ?*const Member, value: Id };
@@ -3126,13 +3174,22 @@ pub const EffectSummary = struct {
                 });
             }
         }
+        // Direct, independent outputs are ordinary simultaneous writes.
+        // An indirect write or a reflected update widens the frontier.
+        if (selected_writes.items.len == 0 and builder.writes.count() == 0) direct: {
+            for (exits.keys()) |port| if (!Builder.independent(ports[port])) break :direct;
+            for (exits.keys(), exits.values()) |port, value|
+                try builder.write(allocator, port, ports[port].kind, value);
+            return builder.commitWrites(allocator);
+        }
+        builder.effect.outputs.clearRetainingCapacity();
         var selection_cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer selection_cache.deinit(allocator);
         for (ports, 0..) |property, index| {
             // Read final grants through the same frontier as unbound
             // aliases. An unchanged or reflected exit cannot undo a hold.
             const staged = views and property.kind == .authority and builder.write_order.get(.authority).first != null;
-            var output = (if (staged) null else exits[index]) orelse build: {
+            var output = (if (staged) null else exits.get(@intCast(index))) orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
                 const base = if (entry) |versions| versions[index] else null;
                 break :build try builder.readFrom(allocator, port, ports, base);
@@ -3163,13 +3220,13 @@ pub const EffectSummary = struct {
         if (call != null) {
             for (ports, 0..) |property, actual| {
                 if (property.kind != .reference_origin) continue;
-                if (exits[actual] == null and (entry == null or
+                if (!exits.contains(@intCast(actual)) and (entry == null or
                     builder.effect.outputs.items[actual] == entry.?[actual])) continue;
                 const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                 const region = ports[actual].region;
                 if (coordinates.contains(.{ .region = region, .kind = .generation })) continue;
                 const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse continue;
-                if (exits[backing] != null) continue;
+                if (exits.contains(backing)) continue;
                 const outputs = builder.effect.outputs.items;
                 const validity = try mapTerms(builder, allocator, outputs[actual], StorageSelection{
                     .selection = .{ .read = .backing_valid },
@@ -14858,9 +14915,27 @@ test "compositional active path keeps the producer index across instruction grou
     try std.testing.expectEqual(untouched, builder.effect.outputs.items[200]);
     try std.testing.expectEqual(S.Id.yes, builder.effect.outputs.items[65]);
     try std.testing.expect(builder.effect.nodes.items.len <= before + callee.nodes.items.len);
+    try std.testing.expect(builder.mirrored);
+    // The next call reads the new value. The pre-call version still
+    // names the old output, even after switching buffers twice.
+    var forward = call;
+    forward.coordinates = &.{ 65, 66 };
+    try forward.extend(a, &builder, &callee);
+    try std.testing.expectEqual(S.Id.yes, builder.effect.outputs.items[66]);
+    try std.testing.expectEqual(incoming.outputs.items[66], builder.previous.items[66]);
+    try std.testing.expectEqual(untouched, builder.effect.outputs.items[200]);
+    // A check can simplify a port even without an explicit assignment.
+    try builder.instructionsFrom(a, &.{
+        .{ .operation = .{ .property = .{ .target = ports[65], .action = .{ .set = false } } } },
+        .{ .operation = .{ .property = .{ .target = ports[200], .action = .{ .require = true } } }, .diagnostic = @enumFromInt(1) },
+    });
     var result = try builder.freeze(a);
     defer result.deinit(a);
-    try std.testing.expectEqual(ports.len - 65 + 2, result.nodes.items.len);
+    try std.testing.expectEqual(ports.len - 66 + 2, result.nodes.items.len);
+    try std.testing.expectEqual(S.Id.no, result.outputs.items[65]);
+    try std.testing.expectEqual(S.Id.yes, result.outputs.items[66]);
+    try std.testing.expectEqual(S.Id.yes, result.outputs.items[200]);
+    try std.testing.expectEqual(1, result.checks.items.len);
     try std.testing.expect(incoming.identity and incoming.outputs.items[65] != .yes);
 }
 
