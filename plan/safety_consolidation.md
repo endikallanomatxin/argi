@@ -582,6 +582,33 @@ tries to retire a capture before draining. [444X](../tests/feature_tests/ownersh
 changes the bound during a second insertion. Aborting immediately after
 the invalid operation must preserve the violation.
 
+**Frame across ordinary calls.** A public generation write roots the
+identity it can invalidate. These obligations follow the same binding
+and projection as storage identities. A restricted observation identifies
+its selected contents. The bound still participates in use checks.
+Repeated writes to one place need one such root. A terminal path keeps
+this effect even if it has no results or remaining diagnostics. Binding
+to private storage discharges the obligation to outer callers. Within
+the current frame, changes to private places still need a non-escape
+proof against the reaching graph.
+
+Moving a by-value carrier across a call can change custody and occupancy
+without changing the lifetimes of its captures. Check the actual result
+destination. A loan can change grants without changing those lifetimes
+either. Check authority at the operation that uses the capture, including
+inside cleanup. Keep unrelated outstanding loans suspended.
+
+* [497](../tests/feature_tests/concurrency/497_opaque_population_loan/main.rg)
+  passes one extracted owner through a wrapper and an erased contract,
+  starts a writer and destroys the other owner before synchronization.
+  [498](../tests/feature_tests/concurrency/498_opaque_population_join/main.rg)
+  synchronizes while the second owner is still hidden. Both owners
+  capture the same counter. [499X](../tests/feature_tests/concurrency/499X_opaque_population_conflict/main.rg)
+  requires rejection at the destructor read if synchronization is late.
+* [445X](../tests/feature_tests/ownership/445X_opaque_population_terminal/main.rg)
+  moves the hidden retirement of 443X into a helper that never returns.
+  An empty exit vector cannot discharge this obligation.
+
 **Calling convention in the graph.** Let R denote the rest of the domain.
 Use one structural input for a removed member and one structural output
 for an added member, independently. A closed frame owns R. An open

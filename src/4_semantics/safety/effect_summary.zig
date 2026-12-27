@@ -212,6 +212,9 @@ pub const EffectSummary = struct {
         // A previously bound observation must agree. Absence allows
         // the first binding, never a proof of equality for later uses.
         match_if_present,
+        // A caller may retain this storage in its hidden frame. Keep
+        // its identity even when no generation survives on normal exit.
+        invalidate,
         // A loan checks the read grant even for an exclusive worker.
         // Its caller may supply lifetime bounds invisible to the lender.
         lend,
@@ -588,6 +591,10 @@ pub const EffectSummary = struct {
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, incoming: Check) !bool {
             if (self.effect.has_choices) try self.rejectChoiceOperand(incoming);
+            if (incoming.use == .invalidate) {
+                try self.invalidate(allocator, incoming.operand);
+                return true;
+            }
             if (incoming.use.suspension() != null) {
                 try self.appendCheck(allocator, .{ .operand = self.followKnownDecision(incoming.operand), .origin = null, .expected = true, .use = incoming.use });
                 self.returns_grants = true;
@@ -1714,11 +1721,11 @@ pub const EffectSummary = struct {
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
             if (self.returns_grants) self.projectReturns();
-            // On a terminal path only diagnostics are observable. Silent
-            // checks after the last diagnostic cannot affect its reachability.
+            // A terminal path can still invalidate a hidden observation.
+            // Silent guards after the last observable effect are irrelevant.
             if (!self.effect.has_normal_exit) {
                 while (self.effect.checks.getLastOrNull()) |last| {
-                    if (last.origin != null) break;
+                    if (last.origin != null or last.use == .invalidate) break;
                     _ = self.effect.checks.pop();
                     self.removeRoot(last.operand);
                     if (last.other) |other| self.removeRoot(other);
@@ -1855,8 +1862,41 @@ pub const EffectSummary = struct {
             }
         }
 
+        // Take the contents of a selection and project private places
+        // on each arm. The guard of a mixed selection stays in the DAG.
+        const OuterPlace = struct {
+            fn descend(_: @This(), node: Node) bool {
+                return node == .select or TargetRole.contents.parent(node) != null;
+            }
+
+            fn map(_: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
+                if (TargetRole.contents.parent(node)) |target| return target;
+                return builder.intern(allocator, if (builder.framePlace(node)) .absent_observation else node);
+            }
+        };
+
+        // The lifetime footprint follows the same substitution as an
+        // observation. Repeated renewals need one root per entry place.
+        fn invalidate(self: *Builder, allocator: std.mem.Allocator, identity: Id) !void {
+            var place = self.effect.storageTarget(self.followKnownDecision(identity), .contents);
+            const node = self.effect.nodes.items[@intFromEnum(place)];
+            if (self.framePlace(node)) return;
+            if (node == .select) {
+                var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
+                defer resolved.deinit(allocator);
+                place = try mapTerms(self, allocator, place, OuterPlace{}, &resolved);
+            }
+            if (self.effect.nodes.items[@intFromEnum(place)] == .absent_observation) return;
+            for (self.effect.checks.items) |check| {
+                if (check.use == .invalidate and check.operand == place) return;
+            }
+            try self.appendCheck(allocator, .{ .operand = place, .use = .invalidate, .expected = true, .origin = null });
+        }
+
         fn write(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, value: Id) !void {
             const storage = if (kind.followsStorageAlias()) kind else self.effect.ports[port].storageKind();
+            if (storage == .generation and !Property.isFramePlace(self.effect.ports[port].region))
+                try self.invalidate(allocator, try self.intern(allocator, .{ .storage_identity = port }));
             const order = self.write_order.getPtr(storage orelse kind);
             const entry = try self.writes.getOrPut(allocator, port);
             if (entry.found_existing) {
@@ -4421,7 +4461,7 @@ pub const EffectSummary = struct {
             if (effect.has_normal_exit) {
                 var prefix = effect.*;
                 prefix.owner = null;
-                while (prefix.checks.items.len != 0 and prefix.checks.getLast().origin == null) {
+                while (prefix.checks.items.len != 0 and prefix.checks.getLast().origin == null and prefix.checks.getLast().use == .predicate) {
                     prefix.checks.items.len -= 1;
                     var covering: EffectKey = .{ .hash = try prefix.hashRoots(allocator) };
                     while (index.get(covering)) |candidate| : (covering.collision += 1) {
@@ -4872,18 +4912,19 @@ pub const EffectSummary = struct {
         // local appears in the reaching DAG, even under a selection or
         // lifetime restriction. Its observation must stay rooted until
         // no outstanding duty can observe it.
-        fn privateDestination(self: FlowEdge, incoming: *const EffectSummary, property: Property) bool {
+        fn privateDestination(incoming: *const EffectSummary, property: Property) bool {
             return switch (property.kind) {
-                .value_custody, .value_occupied => property.storageKind() == null,
-                .occupancy, .generation, .custody, .authority, .read_authority, .backing_valid => self.call_transition == null and
-                    Property.isLexicalRegion(property.region) and incoming.hasNoStorageIdentity(property.region),
+                .value_occupied, .execution_receipt => true,
+                .value_custody, .value_generation => property.storageKind() == null or
+                    (Property.isFramePlace(property.region) and incoming.hasNoStorageIdentity(property.region)),
+                .occupancy, .generation, .custody, .authority, .read_authority, .backing_valid => Property.isLexicalRegion(property.region) and incoming.hasNoStorageIdentity(property.region),
                 else => false,
             };
         }
 
-        /// Can a local storage proof span this edge? Inspect transient
-        /// operations as well as a call's public access requirements.
-        /// Equal exit states alone cannot exclude a write before a trap.
+        /// An open frame protects lifetimes, not authority to use a
+        /// capture. Keep grant checks on the actual access. An invalidation
+        /// still interferes even if the operation never returns.
         fn preservesStorage(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !bool {
             for (self.accesses) |*op| {
                 // Initializing a private carrier can share a stream with
@@ -4891,19 +4932,21 @@ pub const EffectSummary = struct {
                 if (op.operation == .property) {
                     const write = op.operation.property;
                     switch (write.action) {
-                        .set, .acquire_custody => if (self.privateDestination(incoming, write.target)) continue,
+                        .set, .acquire_custody => if (privateDestination(incoming, write.target)) continue,
                         else => {},
                     }
                 }
                 if (!elementary.Instruction.preserves(op[0..1], .storage)) return false;
             }
             const effect = self.effect orelse return true;
+            for (effect.checks.items) |check| if (check.use == .invalidate) return false;
             const inputs = if (self.call_transition) |call| blk: {
-                if (call.worker != null or !elementary.Instruction.preserves(call.arguments, .storage) or
+                if (!elementary.Instruction.preserves(call.arguments, .storage) or
                     !elementary.Instruction.preserves(call.continuation, .storage)) return false;
                 for (effect.ports[0..call.input_count], 0..) |property, i| {
-                    if (property.kind == .authority and !try effect.onlySuspendsWrite(allocator, i)) return false;
-                    if (effect.has_normal_exit and !effect.exitPreservesEntry(i)) return false;
+                    if (!effect.has_normal_exit or property.kind.isGrant() or effect.exitPreservesEntry(i)) continue;
+                    const actual = call.coordinates[i];
+                    if (actual >= incoming.ports.len or !privateDestination(incoming, incoming.ports[actual])) return false;
                 }
                 if (!effect.has_normal_exit) return true;
                 break :blk call.input_count;
@@ -4913,7 +4956,10 @@ pub const EffectSummary = struct {
             defer if (scratch) |*index| index.deinit(allocator);
             for (effect.ports[inputs..], inputs..) |property, i| {
                 if (property.kind.isControl() or effect.exitForwardsEntry(i)) continue;
-                if (self.privateDestination(incoming, property)) continue;
+                // A by-value result may be installed directly into caller
+                // storage. Only the actual place can establish privacy.
+                const actual = if (self.call_transition) |call| call.coordinates[i] else i;
+                if (actual < incoming.ports.len and privateDestination(incoming, incoming.ports[actual])) continue;
                 switch (property.kind) {
                     .generation_snapshot, .reference_origin => {},
                     // A detached view's result bit does not retire storage.
@@ -5883,7 +5929,7 @@ pub const EffectSummary = struct {
     pub fn checkEntry(self: *const EffectSummary, mapping: []const u32, input: anytype, invocation: u64, overlap: ?StorageOverlap) Outcome {
         std.debug.assert(mapping.len == self.ports.len);
         for (self.checks.items) |check| {
-            if (check.use.suspension() != null) continue;
+            if (check.use.suspension() != null or check.use == .invalidate) continue;
             if (check.use == .unloaned or check.use == .holds_copy or check.use == .holds_execution) {
                 const grant = self.resolveLeafWithInput(check.operand, mapping, overlap, input).?;
                 if (check.use == .unloaned and grant != .suspended) continue;
@@ -6791,7 +6837,7 @@ pub const EffectSummary = struct {
     /// Check every obligation, including those on paths without an exit.
     pub fn requiresOnlyAccess(self: *const EffectSummary, bounds: AccessBounds) bool {
         for (self.checks.items) |check| {
-            if (check.use == .lend and !bounds.retains_checks) return false;
+            if ((check.use == .lend or check.use == .invalidate) and !bounds.retains_checks) return false;
             if (check.origin == null and check.use != .copied) continue;
             const term = self.sufficientOperand(check);
             if (term != .input or term.input >= bounds.writable.capacity()) return false;
@@ -8082,8 +8128,12 @@ test "sparse compositional graph reduces definite generation comparisons" {
     defer capture.deinit(allocator);
     var valid = try capture.then(allocator, &check);
     defer valid.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), valid.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 3), valid.checks.items.len);
     try std.testing.expect(valid.checks.items[0].other != null);
+    for (valid.checks.items[1..], 0..) |root, port| {
+        try std.testing.expectEqual(.invalidate, root.use);
+        try std.testing.expectEqual(port, valid.nodes.items[@intFromEnum(root.operand)].storage_identity);
+    }
 
     // Independent fresh writes cannot be simplified before aliasing
     // is resolved: the second write may also replace the first.
@@ -8096,7 +8146,8 @@ test "sparse compositional graph reduces definite generation comparisons" {
     defer renewed.deinit(allocator);
     var residual = try renewed.then(allocator, &check);
     defer residual.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), residual.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 4), residual.checks.items.len);
+    try std.testing.expectEqual(.predicate, residual.checks.getLast().use);
     var builder: EffectSummary.Builder = .{};
     defer builder.effect.deinit(allocator);
     defer builder.interned.deinit(allocator);
@@ -8114,7 +8165,7 @@ test "sparse compositional graph reduces definite generation comparisons" {
     try std.testing.expectEqual(@as(usize, 2), builder.effect.nodes.items.len);
     try std.testing.expectEqual(@as(?DiagnosticId, @enumFromInt(17)), builder.effect.apply(&.{}, &.{}, &.{}));
 
-    const last = residual.checks.items[1];
+    const last = residual.checks.getLast();
     try std.testing.expect(last.other == null);
     try std.testing.expect(residual.evaluate(last.operand, &.{ 0, 0 }, &.{ false, false }));
     try std.testing.expect(!residual.evaluate(last.operand, &.{ 0, 1 }, &.{ false, false }));
@@ -8159,7 +8210,8 @@ test "sparse compositional graph compares fresh names by a single bijection" {
     try block.emit(allocator, generation, .fresh);
     var second = try EffectSummary.publish(allocator, &block, &.{generation});
     defer second.deinit(allocator);
-    try std.testing.expect(first.nodes.items[2].fresh != second.nodes.items[2].fresh);
+    try std.testing.expect(first.nodes.items[@intFromEnum(first.outputs.items[0])].fresh !=
+        second.nodes.items[@intFromEnum(second.outputs.items[0])].fresh);
     try std.testing.expectEqual(try first.rootHash(), try second.rootHash());
     try std.testing.expect(try first.sameEffect(allocator, &second));
 
@@ -8258,8 +8310,10 @@ test "sparse compositional graph reduces nested generation comparisons with cons
         try block.emitOperands(allocator, ports[compared], ports[compared], snapshot, .{ .require_identity = true });
         var effect = try EffectSummary.publish(allocator, &block, &ports);
         defer effect.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), effect.checks.items.len);
-        try std.testing.expect(effect.checks.items[0].other == null);
+        try std.testing.expectEqual(@as(usize, 3), effect.checks.items.len);
+        for (effect.checks.items[0..2]) |root| try std.testing.expectEqual(.invalidate, root.use);
+        try std.testing.expectEqual(.predicate, effect.checks.items[2].use);
+        try std.testing.expect(effect.checks.items[2].other == null);
         const original: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 0 } };
         const input = [_]EffectSummary.Value{original} ** 3;
         const partitions = [_][3]u32{
@@ -8291,10 +8345,13 @@ test "sparse compositional graph closes residual checks modulo local fresh names
     try block.emitOperands(allocator, a, a, b, .{ .require_identity = true });
     var body = try EffectSummary.publish(allocator, &block, &ports);
     defer body.deinit(allocator);
-    try std.testing.expect(body.checks.items[0].other != null);
+    try std.testing.expectEqual(.invalidate, body.checks.items[0].use);
+    try std.testing.expect(body.checks.items[1].other != null);
     var twice = try body.then(allocator, &body);
     defer twice.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), twice.checks.items.len);
+    try std.testing.expectEqual(@as(usize, 2), twice.checks.items.len);
+    try std.testing.expectEqual(.invalidate, twice.checks.items[0].use);
+    try std.testing.expect(twice.checks.items[1].other != null);
     var closure = try EffectSummary.closeIterations(allocator, &ports, &.{&body});
     defer closure.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), closure.effects.items.len);
@@ -8963,6 +9020,31 @@ test "sparse compositional graph binds provenance only for surviving callee chec
     try std.testing.expectEqualSlices(EffectSummary.Id, &.{.yes}, result.outputs.items);
 }
 
+test "compositional frame keeps a terminal invalidation through binding and discharges private storage" {
+    const allocator = std.testing.allocator;
+    const generation: Property = .{ .region = 0, .kind = .generation };
+    const local: Property = .{ .region = Property.lexicalRegion(0), .kind = .generation };
+    const change: elementary.Instruction = .{ .operation = .{ .property = .{ .target = generation, .action = .fresh } } };
+    var cursor: elementary.Instruction.Cursor = .{ .remaining = &.{ change, change } };
+    var renewal = try EffectSummary.publishInstructions(allocator, &.{generation}, &cursor);
+    defer renewal.deinit(allocator);
+    var stop = try EffectSummary.disabledEffect(allocator, &.{generation});
+    defer stop.deinit(allocator);
+    var terminal = try renewal.then(allocator, &stop);
+    defer terminal.deinit(allocator);
+    try std.testing.expect(!terminal.has_normal_exit);
+    try std.testing.expect(!try terminal.sameEffect(allocator, &stop));
+    var wrapper = try terminal.rebind(allocator, &.{ local, generation }, &.{1});
+    defer wrapper.deinit(allocator);
+    try std.testing.expectEqual(1, wrapper.checks.items.len);
+    const root = wrapper.checks.items[0];
+    try std.testing.expectEqual(.invalidate, root.use);
+    try std.testing.expectEqual(1, wrapper.nodes.items[@intFromEnum(root.operand)].storage_identity);
+    var private = try terminal.rebind(allocator, &.{local}, &.{0});
+    defer private.deinit(allocator);
+    try std.testing.expect(private.alwaysDisabled());
+}
+
 test "sparse compositional graph projects discarded generations after repeated composition" {
     const allocator = std.testing.allocator;
     const generation: Property = .{ .region = 1, .kind = .generation };
@@ -8977,7 +9059,10 @@ test "sparse compositional graph projects discarded generations after repeated c
         const next = try current.then(allocator, &renewal);
         current.deinit(allocator);
         current = next;
-        try std.testing.expectEqual(@as(usize, 3), current.nodes.items.len);
+        // Two constants, the entry storage name and a single fresh exit.
+        try std.testing.expectEqual(@as(usize, 4), current.nodes.items.len);
+        try std.testing.expectEqual(1, current.checks.items.len);
+        try std.testing.expectEqual(.invalidate, current.checks.items[0].use);
     }
     try std.testing.expect(try renewal.sameEffect(allocator, &current));
 }
@@ -12144,14 +12229,15 @@ test "compositional frame renames private storage with its custody and observati
 
 test "compositional repeated acquisition requires disposal even after ending validity" {
     const allocator = std.testing.allocator;
+    const storage = Property.lexicalRegion(0);
     const receipt: Property = .{ .region = 1, .kind = .acquisition_receipt };
     const outcome: Property = .{ .region = 1, .kind = .local_control };
-    const recent: Property = .{ .region = 0, .kind = .custody };
-    const backing: Property = .{ .region = 0, .kind = .backing_valid };
-    const occupancy: Property = .{ .region = 0, .kind = .occupancy };
+    const recent: Property = .{ .region = storage, .kind = .custody };
+    const backing: Property = .{ .region = storage, .kind = .backing_valid };
+    const occupancy: Property = .{ .region = storage, .kind = .occupancy };
     const ports = [_]Property{
-        receipt,                               outcome,                              recent,                                    backing,                                       occupancy,
-        .{ .region = 0, .kind = .generation }, .{ .region = 0, .kind = .authority }, .{ .region = 0, .kind = .read_authority }, .{ .region = 0, .kind = .acquisition_origin },
+        receipt,                                     outcome,                                    recent,                                          backing,                                             occupancy,
+        .{ .region = storage, .kind = .generation }, .{ .region = storage, .kind = .authority }, .{ .region = storage, .kind = .read_authority }, .{ .region = storage, .kind = .acquisition_origin },
     };
     var initial_stream: elementary.Instruction.Cursor = .{ .remaining = &.{
         .{ .operation = .{ .property = .{ .target = receipt, .action = .clear_receipt } } },
@@ -12165,8 +12251,8 @@ test "compositional repeated acquisition requires disposal even after ending val
     var acquisitions = try initial.acquireOnInterface(allocator, outcome, receipt, diagnostic);
     defer for (&acquisitions) |*acquisition| acquisition.deinit(allocator);
     const establish = [_]elementary.Instruction{
-        .{ .operation = .{ .establish_storage = .{ .receipt = receipt, .region = 0, .vacant = diagnostic } }, .diagnostic = diagnostic },
-        .{ .operation = .{ .end_storage_lifetime = .{ .region = 0 } }, .diagnostic = diagnostic },
+        .{ .operation = .{ .establish_storage = .{ .receipt = receipt, .region = storage, .vacant = diagnostic } }, .diagnostic = diagnostic },
+        .{ .operation = .{ .end_storage_lifetime = .{ .region = storage } }, .diagnostic = diagnostic },
     };
     var establishment_stream: elementary.Instruction.Cursor = .{ .remaining = &establish };
     var established = try initial.publishOnInterface(allocator, &establishment_stream);
@@ -12183,7 +12269,7 @@ test "compositional repeated acquisition requires disposal even after ending val
     try std.testing.expectEqual(diagnostic, reuse.checks.items[reuse.checks.items.len - 1].origin.?);
 
     const dispose = [_]elementary.Instruction{
-        .{ .operation = .{ .retire_storage = 0 }, .diagnostic = diagnostic },
+        .{ .operation = .{ .retire_storage = storage }, .diagnostic = diagnostic },
     };
     const transfer = [_]EffectSummary.FlowEdge{.{ .target = 1, .accesses = &dispose }};
     const entry = [_]EffectSummary.FlowEdge{.{ .target = 1, .effect = &initial }};
