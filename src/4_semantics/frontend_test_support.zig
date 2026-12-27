@@ -6005,6 +6005,83 @@ test "compositional slot observations retain the establishing bound through use 
     }
 }
 
+test "compositional opaque owner membership survives only a matched linear transfer" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    // The logical domain is independent of the allocation and anchor.
+    // Only the caller knows whether the two domain parameters coincide.
+    const setup =
+        \\Item := (.counter: $&Int32, .weight: Int32)
+        \\implement Deinit#(Item) (
+        \\    .deinit = (.self: $&Item) -> () {
+        \\        self&.counter& = self&.counter& + self&.weight
+        \\    }
+        \\)
+        \\run := (.owner: $&Allocation, .a: $&Int32, .b: $&Int32) -> () {
+        \\    raw ::= raw_pointer#(.t: Item)(.address = owner&.data.address).raw
+        \\    index: ?UIntNative = ..some(.value = 0)
+        \\    destination ::= trusted_establish_allocation_slot#(.t: Item)(
+        \\        .allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index
+        \\    ).reference
+        \\    tmp :: Int32 = 0
+        \\    alt :: Int32
+        \\    first ::= Item($&tmp, 3)
+        \\
+    ;
+    const empty = "    trusted_opaque_mark_empty(.storage = a)\n";
+    const put = "    trusted_opaque_move_in#(Item, Int32)(.storage = a, .destination = destination, .source = ~first)\n";
+    const select = "trusted_establish_allocation_slot#(Item)(.allocation = owner, .slot = raw, .anchor = owner&.anchor, .index = index).reference\n";
+    const selected = "    selected ::= " ++ select;
+    const take = "    value ::= trusted_opaque_move_out#(Item, Int32)(.storage = b, .slot = selected).result\n";
+    const drain = selected ++ take ++ empty;
+    const destroy = "    deinit(.self = $&value)\n";
+    const renew = "    relocate($&tmp, $&alt)\n";
+    const caller =
+        \\}
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    heap :: CAllocator = (.ffi = $&ffi)
+        \\    attempt ::= allocate#(.t: Item)(.self = $&heap, .count = 1)
+        \\    match attempt {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+        \\            x :: Int32 = 0
+        \\            y :: Int32 = 0
+        \\
+    ;
+    const same = caller ++ "            run($&owner, $&x, $&x)\n        }\n    }\n}\n";
+    const different = caller ++ "            run($&owner, $&x, $&y)\n        }\n    }\n}\n";
+    const full = setup ++ empty ++ put;
+    const closed = full ++ drain ++ destroy;
+    _ = try environment.check(.{
+        .name = "opaque_owner_alias",
+        .files = &.{.{ .path = "main.rg", .code = closed ++ same }},
+    });
+    const domain = "opaque transfer requires the established empty domain and matching slot bounds";
+    const stale = "reference observes an expired storage generation";
+    const retained = "opaque storage must be drained and marked empty before this effect";
+    const twice = "    reopened ::= " ++ select ++ "    again ::= trusted_opaque_move_out#(Item, Int32)(.storage = b, .slot = reopened).result\n";
+    const other_bound = "    selected ::= trusted_establish_allocation_slot#(Item)(.allocation = owner, .slot = raw, .anchor = &tmp, .index = index).reference\n";
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "different_domain", closed ++ different, domain },
+        .{ "different_anchor", full ++ other_bound ++ take ++ empty ++ destroy ++ same, domain },
+        .{ "unknown_population", setup ++ put ++ drain ++ destroy ++ same, domain },
+        .{ "false_empty", full ++ empty ++ drain ++ destroy ++ same, "opaque storage still owns a live value" },
+        .{ "second_take", full ++ selected ++ take ++ twice ++ empty ++ destroy ++ same, "opaque storage has no retained owner to extract" },
+        .{ "spent_selection", full ++ "    selected ::= destination\n" ++ take ++ empty ++ destroy ++ same, "opaque transfer requires an available slot selection" },
+        .{ "stale_before_put", setup ++ renew ++ empty ++ put ++ drain ++ destroy ++ same, stale },
+        .{ "stale_after_take", full ++ drain ++ renew ++ destroy ++ same, stale },
+        .{ "hidden_after_take", full ++ selected ++ take ++ renew ++ empty ++ destroy ++ same, retained },
+        .{ "undrained", full ++ same, retained },
+    }) |case| {
+        _ = try environment.check(.{
+            .name = case[0],
+            .files = &.{.{ .path = "main.rg", .code = case[1] }},
+            .diagnostic = .{ .message = case[2] },
+        });
+    }
+}
+
 test "compositional opaque transfer checks both lifetimes and consumes its selected handle" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();

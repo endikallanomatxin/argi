@@ -3718,6 +3718,28 @@ pub const EffectSummary = struct {
             return .{ .target = pair[0], .bound = pair[1], .names = names };
         }
 
+        fn match(self: Observation, builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, region: u32, witness: *const elementary.Instruction.ObservationAccess.Witness) !bool {
+            if (coordinates.contains(.{ .region = region, .kind = .generation })) return error.InvalidInterface;
+            const saved = try Observation.load(builder, allocator, coordinates, .stored(region));
+            const vacant = builder.effect.nodes.items[@intFromEnum(saved.origin)] == .absent_observation;
+            if (vacant and !witness.bind_vacant)
+                return builder.recordCheck(allocator, .{ .operand = .no, .expected = true, .origin = witness.diagnostic });
+            // A snapshot and the current generation can be different
+            // entry terms. Their equality is an obligation on the caller.
+            for ([_]Property.Kind{ .reference_origin, .generation_snapshot }, [_]Id{ self.origin, self.snapshot }, [_]Id{ saved.origin, saved.snapshot }) |kind, actual, expected| {
+                if (vacant) {
+                    const port = coordinates.get(.{ .region = region, .kind = kind }) orelse return error.InvalidInterface;
+                    try builder.write(allocator, port, kind, actual);
+                } else if (actual != expected and !try builder.recordCheck(allocator, .{
+                    .operand = actual,
+                    .other = expected,
+                    .expected = true,
+                    .origin = witness.diagnostic,
+                })) return false;
+            }
+            return true;
+        }
+
         fn validate(self: Observation, builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, checked_inputs: ?[]const u32, diagnostics: elementary.Instruction.ObservationAccess.Validation) !bool {
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
@@ -3795,6 +3817,9 @@ pub const EffectSummary = struct {
         var location = if (loaded) |saved| saved.origin else try Observation.component(builder, allocator, coordinates, access.source, .reference_origin);
         var consumed: ?ConsumeSelection = null;
         const slot = if (access.use == .read and access.use.read.consume == .slot) access.use.read.consume.slot else null;
+        if (access.witness) |witness| {
+            if ((slot != null) != (witness.bound != null) or (slot == null and access.use != .observe)) return error.InvalidProperty;
+        }
         if (access.use == .read and access.use.read.consume != .none) {
             if (access.use.read.write_authority == null or access.use.read.occupancy != null) return error.InvalidProperty;
             if (access.source.through != null and access.use.read.consume == .storage) return error.UnsupportedStorageEstablishment;
@@ -3861,30 +3886,23 @@ pub const EffectSummary = struct {
                 const selection = try observation.split(builder, allocator, .dependent);
                 consumed = .{ .names = selection.names.? };
                 if (!try selection.bound.validate(builder, allocator, coordinates, null, validation)) return false;
+                if (access.witness) |witness| {
+                    if (!try selection.bound.match(builder, allocator, coordinates, witness.bound.?, witness)) return false;
+                }
                 observation = selection.target;
                 location = observation.origin;
             }
             if (!try observation.validate(builder, allocator, coordinates, access.checked_inputs, validation)) return false;
+            if (access.witness) |witness| {
+                if (!try observation.match(builder, allocator, coordinates, witness.target, witness)) return false;
+            }
         }
 
         const commit = access.use == .write;
         if (commit and access.use.write.operands.len != 0) {
             // Keep the evaluated location while checking the RHS. These
             // operations cannot retire its backing or consume its grant.
-            for (access.use.write.operands) |operand| switch (operand.operation) {
-                .property => |property| switch (property.action) {
-                    .require, .authorize, .require_identity, .require_location, .require_available => {},
-                    .set, .copy => if (!property.target.kind.isControl()) return error.UnsupportedProjection,
-                    else => return error.UnsupportedProjection,
-                },
-                .require_entry => {},
-                .access_observation => |nested| switch (nested.use) {
-                    .observe, .available => {},
-                    .read => |read| if (read.consume != .none) return error.UnsupportedProjection,
-                    .write, .commit => return error.UnsupportedProjection,
-                },
-                else => return error.UnsupportedProjection,
-            };
+            if (!elementary.Instruction.preserves(access.use.write.operands, .operands)) return error.UnsupportedProjection;
             var rhs: elementary.Instruction.Cursor = .{ .remaining = access.use.write.operands };
             if (!try applyStream(builder, allocator, coordinates, &rhs)) return false;
         }
@@ -4816,7 +4834,52 @@ pub const EffectSummary = struct {
         target: usize,
         effect: ?*const EffectSummary = null,
         call_transition: ?CallTransition = null,
+        /// Reaching-state operations run before a published effect.
         accesses: []const elementary.Instruction = &.{},
+
+        /// Can a local storage proof span this edge? Inspect transient
+        /// operations as well as a call's public access requirements.
+        /// Equal exit states alone cannot exclude a write before a trap.
+        pub fn preservesStorage(self: FlowEdge, allocator: std.mem.Allocator) !bool {
+            if (!elementary.Instruction.preserves(self.accesses, .storage)) return false;
+            const effect = self.effect orelse return true;
+            const inputs = if (self.call_transition) |call| blk: {
+                if (call.worker != null or !elementary.Instruction.preserves(call.arguments, .storage) or
+                    !elementary.Instruction.preserves(call.continuation, .storage)) return false;
+                for (effect.ports[0..call.input_count], 0..) |property, i| {
+                    if (property.kind == .authority and !try effect.onlySuspendsWrite(allocator, i)) return false;
+                    if (effect.has_normal_exit and !effect.exitPreservesEntry(i)) return false;
+                }
+                if (!effect.has_normal_exit) return true;
+                break :blk call.input_count;
+            } else 0;
+            if (effect.identity) return true;
+            var scratch: ?Coordinates = null;
+            defer if (scratch) |*index| index.deinit(allocator);
+            for (effect.ports[inputs..], inputs..) |property, i| {
+                if (property.kind.isControl() or effect.exitForwardsEntry(i)) continue;
+                switch (property.kind) {
+                    .generation_snapshot, .reference_origin => {},
+                    // A detached view's result bit does not retire storage.
+                    .backing_valid => {
+                        const coordinates = try effect.portIndex(allocator, &scratch);
+                        if (coordinates.contains(.{ .region = property.region, .kind = .generation })) return false;
+                    },
+                    else => return false,
+                }
+            }
+            return true;
+        }
+
+        fn apply(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !?EffectSummary {
+            const effect = self.effect orelse return try incoming.thenInstructions(allocator, self.accesses);
+            var prefix = try incoming.thenInstructions(allocator, self.accesses);
+            defer prefix.deinit(allocator);
+            if (!prefix.has_normal_exit) return prefix.share();
+            if (self.call_transition) |call| return try call.apply(allocator, &prefix, effect);
+            if (prefix.excludesSuccessor(effect)) return null;
+            return try prefix.thenCompatible(allocator, effect, null);
+        }
     };
 
     // A private storage name is bound in the current graph. A
@@ -4902,6 +4965,10 @@ pub const EffectSummary = struct {
                 },
                 .access_observation => |op| {
                     self.observation(op.source);
+                    if (op.witness) |witness| {
+                        self.touch(witness.target);
+                        if (witness.bound) |bound| self.touch(bound);
+                    }
                     switch (op.use) {
                         .write => |write| self.stream(write.operands),
                         .available => |query| self.member(query.member),
@@ -5188,7 +5255,7 @@ pub const EffectSummary = struct {
         for (edges) |outgoing| for (outgoing) |edge| {
             if (edge.target >= edges.len) return error.InvalidInterface;
             if (edge.effect) |effect| {
-                if (edge.accesses.len != 0 or (edge.call_transition == null and !sameInterface(ports, effect.ports)))
+                if (edge.call_transition == null and !sameInterface(ports, effect.ports))
                     return error.InvalidInterface;
             } else if (edge.accesses.len == 0 or edge.call_transition != null) return error.InvalidInterface;
         };
@@ -5323,11 +5390,7 @@ pub const EffectSummary = struct {
                 continue;
             }
             for (edges[visit.block]) |edge| {
-                var next = if (edge.effect) |effect| next: {
-                    if (edge.call_transition) |call| break :next try call.apply(allocator, &prefix, effect);
-                    if (prefix.excludesSuccessor(effect)) continue;
-                    break :next try prefix.thenCompatible(allocator, effect, null);
-                } else try prefix.thenInstructions(allocator, edge.accesses);
+                var next = try edge.apply(allocator, &prefix) orelse continue;
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
                     try result.appendDistinct(allocator, &results, next.share());

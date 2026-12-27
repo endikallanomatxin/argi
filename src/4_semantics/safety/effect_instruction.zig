@@ -360,6 +360,10 @@ pub const Instruction = struct {
         /// the provenance obligation to their callers. Lifetime bounds
         /// belong to the observation and are checked on every use.
         checked_inputs: ?[]const u32 = null,
+        /// Match the checked observation against a private binding. A
+        /// selected endpoint binds the backing and its lifetime anchor
+        /// separately. It never saves the right to spend a selection.
+        witness: ?*const Witness = null,
         use: union(enum) {
             /// Establishes only temporal validity. Forming a dependency
             /// does not read the referent or initialize its storage.
@@ -394,6 +398,13 @@ pub const Instruction = struct {
                 read_authority: ?DiagnosticId = null,
             },
         },
+
+        pub const Witness = struct {
+            target: u32,
+            bound: ?u32 = null,
+            bind_vacant: bool,
+            diagnostic: DiagnosticId,
+        };
 
         pub const Validation = struct {
             backing: DiagnosticId,
@@ -455,6 +466,31 @@ pub const Instruction = struct {
     /// Consecutive structural copies take their sources from one pre-state.
     parallel_copy: bool = false,
     diagnostic: ?DiagnosticId = null,
+
+    /// Checks, fresh views and control cannot retire a place or
+    /// consume a grant. A prepared RHS is narrower still, since it
+    /// cannot overwrite an evaluated observation either.
+    pub fn preserves(instructions: []const Instruction, frame: enum { storage, operands }) bool {
+        for (instructions) |op| switch (op.operation) {
+            .property => |property| switch (property.action) {
+                .require, .authorize, .require_identity, .require_location, .require_available => {},
+                .set, .copy => if (!property.target.kind.isControl()) return false,
+                else => return false,
+            },
+            .require_entry => {},
+            .observe => |transfer| if (frame == .operands or transfer.mode == .move) return false,
+            .access_observation => |access| {
+                if (access.witness != null) return false;
+                switch (access.use) {
+                    .observe, .available => {},
+                    .read => |read| if (read.consume != .none) return false,
+                    .write, .commit => return false,
+                }
+            },
+            else => return false,
+        };
+        return true;
+    }
 
     /// Snapshot copying alone is independent of the caller. A new
     /// projection of a saved pointer needs its reaching memory version.

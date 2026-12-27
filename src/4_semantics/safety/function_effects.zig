@@ -234,6 +234,10 @@ pub const FunctionEffects = struct {
         pub const receipt_vacancy_step = std.math.maxInt(u32) - 17;
         pub const write_occupancy_step = std.math.maxInt(u32) - 16;
         pub const domain_required_step = std.math.maxInt(u32) - 28;
+        pub const member_domain_step = std.math.maxInt(u32) - 41;
+        pub const member_occupied_step = std.math.maxInt(u32) - 42;
+        pub const member_required_step = std.math.maxInt(u32) - 43;
+        pub const member_retained_step = std.math.maxInt(u32) - 44;
         pub const slot_required_step = std.math.maxInt(u32) - 27;
         pub const destroy_occupancy_step = std.math.maxInt(u32) - 26;
         pub const cleanup_retirement_step = std.math.maxInt(u32) - 25;
@@ -1003,10 +1007,22 @@ pub const FunctionEffects = struct {
             // the same fresh namespace as individually exposed result slots.
             var next_private = graph.bindings.items.len + graph.nodes.items.len + 2;
             var staging: ?u32 = null;
+            var member_site: ?struct { site: Site, ty: Graph.GlobalTypeId } = null;
             var storage_sites = body_nodes.keyIterator();
             while (storage_sites.next()) |site| {
                 const target_fn = try self.discoverTarget(site.*) orelse continue;
                 const function_info = graph.function(target_fn);
+                if (@import("../primitives/registry.zig").opaqueTransfer(function_info.safety_primitive)) |move| {
+                    if (move.storage != null) {
+                        const payload = try opaquePayload(graph, function_info, move);
+                        if (value_shape.transport(graph, payload).movesOwner()) {
+                            if (member_site) |prior| {
+                                if (!@import("../global/types.zig").equal(graph, prior.ty, payload))
+                                    return error.UnsupportedOpaquePayload;
+                            } else member_site = .{ .site = site.*, .ty = payload };
+                        }
+                    }
+                }
                 if (function_info.safety_primitive != .establish_storage) {
                     if (function_info.safety_primitive != .none) continue;
                     const returns_owner = for (graph.binding_refs.items[function_info.output_bindings.start..][0..function_info.output_bindings.len]) |result| {
@@ -1325,6 +1341,11 @@ pub const FunctionEffects = struct {
                 }
             }
 
+            const local_member: ?LocalMember = if (member_site) |m|
+                try LocalMember.init(graph, allocator, edge_arena.allocator(), m.site, m.ty, &next_region, &ports)
+            else
+                null;
+
             const Row = struct {
                 transitions: std.ArrayList(Transition) = .empty,
             };
@@ -1343,7 +1364,7 @@ pub const FunctionEffects = struct {
                 if (port.property.kind == .generation and try isAddressPort(graph, port))
                     try snapshots.checked_inputs.append(allocator, port.property.region);
             }
-            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1 + @as(usize, @intFromBool(output_slot != null or result_places.len != 0)));
+            const edges = try allocator.alloc([]const EffectSummary.FlowEdge, flow.blocks.len + 1 + @as(usize, @intFromBool(output_slot != null or result_places.len != 0 or local_member != null)));
             defer allocator.free(edges);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
@@ -2354,11 +2375,23 @@ pub const FunctionEffects = struct {
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
                                     const formals = graph.fields.items[function_info.input.start..][0..function_info.input.len];
-                                    const payload_result = if (slot_transfer)
-                                        try opaqueResult(graph, function_info, movement.?, write, ports.items)
+                                    const payload = if (slot_transfer) try opaquePayload(graph, function_info, movement.?) else null;
+                                    const owned = if (payload) |ty| !value_shape.isPlainValue(graph, ty) else false;
+                                    const transfer_member = if (owned) require_member: {
+                                        if (movement.?.storage == null or !value_shape.transport(graph, payload.?).movesOwner())
+                                            return error.UnsupportedOpaquePayload;
+                                        break :require_member local_member orelse return error.UnsupportedOpaquePayload;
+                                    } else if (empty_domain) local_member else null;
+                                    const insert_operand = if (owned and movement.?.source == .value)
+                                        try primitiveArgument(graph, formals, arguments, movement.?.source.value)
+                                    else
+                                        null;
+                                    const payload_result = if (slot_transfer and !owned)
+                                        try plainResult(graph, payload.?, movement.?, write, ports.items)
                                     else
                                         null;
                                     for (arguments) |argument| {
+                                        if (insert_operand != null and argument.value == insert_operand.?) continue;
                                         // Only transient anchors can use an enclosing footprint.
                                         // Retain the full operand for the lifetime check below.
                                         const operand = for (transfer.required_live_inputs) |path| {
@@ -2379,7 +2412,8 @@ pub const FunctionEffects = struct {
                                             if (dependency != null) return error.InvalidInterface;
                                             dependency = try observeReference(allocator, graph, boundary.items, &snapshots, argument, statement, &sites, &reads);
                                         } else {
-                                            try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .observe, &sites, &reads);
+                                            const witness = if (transfer_member) |local| try local.witness(&evaluate, statement, .domain, empty_domain) else null;
+                                            try requireStorageAccess(allocator, graph, boundary.items, &snapshots, argument, statement, .{ .observe = witness }, &sites, &reads);
                                         }
                                     }
                                     for (accesses) |access| {
@@ -2392,7 +2426,10 @@ pub const FunctionEffects = struct {
                                             // The trusted slot contract covers occupancy and separation.
                                             // Both endpoints still require live backing and write access.
                                             const reference = try resolveReference(graph, allocator, boundary.items, &snapshots, argument, &.{});
-                                            try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = snapshots.checked_inputs.items }, &sites, &reads);
+                                            try requireObservationAccess(allocator, reference, statement, .{ .opaque_slot = .{
+                                                .inputs = snapshots.checked_inputs.items,
+                                                .witness = if (transfer_member) |local| try local.witness(&evaluate, statement, .endpoint, insert_operand != null) else null,
+                                            } }, &sites, &reads);
                                         } else return error.UnsupportedBody;
                                     }
                                     if (transfer.requires_storage_input orelse transfer.consumes_storage_input) |ordinal| {
@@ -2467,6 +2504,12 @@ pub const FunctionEffects = struct {
                                             });
                                         }
                                     };
+                                    if (transfer_member) |local| {
+                                        try local.transfer(&evaluate, statement, empty_domain, insert_operand, write, &reads);
+                                        try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                        row.transitions.items[row.transitions.items.len - 1].member_transfer = true;
+                                        continue;
+                                    }
                                     if (payload_result) |result| {
                                         const target = ports.items[result.target];
                                         if (result.kind != .initialization) {
@@ -2490,7 +2533,7 @@ pub const FunctionEffects = struct {
                                         .target = occupied,
                                         .action = .{ .require = false },
                                     });
-                                    try evaluate.initializeOwner(update, &operations);
+                                    try evaluate.initializeOwner(update, update.operand, &operations);
                                     try operations.append(allocator, booleanWrite(occupied, true));
                                     if (block.operand == .replacement and node == .pointer_assignment) {
                                         // Only the observation used for this write sees
@@ -2947,6 +2990,12 @@ pub const FunctionEffects = struct {
                         .accesses = transition.accesses,
                         .call_transition = transition.call_transition,
                     };
+                    if (local_member) |local| {
+                        if (!transition.member_transfer and !try edge.preservesStorage(allocator)) {
+                            const site = if (block.action == .statement) block.action.statement else null;
+                            try local.protect(&evaluate, edge, site);
+                        }
+                    }
                     if (transition.effect == null or transition.effect.?.has_normal_exit)
                         try pending.append(allocator, transition.target);
                 }
@@ -3014,6 +3063,12 @@ pub const FunctionEffects = struct {
             // earlier violations without acquiring a publication obligation.
             var post: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer post.deinit(allocator);
+            if (local_member) |local| {
+                for ([_]u32{ local.domain, local.endpoint, local.bound }) |region|
+                    try LocalMember.clear(allocator, region, &entry_operations);
+                try entry_operations.append(allocator, booleanWrite(local.retained, false));
+                try local.requireClosed(&evaluate, null, &post);
+            }
             for (result_places) |place| {
                 const region = place.property.region;
                 if (place.property.kind == .generation)
@@ -4194,9 +4249,8 @@ pub const FunctionEffects = struct {
             ports: []const Property,
             sites: *Sites,
 
-            fn initializeOwner(ev: *const Evaluation, update: ValueWrite, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
-                const root = update.operand;
-                if (ev.graph.node(root).content == .move_value) {
+            fn initializeOwner(ev: *const Evaluation, update: ValueWrite, root: Site, operations: *std.ArrayList(effect_instruction.Instruction)) anyerror!void {
+                if (ev.snapshots.evaluated(root) == null and ev.graph.node(root).content == .move_value) {
                     var path: std.ArrayList(Projection) = .empty;
                     defer path.deinit(ev.allocator);
                     const buffer: ProjectionBuffer = .{ .allocator = ev.allocator, .reverse = &path };
@@ -4219,7 +4273,7 @@ pub const FunctionEffects = struct {
 
                 // Walk written fields in evaluation order. The first captured
                 // value supplies a whole subtree. Never reopen its initializer.
-                if (update.layout) |layout| return ev.assemble(OperandPort.view(layout, root, &.{}), root, operations, operations);
+                if (update.layout) |layout| return ev.assemble(OperandPort.view(layout, update.operand, &.{}), root, operations, operations);
                 return ev.assemble(Port.view(ev.snapshots.aggregate_ports, update.binding orelse return error.InvalidInterface, &.{}), root, operations, operations);
             }
 
@@ -5276,6 +5330,7 @@ pub const FunctionEffects = struct {
         }
 
         const Transition = struct {
+            member_transfer: bool = false,
             effect: ?EffectSummary = null,
             target: usize,
             call_transition: ?EffectSummary.CallTransition = null,
@@ -5535,7 +5590,14 @@ pub const FunctionEffects = struct {
             const ty = graph.node(base).ty orelse return error.UnsupportedBody;
             const child = value_shape.projectedType(graph, ty, .dereference) orelse return error.UnsupportedBody;
             if (mode == .observe) {
-                try requireLiveObservation(allocator, reference, base, sites, operations);
+                // A footprint can authorize traversal, but cannot stand in
+                // for the identity of a subobject used as the domain.
+                if (mode.observe != null and path.items.len != 0) return error.UnsupportedOpaquePayload;
+                try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                    .source = reference,
+                    .witness = mode.observe,
+                    .use = .{ .observe = try observationValidation(allocator, base, .read, sites) },
+                } } });
                 // Metadata requires a live owner, even when a fresh address
                 // observes the current generation of a vacated position.
                 // Its children may already have moved out.
@@ -5579,7 +5641,7 @@ pub const FunctionEffects = struct {
             allocator: std.mem.Allocator,
             reference: ReferenceOperand,
             site: ?Site,
-            demand: union(enum) { address, value: bool, backing_write, retire, opaque_slot: []const u32 },
+            demand: union(enum) { address, value: bool, backing_write, retire, opaque_slot: struct { inputs: []const u32, witness: ?*const Witness } },
             sites: *Sites,
             operations: *std.ArrayList(effect_instruction.Instruction),
         ) !void {
@@ -5591,8 +5653,9 @@ pub const FunctionEffects = struct {
             const requires_value = demand == .value;
             const validation = try observationValidation(allocator, site, if (writable and !requires_value) .write else .read, sites);
             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
+                .witness = if (demand == .opaque_slot) demand.opaque_slot.witness else null,
                 .checked_inputs = switch (demand) {
-                    .opaque_slot => |inputs| inputs,
+                    .opaque_slot => |slot| slot.inputs,
                     .retire => if (reference.originProperty() != null) &.{} else null,
                     else => null,
                 },
@@ -5664,7 +5727,8 @@ pub const FunctionEffects = struct {
             transitions.appendAssumeCapacity(.{ .target = destination, .accesses = accesses });
         }
 
-        const StorageAccess = enum { observe, read, borrow_mut, write };
+        const Witness = effect_instruction.Instruction.ObservationAccess.Witness;
+        const StorageAccess = union(enum) { observe: ?*const Witness, read, borrow_mut, write };
 
         // Resolve the observation together with the obligations needed to
         // reach it. Authority and occupancy belong to the subsequent effect:
@@ -5739,7 +5803,7 @@ pub const FunctionEffects = struct {
         ) !void {
             try operations.append(allocator, .{ .operation = .{ .access_observation = .{
                 .source = reference,
-                .use = .{ .observe = try observationValidation(allocator, site, .observe, sites) },
+                .use = .{ .observe = try observationValidation(allocator, site, .read, sites) },
             } } });
         }
 
@@ -5750,10 +5814,113 @@ pub const FunctionEffects = struct {
             return pointer.reference.child;
         }
 
+        // A certified empty domain followed by one insertion has exactly
+        // one possible member on that path. Its contents are a normal
+        // structural value. Its domain and position bounds are separate
+        // observations, neither of which supplies custody.
+        const LocalMember = struct {
+            value: ValueWrite,
+            domain: u32,
+            endpoint: u32,
+            bound: u32,
+            retained: Property,
+
+            fn init(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, arena: std.mem.Allocator, key: Site, ty: Graph.GlobalTypeId, next: *usize, ports: *std.ArrayList(Property)) !LocalMember {
+                var layout: std.ArrayList(OperandPort) = .empty;
+                defer layout.deinit(allocator);
+                const start = ports.items.len;
+                try appendValuePorts(graph, allocator, arena, key, ty, next, ports, &layout, .result);
+                for (layout.items) |leaf| switch (leaf.property.kind) {
+                    .acquisition_receipt, .execution_receipt, .variant_tag => return error.UnsupportedOpaquePayload,
+                    else => {},
+                };
+                const domain = std.math.cast(u30, next.*) orelse return error.GraphTooLarge;
+                const endpoint = std.math.cast(u30, next.* + 1) orelse return error.GraphTooLarge;
+                const bound = std.math.cast(u30, next.* + 2) orelse return error.GraphTooLarge;
+                next.* += 3;
+                for ([_]u32{ domain, endpoint, bound }) |region|
+                    try ports.appendSlice(allocator, referencePorts(region)[0..2]);
+                const retained: Property = .{ .region = domain, .kind = .local_control };
+                try ports.append(allocator, retained);
+                return .{
+                    .domain = domain,
+                    .endpoint = endpoint,
+                    .bound = bound,
+                    .retained = retained,
+                    .value = .{ .target = @intCast(start), .kind = .owner, .operand = key, .layout = try arena.dupe(OperandPort, layout.items) },
+                };
+            }
+
+            fn clear(allocator: std.mem.Allocator, region: u32, ops: *Instructions) !void {
+                for (referencePorts(region)[0..2]) |property|
+                    try ops.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
+            }
+
+            fn witness(self: LocalMember, ev: *const Evaluation, site: Site, part: enum { domain, endpoint }, bind: bool) !*const Witness {
+                const proof = try ev.snapshots.arena.create(Witness);
+                proof.* = .{
+                    .target = if (part == .endpoint) self.endpoint else self.domain,
+                    .bound = if (part == .endpoint) self.bound else null,
+                    .bind_vacant = bind,
+                    .diagnostic = try recordDiagnostic(ev.allocator, ev.sites, site, DiagnosticSite.member_domain_step),
+                };
+                return proof;
+            }
+
+            fn requireClosed(self: LocalMember, ev: *const Evaluation, site: ?Site, ops: *Instructions) !void {
+                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_retained_step, .{
+                    .target = self.retained,
+                    .action = .{ .require = false },
+                });
+            }
+
+            fn transfer(self: LocalMember, ev: *const Evaluation, site: Site, empty: bool, source: ?Site, write: ?ValueWrite, ops: *Instructions) !void {
+                const occupied = self.value.output(ev.snapshots.aggregate_ports, &.{}, .value_occupied) orelse return error.InvalidInterface;
+                if (empty or source != null) {
+                    try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_occupied_step, .{
+                        .target = occupied,
+                        .action = .{ .require = false },
+                    });
+                    if (source) |operand| {
+                        try self.requireClosed(ev, site, ops);
+                        try ev.initializeOwner(self.value, operand, ops);
+                        try ops.append(ev.allocator, booleanWrite(occupied, true));
+                    } else {
+                        try clear(ev.allocator, self.endpoint, ops);
+                        try clear(ev.allocator, self.bound, ops);
+                    }
+                    try ops.append(ev.allocator, booleanWrite(self.retained, !empty));
+                    return;
+                }
+                const destination = write orelse return error.UnsupportedOpaquePayload;
+                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_required_step, booleanCheck(occupied.region, occupied.kind));
+                const layout = self.value.layout.?;
+                for (layout) |leaf| {
+                    if (leaf.property.kind == .reference_origin)
+                        try requireLiveObservation(ev.allocator, .stored(leaf.property.region), site, ev.sites, ops);
+                }
+                try destination.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, OperandPort.view(layout, self.value.operand, &.{}), .value, site, ev.sites, ops);
+            }
+
+            // A take returns the value. Only a separate exhaustion
+            // assertion discharges the domain's hidden lifetime duties.
+            fn protect(self: LocalMember, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, site: ?Site) !void {
+                var guard: Instructions = .empty;
+                defer guard.deinit(ev.allocator);
+                try self.requireClosed(ev, site, &guard);
+                // Calls and indirect writes may also change the population.
+                // A direct move (including argument staging) cannot hide
+                // another value. The next use still matches the generation.
+                if (edge.call_transition != null or edge.accesses.len != 0)
+                    try clear(ev.allocator, self.domain, &guard);
+                try guard.appendSlice(ev.allocator, edge.accesses);
+                edge.accesses = try ev.snapshots.arena.dupe(effect_instruction.Instruction, guard.items);
+            }
+        };
+
         // A transfer has one payload type, regardless of how its endpoints
-        // were evaluated. Resolve the contract before evaluating a moved
-        // argument. Publish the result only after both endpoints succeed.
-        fn opaqueResult(graph: *const Graph.GlobalSemanticGraph, function: Graph.Function, movement: @import("../primitives/registry.zig").OpaqueTransfer, write: ?ValueWrite, ports: []const Property) !?ValueWrite {
+        // were evaluated. Publish a result only after both endpoints succeed.
+        fn opaquePayload(graph: *const Graph.GlobalSemanticGraph, function: Graph.Function, movement: @import("../primitives/registry.zig").OpaqueTransfer) !Graph.GlobalTypeId {
             const inputs = graph.fields.items[function.input.start..][0..function.input.len];
             const payload = switch (movement.source) {
                 .slot => |slot| try slotPayload(graph, inputs, slot),
@@ -5764,7 +5931,10 @@ pub const FunctionEffects = struct {
                 .result => if (function.output.len == 1) graph.fields.items[function.output.start].ty else return error.InvalidInterface,
             };
             if (!@import("../global/types.zig").equal(graph, payload, target)) return error.InvalidInterface;
-            if (!value_shape.isPlainValue(graph, payload)) return error.UnsupportedOpaquePayload;
+            return payload;
+        }
+
+        fn plainResult(graph: *const Graph.GlobalSemanticGraph, payload: Graph.GlobalTypeId, movement: @import("../primitives/registry.zig").OpaqueTransfer, write: ?ValueWrite, ports: []const Property) !?ValueWrite {
             const fact = valueFact(graph, payload) orelse return error.UnsupportedOpaquePayload;
             if (movement.destination != .result) return null;
             const update = write orelse return error.UnsupportedBody;
@@ -6587,7 +6757,7 @@ pub const FunctionEffects = struct {
             try operations.append(arena, .{ .operation = .{ .access_observation = .{
                 .source = reference,
                 .checked_inputs = inputs,
-                .use = .{ .observe = try observationValidation(allocator, site, .observe, sites) },
+                .use = .{ .observe = try observationValidation(allocator, site, .read, sites) },
             } } });
         }
 

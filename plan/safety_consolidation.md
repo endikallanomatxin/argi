@@ -549,16 +549,34 @@ or outlive a backing. Do not equate either with an arbitrary lifetime
 anchor. Do not add a new public promise unless an existing operation
 cannot express the transition.
 
-The smallest remaining contrast to 436 is a heap slot storing the
-**owner itself**. With an initially empty domain, move one of two
-counter owners into the slot, select it again and take the member out.
-The frontend still stops at the insertion. A new selection cannot
-identify the inserted value by address or by its selection event.
-The next proof needs the domain's actual incoming contents, including
-the captured observations on the selected arm. Require the selected
-owner back exactly once, reject a second take and an empty assertion
-while occupied, and forbid ending a hidden dependency. No fresh owner
-can substitute for the inserted one.
+**One hidden member with a known incoming population.**
+[438](../tests/feature_tests/ownership/438_conditional_opaque_owner_round_trip/main.rg)
+moves one of two owners with different captures into a heap slot. It
+selects again, takes the member, certifies exhaustion, and checks both
+the selected destructor and the residual one over repeated iterations.
+[439X](../tests/feature_tests/ownership/439X_opaque_owner_hidden_capture/main.rg)
+tries to retire a hidden capture through a helper. Reject at that call.
+
+The library certifies an initially empty domain, a vacant destination
+and a later occupied member in that domain. With one insertion, the
+stored value follows from those premises. Move the actual structural
+value into private frame ports. Check the domain observation, the
+backing and the selection's bound separately, including their versions.
+Equalities between formals remain caller obligations. Consume each
+selection once. A new selection cannot identify a value by address.
+Extraction moves the saved tokens and observations back out. It leaves
+the lifetime obligation in force until the matching empty assertion.
+An empty assertion cannot consume custody.
+
+This is a closed local proof for one member at a time. Only storage
+preserving effects may intervene, including calls proved to inspect
+their inputs without exercising write authority. The guard can reject
+an unrelated mutation. Replace that conservative guard only with a
+proof over the actual retained dependencies, including terminal edges.
+The next boundary is transporting a nonempty domain across a call.
+Do not infer a fresh occupant at entry. Keep receipts, conditional
+payload layouts and multiple outstanding members unsupported here
+until the corresponding dispositions are represented.
 
 **Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
 the selection, alias the captures, refuse the transfer and terminate
@@ -1039,7 +1057,7 @@ caller's permission to invoke it and the evidence consumed separately.
 | --- | --- | --- |
 | Declaration | The [registry](../src/4_semantics/primitives/registry.zig) identifies canonical operations | An identical external declaration cannot issue a grant or assert an effect by name |
 | Fresh storage | Types 432 transports an acquisition through a loop. Types 434–437 exercise a private external owner with a checked prefix and its own release operation | Preserve the exact grant on success, its absence on failure and the inherited parent's lifetime |
-| Opaque contents | Public operations accept a user-defined storage type. The active transfer still requires plain payloads | An extracted owner and the remainder retain their obligations and dependencies. A local occupancy premise cannot discharge a known token |
+| Opaque contents | Public operations accept a user-defined storage type. The active transfer covers plain values and a closed single-owner interval | An extracted owner and the remainder retain their obligations and dependencies. A local occupancy premise cannot discharge a known token |
 | Encapsulation | Collections 54X protects a private helper. Concurrency 386X protects another module's representation | Keep both rejections. Apply the same defining-module rule to a third-party type |
 
 Use a library outside core and a separate client. Give the library a
@@ -1224,9 +1242,8 @@ changes where to spend inference effort.
   no knowledge of the producer. This covers named owners. A population
   of owners retained in opaque storage still needs a coverage argument.
 * Trust opaque traversal locally for the selected slot's occupancy and
-  separation. The active transfer path covers plain payloads. Extending it
-  to owners requires preserving their obligations across partial transfers
-  and errors. A claim of emptiness must never discharge known custody.
+  separation. Beyond the closed single-member case, keep owner
+  obligations across partial transfers and errors. A claim of emptiness must never discharge known custody.
   DynamicArray growth, deque reserve and hash map rehash mark the old
   domain empty only after the complete successful traversal and before
   releasing its backing. Allocation failure precedes the traversal. Partial
