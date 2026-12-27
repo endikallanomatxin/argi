@@ -637,6 +637,14 @@ moves its origin and saved version along the same path as the token.
 Recompute detached backing from the reaching origin. Never refresh
 a second view just because it aliases the selected destination.
 
+A destructor writing through a captured occupied loan can also see a
+caller-local owner. For an identity predicate, follow the loan to the
+selected element. Its position differs from a frame slot. A write to
+that element cannot initialize the owner's slot. Keep the full
+observation for access checks. For an overlap predicate follow the
+grant instead. Neither the selection number nor the lifetime bound
+separates two elements for concurrent access.
+
 The linear proof needs the identities at entry even if the final
 values have already folded. For each changed owner, collect the
 reachable positions of its saved selection from the caller DAG.

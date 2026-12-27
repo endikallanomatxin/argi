@@ -1266,6 +1266,23 @@ pub const EffectSummary = struct {
             return StorageSelection.readPath(self, allocator, coordinates, versions, source, selection);
         }
 
+        // An occupied loan names the selected element, with an additional
+        // access bound. Keep that bound on reads and writes. Only comparison
+        // of locations may look through it.
+        fn predicateTarget(self: *const Builder, root: Id, relation: StorageRelation) Id {
+            if (relation == .overlap) return self.effect.storageTarget(root, .grant);
+            var target = self.effect.storageTarget(root, .contents);
+            while (self.effect.nodes.items[@intFromEnum(target)] == .borrowed) {
+                const loan = self.effect.nodes.items[@intFromEnum(target)].borrowed;
+                target = self.effect.storageTarget(loan.parts[0], .contents);
+            }
+            return target;
+        }
+
+        fn framePlace(self: *const Builder, node: Node) bool {
+            return node == .storage_identity and Property.isFramePlace(self.effect.ports[node.storage_identity].region);
+        }
+
         /// Substitute storage terms into an alias predicate. Both operands
         /// follow the same edge when they test the same predicate. Memoize
         /// pairs so sharing in the original decisions survives the graft.
@@ -1281,9 +1298,8 @@ pub const EffectSummary = struct {
                 const pair = pending.items[pending.items.len - 1];
                 // Separation obligations concern the protected footprint.
                 // A shared holder forbids a split but cannot identify two slots.
-                const role: TargetRole = if (arms.relation == .overlap) .grant else .contents;
-                const left_target = self.effect.storageTarget(pair.left, role);
-                const right_target = self.effect.storageTarget(pair.right, role);
+                const left_target = self.predicateTarget(pair.left, arms.relation);
+                const right_target = self.predicateTarget(pair.right, arms.relation);
                 const lhs = self.effect.nodes.items[@intFromEnum(left_target)];
                 const rhs = self.effect.nodes.items[@intFromEnum(right_target)];
                 const value = value: {
@@ -1309,6 +1325,12 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, .{ .select = decision }, false, true, true);
                     }
+                    // An opaque element cannot be a frame slot. This says
+                    // nothing about the identity of two elements (including
+                    // two distinct selections), or overlap of their grants.
+                    if (arms.relation == .identity and
+                        ((lhs == .dependent and self.framePlace(rhs)) or
+                            (rhs == .dependent and self.framePlace(lhs)))) break :value arms.fallback;
                     // Forwarding a compound observation preserves its identity.
                     // Overlap between two different paths additionally needs
                     // their layout, which a flat alias predicate cannot express.

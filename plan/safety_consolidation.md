@@ -341,6 +341,18 @@ stale. The source loses its token and changes generation.
 * [435X](../tests/feature_tests/ownership/435X_conditional_owner_transfer_expired_capture/main.rg)
   ends the generation of only the moved item's capture. The selected
   destructor must reject the stale access.
+* [436](../tests/feature_tests/ownership/436_conditional_opaque_captures/main.rg)
+  moves one of two owners capturing occupied elements from separate
+  ranges. The destructor updates just the selected counter, then the
+  remaining owner updates the other. The external range implementation
+  extracts all four counters at cleanup. Both selection orders run in
+  native code and in the VM.
+* [437X](../tests/feature_tests/ownership/437X_conditional_opaque_captures_expired/main.rg)
+  disposes the remainder first and retires one possible backing.
+  [496X](../tests/feature_tests/concurrency/496X_occupied_range_loan_conditional_cleanup/main.rg)
+  keeps the backing alive but lends another element to a reader. Require
+  the backing and write-authority failures respectively at the write
+  inside the deferred operation. Neither case should stop at a projection.
 * The [frontend controls](../src/4_semantics/frontend_test_support.zig)
   named `selected_vacancy` and `selected_collision` use the same function.
   Its destination can alias the source on one path. Only that path must
