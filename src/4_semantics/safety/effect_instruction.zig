@@ -391,7 +391,7 @@ pub const Instruction = struct {
                 move,
                 lifetime,
                 restrict: ObservationSource,
-                borrow: ObservationSource,
+                borrow: struct { bound: ObservationSource, writable: bool = false },
                 select_slot: ObservationSource,
             } = .copy,
         },
@@ -430,7 +430,8 @@ pub const Instruction = struct {
         return switch (self.operation) {
             .access_observation => true,
             .observe => |transfer| transfer.source.selectsContents() or switch (transfer.mode) {
-                .restrict, .borrow, .select_slot => |bound| bound.selectsContents(),
+                .restrict, .select_slot => |bound| bound.selectsContents(),
+                .borrow => |loan| loan.bound.selectsContents(),
                 else => false,
             },
             else => false,

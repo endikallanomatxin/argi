@@ -351,6 +351,7 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.execution_expiry_step => try self.diagnostics.add(location, .semantic, "storage cannot expire while an execution still borrows it", .{}),
                             FunctionEffects.DiagnosticSite.execution_disposal_step => try self.diagnostics.add(location, .semantic, "implicitly dropping an execution witness leaves its loan outstanding. Complete it before destroying its owner", .{}),
                             FunctionEffects.DiagnosticSite.execution_required_step => try self.diagnostics.add(location, .semantic, "execution requires a matching live witness and storage authority", .{}),
+                            FunctionEffects.DiagnosticSite.execution_separation_step => try self.diagnostics.add(location, .semantic, "execution operands alias the same storage grant. A writer needs independent access", .{}),
                             FunctionEffects.DiagnosticSite.separation_step => try self.diagnostics.add(location, .semantic, "operands alias the same storage", .{}),
                             FunctionEffects.DiagnosticSite.destroy_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot destroy a value in an empty slot", .{}),
                             FunctionEffects.DiagnosticSite.cleanup_retirement_step => try self.diagnostics.add(location, .semantic, "cleanup could not account for the storage's destruction obligation", .{}),

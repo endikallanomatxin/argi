@@ -1,5 +1,5 @@
 -- A different owner layout and release policy from the bundled containers.
--- Both slots are initialized together and immutable until destruction.
+-- Both slots are initialized together and stay occupied until destruction.
 -- This zero-sized field gives public views a lifetime of their own.
 _Views: Type = ()
 implement Deinit#(_Views) (
@@ -32,6 +32,13 @@ get := (.self: &Pair, .index: UIntNative) -> (.item: &UInt32) {
     slot ::= trusted_storage_slot#(UInt32)(.range = &self&._slots, .index = index, .anchor = anchor).reference
     lifetime ::= erase_reference#(_Views)(.base = &self&._views).reference
     item = trusted_opaque_borrow#(UInt32)(.slot = slot, .on = lifetime).reference
+}
+
+get_mutable := (.self: $&Pair, .index: UIntNative) -> (.item: $&UInt32) {
+    anchor ::= erase_reference#(ForeignFunctionInterface)(.base = self&._ffi).reference
+    slot ::= trusted_storage_slot#(UInt32)(.range = &self&._slots, .index = index, .anchor = anchor).reference
+    lifetime ::= erase_reference#(_Views)(.base = &self&._views).reference
+    item = trusted_opaque_borrow_mutable#(UInt32)(.slot = slot, .on = lifetime).reference
 }
 
 -- Observe the contents recovered by implicit destruction.

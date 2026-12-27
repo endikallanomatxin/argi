@@ -20,6 +20,13 @@ trusted_opaque_borrow := #(.t: Type) (.slot: &t, .on: &Any) -> (.reference: &t) 
     reference = slot
 }
 
+-- Same occupancy obligation, retaining the input's mutability. Assignment
+-- within the live slot does not end its lifetime. This does not split the
+-- range or permit a write while its backing grant is suspended.
+trusted_opaque_borrow_mutable := #(.t: Type) (.slot: $&t, .on: &Any) -> (.reference: $&t) {
+    reference = slot
+}
+
 -- Storage-aware form. `storage` is the stable structural domain shared by the
 -- opaque slots whose contents are summarized together. It has no runtime role;
 -- the safety checker uses its Place to retain hidden temporal dependencies.

@@ -153,27 +153,35 @@ tracked value -> opaque storage           trusted_opaque_move_in
 opaque storage -> tracked value           trusted_opaque_move_out
 opaque storage -> opaque storage           trusted_opaque_relocate
 occupied slot -> bounded read-only loan   trusted_opaque_borrow
+occupied slot -> bounded mutable loan     trusted_opaque_borrow_mutable
 opaque slot -> destroyed slot             trusted_opaque_drop
 opaque domain -> known empty domain        trusted_opaque_mark_empty
 ```
 
-`trusted_opaque_borrow(.slot = slot, .on = bound)` promises that the
-selected position holds a live value and that its owner will end the
-bound generation before removing, moving or replacing that value. This
-obligation includes mutations through independent selections of the same
-bytes. Range checks alone cannot establish it. The promise applies only
-to the returned loan. A library may attach a lifetime restriction before
-or after borrowing the slot. Both orders retain every bound. For example,
-a pool can bind a selection to its lease and a collection can then lend
-the occupied element until its next structural change. The collection
-must justify occupancy only for that element. It gains no evidence about
-other slots or the initialization of the lease itself.
+`trusted_opaque_borrow(.slot = slot, .on = bound)` and
+`trusted_opaque_borrow_mutable(.slot = slot, .on = bound)` express one
+occupancy promise. The selected position holds a live value and its
+owner will end the bound generation before extracting, destroying or
+starting a new lifetime there. This includes changes through independent
+selections of the same bytes. Assigning to an initialized plain element
+within its lifetime preserves occupancy. The mutable form requires a
+mutable input. The read-only form cannot be upgraded.
 
-Reading still requires live backing, the original
-anchor, the bound generation and read authority on the backing. The loan
-cannot establish disjointness, confer write authority or transfer custody.
-The current checker supports plain payloads here. An implementation that
-breaks this protocol can expose uninitialized or retired storage.
+The promise attaches to the returned observation only. A restriction
+before or after the borrow preserves every bound. Access checks the
+original backing, anchor, observed generations and the required permission
+on that backing. Neither form grants authority, proves separation, transfers
+custody or initializes another position. The current checker supports
+plain payloads here. Breaking this protocol can expose uninitialized or
+retired storage.
+
+For example, a collection can check its initialized prefix and lend one
+member until its next structural change. A worker writing through that
+reference reserves the enclosing grant. A second lookup, even with a
+different index, cannot evade the reservation. Two independently acquired
+ranges can support distinct writers even when they depend on the same
+live allocator capability. Waiting for one worker restores only the
+permissions held by that execution.
 
 `trusted_opaque_mark_empty` is an assertion about occupancy. It does not free
 memory, destroy slots, or terminate the storage; it only permits the checker

@@ -69,6 +69,7 @@ pub const specs = [_]Spec{
         "#(.t: Type)(.slot: $&t) -> ()",
     } },
     .{ .primitive = .trusted_opaque_borrow, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_borrow", .signatures = &.{"#(.t: Type)(.slot: &t, .on: &Any) -> (.reference: &t)"} },
+    .{ .primitive = .trusted_opaque_borrow, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_borrow_mutable", .signatures = &.{"#(.t: Type)(.slot: $&t, .on: &Any) -> (.reference: $&t)"} },
     .{ .primitive = .trusted_opaque_mark_empty, .path = "core/memory/opaque_ownership.rg", .name = "trusted_opaque_mark_empty", .signatures = &.{"#(.t: Type)(.storage: $&t) -> ()"} },
     .{ .primitive = .raw_released_storage, .path = "core/libc/libc.rg", .name = "_free", .signatures = &.{"(.address: UIntNative) -> ()"}, .declaration = .extern_function },
     .{ .primitive = .raw_released_storage, .path = "core/libc/libc.rg", .name = "_aligned_free", .signatures = &.{"(.address: UIntNative) -> ()"}, .declaration = .extern_function },

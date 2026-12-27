@@ -38,7 +38,7 @@ pub const EffectSummary = struct {
         /// bounds its lifetime without contributing access permissions.
         restricted: [2]Id,
         /// The bound also witnesses occupancy of this opaque selection.
-        borrowed: [2]Id,
+        borrowed: struct { parts: [2]Id, writable: bool },
         /// A known field and its containing place, in that order. Unlike
         /// opaque dependencies, the field has its own version and custody.
         projected: [2]Id,
@@ -74,7 +74,8 @@ pub const EffectSummary = struct {
                 .lifetime_root, .interior => |base| .{ base, null },
                 .dependent => |selection| .{ selection.parts[0], selection.parts[1] },
                 .suspended => |selection| .{ selection.parts[0], selection.parts[1] },
-                .restricted, .borrowed, .projected => |pair| .{ pair[0], pair[1] },
+                .borrowed => |loan| .{ loan.parts[0], loan.parts[1] },
+                .restricted, .projected => |pair| .{ pair[0], pair[1] },
                 .select => |select| .{ select.value, select.fallback },
                 else => .{ null, null },
             };
@@ -92,7 +93,8 @@ pub const EffectSummary = struct {
                 .lifetime_root, .interior => |*base| base,
                 .dependent => |*selection| &selection.parts[operand],
                 .suspended => |*selection| &selection.parts[operand],
-                .restricted, .borrowed, .projected => |*pair| &pair[operand],
+                .borrowed => |*loan| &loan.parts[operand],
+                .restricted, .projected => |*pair| &pair[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
                 else => unreachable,
             };
@@ -577,7 +579,16 @@ pub const EffectSummary = struct {
                 return true;
             }
             var original = incoming;
-            const operand = try self.reachingGrant(allocator, self.followKnownDecision(incoming.operand));
+            var operand = try self.reachingGrant(allocator, self.followKnownDecision(incoming.operand));
+            // An entitlement check neither mutates nor retires its anchor.
+            // A real reservation still hides the underlying grant.
+            if (original.use == .authorization) {
+                while (self.effect.nodes.items[@intFromEnum(operand)] == .suspended) {
+                    const loan = self.effect.nodes.items[@intFromEnum(operand)].suspended;
+                    if (!loan.lifetime_only) break;
+                    operand = loan.parts[0];
+                }
+            }
             original.operand = operand;
             switch (original.use) {
                 .unloaned, .holds_copy, .holds_execution => {
@@ -1227,8 +1238,11 @@ pub const EffectSummary = struct {
             try pending.append(allocator, root);
             while (pending.items.len != 0) {
                 const pair = pending.items[pending.items.len - 1];
-                const left_target = self.effect.storageTarget(pair.left, .identity);
-                const right_target = self.effect.storageTarget(pair.right, .identity);
+                // Separation obligations concern the protected footprint.
+                // A shared holder forbids a split but cannot identify two slots.
+                const role: TargetRole = if (arms.relation == .overlap) .grant else .identity;
+                const left_target = self.effect.storageTarget(pair.left, role);
+                const right_target = self.effect.storageTarget(pair.right, role);
                 const lhs = self.effect.nodes.items[@intFromEnum(left_target)];
                 const rhs = self.effect.nodes.items[@intFromEnum(right_target)];
                 const value = value: {
@@ -1384,7 +1398,14 @@ pub const EffectSummary = struct {
                     };
                     if (port) |formal| if (options.origin(formal)) |origin| {
                         const value = switch (node) {
-                            .input => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .{ .read = source.ports[formal].kind }),
+                            // Suspending a grant does not exercise it through
+                            // the view. Preserve even a previously suspended grant.
+                            .input => if (source.ports[formal].kind == .authority and
+                                binding.?[formal] < self.effect.ports.len and
+                                try source.onlySuspendsWrite(allocator, formal))
+                                try self.callEntry(allocator, prefix, prior.?, binding.?[formal])
+                            else
+                                try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .{ .read = source.ports[formal].kind }),
                             .storage_identity => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .identity),
                             else => return error.UnsupportedBody,
                         };
@@ -2120,7 +2141,8 @@ pub const EffectSummary = struct {
                     if (moving and (!std.meta.eql(source, elementary.ObservationSource.stored(source.region)) or
                         source.region == destination or instruction.parallel_copy)) return error.InvalidProperty;
                     const bound: ?elementary.ObservationSource = switch (transfer.mode) {
-                        .restrict, .borrow, .select_slot => |anchor| anchor,
+                        .restrict, .select_slot => |anchor| anchor,
+                        .borrow => |loan| loan.bound,
                         else => null,
                     };
                     if (bound != null and instruction.parallel_copy) return error.InvalidProperty;
@@ -2151,7 +2173,7 @@ pub const EffectSummary = struct {
                             const pair = [2]Id{ target.*, dependency };
                             target.* = try builder.intern(allocator, switch (transfer.mode) {
                                 .restrict => .{ .restricted = pair },
-                                .borrow => .{ .borrowed = pair },
+                                .borrow => |loan| .{ .borrowed = .{ .parts = pair, .writable = loan.writable } },
                                 .select_slot => .{ .dependent = .{ .name = name.?, .parts = pair } },
                                 else => unreachable,
                             });
@@ -2716,15 +2738,15 @@ pub const EffectSummary = struct {
         builder.diagnostic_binding = diagnostics;
         if (!try imported.recordChecks(&builder, allocator, self))
             return builder.sealTerminal(allocator);
-        if (call) |options| if (options.origins.len != 0) {
-            if (!try self.bindLifetimes(allocator, prefix.?, substitution.?, options, &builder, &prior, &imported))
-                return builder.sealTerminal(allocator);
-        };
-        builder.diagnostic_binding = null;
         if (!self.has_normal_exit) {
+            if (call) |options| if (options.origins.len != 0) {
+                if (!try self.bindLifetimes(allocator, prefix.?, substitution.?, options, &builder, &prior, &imported))
+                    return builder.sealTerminal(allocator);
+            };
             builder.effect.has_normal_exit = false;
             return builder.seal(allocator);
         }
+        builder.diagnostic_binding = null;
         builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
         if (substitution == null or projection != null) {
             // A projection is injective. Unlike an arbitrary call binding it
@@ -2805,7 +2827,10 @@ pub const EffectSummary = struct {
             }
             exits[port] = candidate;
         }
-        if (!self.checks_only and std.mem.indexOfScalar(?Id, exits, null) != null) {
+        // Lifetime restrictions extend the caller's write frontier even
+        // when all its places already appear in the callee's interface.
+        const views = call != null and call.?.origins.len != 0;
+        if (!self.checks_only and (views or std.mem.indexOfScalar(?Id, exits, null) != null)) {
             for (binding, 0..) |port, formal| {
                 if (port == absent_input or port == discarded_result or boundControl(port) != null or port == symbolic_storage or !ports[port].kind.followsStorageAlias() or self.ports[formal].kind == .generation_snapshot) continue;
                 if (self.exitPreservesEntry(formal)) continue;
@@ -2823,8 +2848,13 @@ pub const EffectSummary = struct {
         const SelectedWrite = struct { property: Property, location: Id, value: Id };
         var selected_writes: std.ArrayList(SelectedWrite) = .empty;
         defer selected_writes.deinit(allocator);
-        if (call) |options| if (options.origins.len != 0) {
+        if (views) {
+            const options = call.?;
             const caller = prefix.?;
+            builder.diagnostic_binding = diagnostics;
+            if (!try self.bindLifetimes(allocator, caller, binding, options, &builder, &prior, &imported))
+                return builder.sealTerminal(allocator);
+            builder.diagnostic_binding = null;
             const coordinates = &caller.interface_owner.?.coordinates.?;
             for (options.origins, 0..) |maybe_origin, formal| {
                 const origin = maybe_origin orelse continue;
@@ -2867,11 +2897,14 @@ pub const EffectSummary = struct {
                     .value = value,
                 });
             }
-        };
+        }
         var selection_cache: std.AutoHashMapUnmanaged(Id, Id) = .empty;
         defer selection_cache.deinit(allocator);
         for (ports, 0..) |property, index| {
-            var output = exits[index] orelse build: {
+            // Read final grants through the same frontier as unbound
+            // aliases. An unchanged or reflected exit cannot undo a hold.
+            const staged = views and property.kind == .authority and builder.write_order.get(.authority).first != null;
+            var output = (if (staged) null else exits[index]) orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
                 const base = if (prefix) |effect| prior.root(effect.outputs.items[index]) else null;
                 break :build try builder.readFrom(allocator, port, ports, base);
@@ -2955,7 +2988,7 @@ pub const EffectSummary = struct {
                 switch (node) {
                     .interior, .lifetime_root => |base| try support.put(allocator, base, {}),
                     .projected => |parts| try support.put(allocator, parts[1], {}),
-                    .restricted, .select => for (node.operands()) |part| try support.put(allocator, part.?, {}),
+                    .restricted, .borrowed, .dependent, .select => for (node.operands()) |part| try support.put(allocator, part.?, {}),
                     else => {
                         const anchor = selectedStorageRegion(caller.ports, coordinates, node) orelse return error.UnsupportedInheritedAccess;
                         if (anchor == target) continue;
@@ -2965,7 +2998,7 @@ pub const EffectSummary = struct {
                         // ordering proof even if it joins before returning.
                         for (binding[0..call.input_count], 0..) |actual, input| {
                             if (input == formal or self.ports[input].kind != .authority or actual == absent_input or
-                                try self.onlySuspendsWrite(allocator, input)) continue;
+                                try self.preservesGrant(allocator, input, .lifetime)) continue;
                             if (actual >= caller.ports.len) return error.UnsupportedInheritedAccess;
                             if (builder.known_alias.relation(anchor, caller.ports[actual].region, .overlap) == false) continue;
                             const requirement = lending orelse return error.UnsupportedInheritedAccess;
@@ -3051,20 +3084,32 @@ pub const EffectSummary = struct {
     // restricted view still names the target. An owned field has its
     // own version and custody, but borrows the enclosing grant. A plain
     // interior only identifies that grant, never a replaceable value.
-    const TargetRole = enum { identity, contents, grant };
+    const TargetRole = enum {
+        identity,
+        contents,
+        grant,
+
+        // A position never inherits the identity or contents of its
+        // backing. Its conflict footprint follows the enclosing grant
+        // until an actual partition is represented.
+        fn parent(role: TargetRole, node: Node) ?Id {
+            return switch (node) {
+                .restricted => |parts| parts[0],
+                .projected => |parts| switch (role) {
+                    .identity => null,
+                    .contents => parts[0],
+                    .grant => parts[1],
+                },
+                .interior, .borrowed, .dependent => if (role == .grant) node.operands()[0] else null,
+                else => null,
+            };
+        }
+    };
 
     fn storageTarget(self: *const EffectSummary, id: Id, role: TargetRole) Id {
         var current = id;
-        while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .restricted => |parts| current = parts[0],
-            .projected => |parts| current = switch (role) {
-                .identity => return current,
-                .contents => parts[0],
-                .grant => parts[1],
-            },
-            .interior => |parent| current = if (role == .grant) parent else return current,
-            else => return current,
-        };
+        while (role.parent(self.nodes.items[@intFromEnum(current)])) |base| current = base;
+        return current;
     }
 
     fn selectedStorageRegion(ports: []const Property, coordinates: *const Coordinates, node: Node) ?u32 {
@@ -3242,7 +3287,8 @@ pub const EffectSummary = struct {
             switch (kind) {
                 .backing_valid => {},
                 .generation, .read_authority, .occupancy => if (slot and !loan) return error.UnsupportedInheritedAccess,
-                .authority, .custody => if (loan or slot) return error.UnsupportedInheritedAccess,
+                .authority => if ((slot and !loan) or (node == .borrowed and !node.borrowed.writable)) return error.UnsupportedInheritedAccess,
+                .custody => if (loan or slot) return error.UnsupportedInheritedAccess,
                 else => return error.UnsupportedInheritedAccess,
             }
             if (slot and kind == .occupancy) return .yes;
@@ -3279,11 +3325,13 @@ pub const EffectSummary = struct {
                 .dependent, .restricted, .projected, .borrowed, .lifetime_root, .interior => return builder.intern(allocator, node),
                 else => {},
             };
+            // Use the same projection for direct, conditional and
+            // call-bound locations. Validation still sees the whole view.
+            if (self.member != null or selection == .write or selection == .containing_storage) {
+                const role: TargetRole = if (selection == .containing_storage) .grant else .contents;
+                if (role.parent(node)) |base| return self.at(builder, allocator, base);
+            }
             if (self.member) |member| {
-                // Reachability and generation have their own checks. The
-                // lifetime anchor is never the owner of the selected field.
-                if (node == .restricted) return self.at(builder, allocator, node.restricted[0]);
-                if (node == .projected) return self.at(builder, allocator, node.projected[0]);
                 const location = selectedPosition(builder.effect.ports, coordinates, node) orelse return error.UnsupportedProjection;
                 const kind: Property.Kind = switch (selection) {
                     .read => |kind| kind,
@@ -3297,13 +3345,17 @@ pub const EffectSummary = struct {
                 return self.readPort(builder, allocator, port);
             }
             if (node == .restricted) {
-                if (selection == .containing_storage or selection == .write)
-                    return self.at(builder, allocator, node.restricted[0]);
                 if (selection == .read and selection.read == .reference_origin) return builder.intern(allocator, node);
                 if (selection != .read) return error.UnsupportedInheritedAccess;
                 return self.readBound(builder, allocator, node, false);
             }
             if (node == .dependent or node == .borrowed) {
+                // A plain assignment preserves the occupied element.
+                // Its postcondition cannot initialize the backing or
+                // any other position. Access is checked before commit.
+                if (selection == .write and node == .borrowed and node.borrowed.writable and
+                    builder.effect.ports[selection.write.destination].kind == .occupancy and selection.write.value == .yes)
+                    return missing.?;
                 if (self.checked_inputs != null or self.require_storage or selection != .read) return error.UnsupportedInheritedAccess;
                 return self.readBound(builder, allocator, node, false);
             }
@@ -3311,10 +3363,6 @@ pub const EffectSummary = struct {
                 if (self.checked_inputs != null) return error.UnsupportedProjection;
                 const field = node.projected[0];
                 const parent = node.projected[1];
-                // Separation from the whole container also covers the field.
-                // Its identity is not a substitute for the field on writes.
-                if (selection == .containing_storage) return self.at(builder, allocator, parent);
-                if (selection == .write) return self.at(builder, allocator, field);
                 if (selection != .read) return error.UnsupportedProjection;
                 const child_kind: Property.Kind = switch (selection.read) {
                     .authority, .read_authority, .backing_valid => return self.at(builder, allocator, parent),
@@ -3342,7 +3390,6 @@ pub const EffectSummary = struct {
                         .occupancy, .authority, .read_authority => if (node != .interior) return error.UnsupportedInheritedAccess,
                         else => return error.UnsupportedInheritedAccess,
                     },
-                    .containing_storage => if (node != .interior) return error.UnsupportedInheritedAccess,
                     else => return error.UnsupportedInheritedAccess,
                 }
                 return self.at(builder, allocator, node.operands()[0].?);
@@ -3679,7 +3726,7 @@ pub const EffectSummary = struct {
                 if (!try observation.requirePresent(builder, allocator, unavailable, &resolved))
                     return false;
                 // Restrictions add obligations without changing the selection.
-                // A borrow grants read access only and cannot be peeled here.
+                // A borrow never transfers custody and cannot be peeled here.
                 while (Projection.shape(builder, observation.origin) == .restricted) {
                     const pair = try observation.split(builder, allocator, .restricted);
                     if (!try pair.bound.validate(builder, allocator, coordinates, null, validation)) return false;
@@ -4327,6 +4374,7 @@ pub const EffectSummary = struct {
         const tag = std.meta.activeTag(node);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, tag);
+        if (node == .borrowed) std.hash.autoHash(&hash, node.borrowed.writable);
         if (node == .suspended) {
             std.hash.autoHash(&hash, node.suspended.until);
             std.hash.autoHash(&hash, node.suspended.lifetime_only);
@@ -4878,6 +4926,7 @@ pub const EffectSummary = struct {
             var left = self.nodes.items[@intFromEnum(pair.left)];
             var right = other.nodes.items[@intFromEnum(pair.right)];
             if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+            if (left == .borrowed and left.borrowed.writable != right.borrowed.writable) return false;
             if (left == .suspended and (left.suspended.until != right.suspended.until or
                 left.suspended.lifetime_only != right.suspended.lifetime_only)) return false;
             if (left.identityName()) |name| {
@@ -5387,11 +5436,17 @@ pub const EffectSummary = struct {
     /// it. Verify the dependency, including terminal alternatives, before
     /// binding that input to the caller's actual grant.
     pub fn onlySuspendsWrite(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize) !bool {
+        return self.preservesGrant(allocator, port, .readonly);
+    }
+
+    fn preservesGrant(self: *const EffectSummary, allocator: std.mem.Allocator, port: usize, purpose: enum { readonly, lifetime }) !bool {
         for (self.checks.items) |check| {
+            if (purpose == .lifetime and check.use == .authorization) continue;
             if (try self.selectsGrant(allocator, check.operand, @intCast(port))) return false;
             if (check.other) |second| if (try self.selectsGrant(allocator, second, @intCast(port))) return false;
         }
         if (!self.has_normal_exit) return true;
+        if (purpose == .lifetime and self.reflectsWrites(port)) return true;
         var id = self.outputs.items[port];
         while (true) switch (self.nodes.items[@intFromEnum(id)]) {
             .input => |coordinate| return coordinate == port,
@@ -11329,7 +11384,7 @@ test "compositional opaque slot access retains independent snapshots and backing
     for (exhausted.nodes.items) |node| try std.testing.expect(node != .dependent and node != .restricted);
 
     var borrow = restrict;
-    borrow.operation.observe.mode = .{ .borrow = restrict.operation.observe.mode.restrict };
+    borrow.operation.observe.mode = .{ .borrow = .{ .bound = restrict.operation.observe.mode.restrict } };
     var loan = try aliased.thenInstructions(a, &.{borrow});
     defer loan.deinit(a);
     var read = consume;
@@ -11357,6 +11412,17 @@ test "compositional opaque slot access retains independent snapshots and backing
     write.operation.access_observation.use.read.write_authority = denied;
     try std.testing.expectError(error.UnsupportedInheritedAccess, before.thenInstructions(a, &.{write}));
     try std.testing.expectError(error.UnsupportedInheritedAccess, after.thenInstructions(a, &.{write}));
+    // Mutability allows using the backing's grant. The occupancy
+    // promise itself neither authorizes a write nor hands over custody.
+    var mutable = borrow;
+    mutable.operation.observe.mode.borrow.writable = true;
+    var writable = try aliased.thenInstructions(a, &.{mutable});
+    defer writable.deinit(a);
+    try std.testing.expect(!try loan.sameEffect(a, &writable));
+    var writing = try writable.thenInstructions(a, &.{write});
+    defer writing.deinit(a);
+    var bounded_write = try writable.thenInstructions(a, &.{ extra, write });
+    defer bounded_write.deinit(a);
     var retired = try loan.thenInstructions(a, &.{consume});
     defer retired.deinit(a);
     for ([_]usize{ 14, 15 }) |port| try std.testing.expect(retired.exitIsAbsentObservation(port));
@@ -11387,6 +11453,7 @@ test "compositional opaque slot access retains independent snapshots and backing
     defer through_bounds.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(through_bounds.exitIsAbsentObservation(port));
     try std.testing.expectError(error.UnsupportedInheritedAccess, loan.thenInstructions(a, &.{use_saved}));
+    try std.testing.expectError(error.UnsupportedInheritedAccess, writable.thenInstructions(a, &.{use_saved}));
     var emptied = try remaining.thenInstructions(a, &.{use_saved});
     defer emptied.deinit(a);
     try std.testing.expect(emptied.has_normal_exit);
@@ -11475,12 +11542,16 @@ test "compositional opaque slot access retains independent snapshots and backing
         const bounded_expected: EffectSummary.Outcome = if (bits & 64 != 0 and bits & 3 == 0) .{ .failure = stale } else expected;
         if (bits & 64 != 0) input[18] = backing;
         try std.testing.expectEqualDeep(bounded_expected, try through_bounds.executeChecked(a, &mapping, &input, &output, 1));
+        const changed = try writing.executeChecked(a, &mapping, &input, &output, 1);
+        try std.testing.expectEqual(bits & 63 == 0, changed == .normal);
+        if (bits & 63 == 32) try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, changed);
         const outcome = try readable.executeChecked(a, &mapping, &input, &output, 1);
         try std.testing.expectEqual(bits & 31 == 0, outcome == .normal);
         if (bits & 31 == 16) try std.testing.expectEqualDeep(EffectSummary.Outcome{ .failure = denied }, outcome);
         try std.testing.expectEqualDeep(expected, try checked.executeChecked(a, &mapping, &input, &output, 1));
         if (bits & 64 != 0) input[18] = backing;
         if (bits & 128 != 0) input[19].boolean = false;
+        try std.testing.expectEqual(bits == 0, try bounded_write.executeChecked(a, &mapping, &input, &output, 1) == .normal);
         for ([_]*const EffectSummary{ &read_before, &read_after }) |path| {
             const observed = try path.executeChecked(a, &mapping, &input, &output, 1);
             try std.testing.expectEqual(bits & (31 | 64 | 128) == 0, observed == .normal);
@@ -12735,6 +12806,14 @@ test "compositional release resolves only the matching suspension on the lender 
     var stream: I.Cursor = .{ .remaining = &start };
     var lent = try EffectSummary.publishInstructions(a, &ports, &stream);
     defer lent.deinit(a);
+
+    // Proving entitlement to an anchor cannot bypass a loan of its data.
+    var unauthorized = try lent.thenInstructions(a, &.{.{
+        .operation = .{ .property = .{ .target = ports[4], .action = .authorize } },
+        .diagnostic = denied,
+    }});
+    defer unauthorized.deinit(a);
+    try std.testing.expect(!unauthorized.has_normal_exit);
 
     // Neither helper knows which places the opaque carrier keeps suspended.
     var copy: I.Cursor = .{ .remaining = &.{I.releaseLoan(task, .copied)} };

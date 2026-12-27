@@ -220,6 +220,7 @@ pub const FunctionEffects = struct {
         pub const output_vacancy_step = std.math.maxInt(u32) - 30;
         pub const output_required_step = std.math.maxInt(u32) - 31;
         pub const erased_dispatch_step = std.math.maxInt(u32) - 39;
+        pub const execution_separation_step = std.math.maxInt(u32) - 40;
         pub const execution_expiry_step = std.math.maxInt(u32) - 38;
         pub const execution_disposal_step = std.math.maxInt(u32) - 37;
         pub const execution_required_step = std.math.maxInt(u32) - 29;
@@ -664,7 +665,7 @@ pub const FunctionEffects = struct {
                     }
                     try operations.append(allocator, if (packet)
                         try packetLoan(graph, edge_arena.allocator(), boundary.items, receipt.property, denied, .{
-                            .lend = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step),
+                            .lend = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.execution_separation_step),
                         })
                     else
                         try effect_instruction.Instruction.executionLoan(.exclusive, boundary.items[0].property.region, receipt.property, .completed, .lend, denied));
@@ -2307,7 +2308,10 @@ pub const FunctionEffects = struct {
                                         .operation = .{ .observe = .{
                                             .source = original,
                                             .destination = target.region,
-                                            .mode = if (borrow) .{ .borrow = bound } else .{ .restrict = bound },
+                                            .mode = if (borrow) .{ .borrow = .{
+                                                .bound = bound,
+                                                .writable = result.reference.mutability == .read_write,
+                                            } } else .{ .restrict = bound },
                                         } },
                                         .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                     });
