@@ -1762,3 +1762,40 @@ all equivalent. In the full case even masking both that and
 No masked effect was used for checking. A sound reduction must establish
 which observations, correlations and duties can still be distinguished
 at each continuation. See the [acceptance criteria](../plan/safety_consolidation.md#what-to-change-next).
+
+### Project before propagating a join
+
+At `6e152d63d` repeat the same experiment after the
+[storage](../plan/sparse_effect_graph.md#one-current-state-per-place)
+and [continuation](../plan/sparse_effect_graph.md#reducing-alternatives-at-a-continuation)
+changes. Use the same input directories, one worker and five fresh
+ReleaseSafe processes per row. Collect the last three columns in a
+separate Debug build at `closeFrame`. Count a visited header before
+releasing it, since the scheduler drops completed acyclic blocks.
+Count normal exits before projecting the function boundary.
+
+| Source | Safety ms | Requested MB | Peak live MB | Normal exits of main before projection | Max alternatives at one block | Terms copied during main flow |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Loop, bound 8 | 57.03 | 52.75 | 1.13 | 4 | 18 | 29,417 |
+| One step | 50.77 | 46.75 | 1.04 | 1 | 3 | 8,318 |
+| Two steps | 55.82 | 50.86 | 1.08 | 1 | 3 | 17,213 |
+| Four steps | 66.30 | 60.53 | 1.73 | 1 | 3 | 43,043 |
+| Eight steps | 105.24 | 97.64 | 3.66 | 1 | 3 | 126,863 |
+| Sixteen steps | 242.16 | 225.34 | 8.74 | 1 | 3 | 423,143 |
+
+The instrumented and uninstrumented builds agree on all six publication
+inventories. They retain 292,980 bytes across 79 functions, with 110
+alternatives, 2,386 nodes and 859 checks. Published `main` still has one
+alternative, two nodes and zero checks. The extra dependencies in this
+revision include projected places that may alias another argument.
+
+The gain is in work avoided before publication. At eight steps the
+largest visited header fell from 768 alternatives to three. Moving from
+eight to sixteen steps increases block visits from 336 to 648, but
+frame width grows from 556 to 996 ports. Copying these interfaces still
+leaves superlinear work. The single step and loop take longer than in
+the earlier run. The comparison includes both the stronger alias
+semantics and the join changes, so it cannot isolate their individual
+costs. The cut conservatively protects uses in cycles. This experiment
+establishes no bound on genuinely observable alternatives or cyclic
+populations of live owners.

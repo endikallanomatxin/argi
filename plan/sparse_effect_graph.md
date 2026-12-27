@@ -336,10 +336,39 @@ borrowed or owning payloads. Today the lowering still has separate paths
 for several of these operations. Remove them as the structural rules
 pass the [integration cases](safety_consolidation.md).
 
+### Reducing alternatives at a continuation
+
+Two incoming effects can merge when the rest of the function cannot
+distinguish them and they agree on every earlier obligation. Use the
+same projection and equality as publication, with the remaining
+continuation as an additional observer. No discharged check may depend
+on a fact established by that continuation.
+
+* Compute a conservative last use in the acyclic prefix. Count arguments,
+  substituted ports, guards, indirect member selections and cleanup.
+  A mention anywhere in the residual graph pins the name through the
+  prefix. Public names stay fixed.
+* Forget a private observation register after its last use. Keep the
+  terms wherever they still feed a check, another observation, a grant
+  or a result. An addressable place cannot die like a register.
+* Retired storage can lose its non-consumable acquisition origin only
+  with invalid backing, empty occupancy and vacant custody. Never infer
+  discharge from the absence of a reader.
+* Once a private acquisition has no remaining direct name, a bijection
+  can change its coordinate. Apply it to the whole graph including
+  saved observations and obligations. Keep each live place distinct.
+  No entry coordinate may change and no snapshot may be renewed.
+
+This quotient removes irrelevant histories before composing successors.
+The implementation uses a topological overestimate of future use. It
+can keep extra distinctions on independent branches. Different visible
+guards, obligations and live identities can still require different
+alternatives. A finite cyclic abstraction remains a separate requirement.
+
 ### One current state per place
 
 The [two-argument counterexample](safety_consolidation.md#one-place-seen-through-two-arguments)
-violates this requirement across a call. At each program point, all
+exercised a missing dependence across a call. At each program point, all
 accesses selecting the same place must see the same current occupancy,
 generation and responsibility for its contents. A selection can be
 conditional. Keep its guard linked to those properties. Distinct formal
@@ -352,14 +381,21 @@ its target and saved generation. Renewing one copy must leave older
 copies stale. A pointer value, its slot and its referent can all have
 different lifetimes.
 
-The current [property kinds](../src/4_semantics/safety/effect_instruction.zig)
-encode both the meaning of a fact and whether aliasing writes affect it.
-Simply merging `value_occupied` with `occupancy` or `value_custody` with
-`custody` would let writes update unrelated copies. Instead distinguish
-a version of a place from a captured value in the graph's use of the
-fact. A move consumes the source responsibility and transfers it once.
-It changes which place holds that responsibility. The two places keep
-their own identities. Access authority remains a separate obligation.
+The [property](../src/4_semantics/safety/effect_instruction.zig)
+identifies a storage property separately from its spelling in a value
+layout. A field holding an owner and a direct borrow can name the same
+generation and custody. Both read the same ordered writes. A projected
+field reached through an input may alias a second input. A by-value
+field belongs to the new frame. A saved version never follows writes.
+Overlap of permissions is a separate relation from identity of contents.
+
+A read after a write records its dependence under the equality of the
+selected places. A callee can therefore have several output ports
+reflecting a single write. Only the producer writes again at the call
+boundary. A reflected port must forward its entry on a miss and agree
+with the reaching producer on every possible hit. Use proved separation
+on normal return only for this exit proof. Reducing a prior violation
+under a later condition would change its reachability.
 
 Materialize a place when an operation needs its identity. A private
 scalar may need only an initialization fact. Taking its address must

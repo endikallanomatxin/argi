@@ -194,12 +194,13 @@ That contains the bug while leaving the acceptance condition open.
 
 ## Cross-boundary evidence
 
-The graph is the production checker. At `f70752532` an ordinary
-call can still [lose an aliased field update](#one-place-seen-through-two-arguments).
-The [matrix](safety_repros/check.sh) misses this case. On Linux Debug
-with one frontend worker and `--run-positives`, 30 programs executed,
-41 were rejected at the intended use and 19 stopped before the tested
-behavior. The latter include five negatives. Record these as missing evidence.
+The graph is the production checker. The [aliased field update](#one-place-seen-through-two-arguments)
+needs its own control. The [matrix](safety_repros/check.sh) gave the
+same diagnostics before and after the storage and join changes
+(`80eae127a` and `6e152d63d`). On Linux Debug with one frontend worker
+and `--run-positives`, 30 programs executed, 41 were rejected at the
+intended use and 19 stopped before the tested behavior. The latter
+include five negatives. Record these as missing evidence.
 The matrix and the [occupied range controls](#occupied-range-loans) are
 separate. Neither measures the general safety of the language.
 
@@ -237,8 +238,8 @@ the release suite.
 
 The [execution control](../src/execution/tests.zig) named
 `bytecode safety preserves observations through returned reference aliases`
-exposes a false acceptance before bytecode generation. This reduced form
-also emits an object with the ordinary CLI at `f70752532`.
+exposed a false acceptance before bytecode generation. This reduced form
+also emitted an object with the ordinary CLI at `f70752532`.
 
 ```rg
 Resource := (.value: Int32)
@@ -257,45 +258,42 @@ main := () -> (.status_code: Int32) {
 ```
 
 With `argi build --frontend-jobs 1 --no-cache --just-emit-obj <object> <module>`,
-the original test's invalid cases 1, 3 and 7 also emit objects. Cases
-5 and 9 stop at unsupported lowering. Inlining the two operations with
+the original test's invalid cases 1, 3 and 7 also emitted objects. Cases
+5 and 9 stopped at unsupported lowering. Inlining the two operations with
 a saved `&holder.item` rejects the read. So does deriving the reference
 from `self` inside the helper. Reading first, or passing a live sibling,
 must remain valid. No opaque memory, thread or library promise is involved.
 
-In the reduced publication the update to `self&.item` empties
-`value_custody` and refreshes `value_generation`. The read compares
-`other`'s entry generation with its snapshot and requires entry occupancy.
-No check relates those inputs to the intervening field update. Binding
-the two actuals cannot recover that missing condition.
+In that publication the update to `self&.item` emptied
+`value_custody` and refreshed `value_generation`. The read compared
+`other`'s entry generation with its snapshot and required entry occupancy.
+No check related those inputs to the intervening field update. Binding
+the two actuals could not recover that missing condition.
 [`followsStorageAlias`](../src/4_semantics/safety/effect_instruction.zig)
-exempts the value properties, even though a field encountered through
-a dereference can name caller storage.
+alone exempted the value properties, even though a field encountered
+through a dereference can name caller storage.
 
-Require [one current state per place](sparse_effect_graph.md#one-current-state-per-place).
-Preserve the conditional dependence of a read on an earlier update to
-a potentially identical projected place. A by-value copy and a saved
-generation remain private. Overlap can exclude a loan without identifying
-the contents of a parent with those of a child. Verify that distinction
-with a sibling, a copied observation, a call returning the observation,
-a delayed use, cleanup and a failure before divergence. Never recover
-the missing proof by assuming different parameters are disjoint.
+At `6e152d63d` the [current state of a place](sparse_effect_graph.md#one-current-state-per-place)
+is shared between a projected owner and a borrow. A saved generation
+and a by-value copy keep their own coordinates. The CLI now reports
+an expired generation on this read, inline and across the call. Reading
+first and passing an independent field still compile. All five aliased
+variants of the execution control reject at the read and their five
+independent counterparts execute in bytecode. These include returned
+references and forming the address of an indexed call result.
 
 ### What to change next
 
-Two further [architecture gates](0.5.md#architecture-gates) are triggered
-at `f70752532`.
-
-* **Intermediate histories.** [Repeated calls](../docs/compiler-performance.md#safety-work-before-publication)
-  give 256 normal exits before projection and one afterwards. Even
-  wrapping the fallible update preserves the expansion. At a join retain
-  roots needed by the continuation, including earlier violations, prefix
-  accesses, possible aliases, saved versions, captures, cleanup and
-  unsettled receipts. Prove discharge before dropping a duty. Preserve
-  correlations among the remaining roots. Demonstrate that increasing
-  the number of unobservable choices stops multiplying alternatives
-  *inside* the flow. A surviving view of an earlier backing must still
-  distinguish growth from refusal.
+* **Intermediate histories.** The [repeated calls](../docs/compiler-performance.md#safety-work-before-publication)
+  reached 256 normal exits before projection and one afterwards at
+  eight steps. [Continuation projection](sparse_effect_graph.md#reducing-alternatives-at-a-continuation)
+  now gives one before publication at one through sixteen steps
+  (powers of two). The largest visited header holds three alternatives.
+  Keep the contrasting cases where a saved version or direct use
+  distinguishes paths. The looped parameter control exercises unchanged,
+  refreshed and stale observations across a call. This result leaves
+  the cost of copying the widening frame and the general problem of
+  correlated live alternatives open.
 * **Provider dependence.** In [`array_view_live`](safety_repros/array_view_live/main.rg),
   before constructing the array, add `other_heap :: CAllocator = (.ffi = $&ffi)`
   and `other ::= Virtual#(Allocator)($&other_heap)`. Never use `other`.
@@ -1211,6 +1209,7 @@ export TMPDIR="$ZIG_LOCAL_CACHE_DIR"
 zig build -j1
 zig build test-internal -j1 -Dtest-jobs=1 --summary all \
   -Dtest-filter=compositional -Dtest-filter='safety structured' \
+  -Dtest-filter='bytecode safety preserves observations' -Dtest-filter=effect_summary \
   -Dtest-filter='storage overlap respects union layout' \
   -Dtest-filter='safety effect execution interns identical' \
   -Dtest-filter='compile-time evaluation binds frozen' \
