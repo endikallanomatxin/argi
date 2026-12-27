@@ -5387,6 +5387,30 @@ pub const EffectSummary = struct {
         return false;
     }
 
+    // On a hit, reader and writer name one place. Both the value
+    // observed at the write and the writer's final version may still
+    // contain tests that have already missed on this path. Restrict
+    // both roots to the same facts, without changing either graph.
+    fn onAliasHit(self: *const EffectSummary, reader: usize, hit: Id, term: Id) Id {
+        const writer = self.nodes.items[@intFromEnum(hit)].select.write;
+        var prior = self.outputs.items[reader];
+        var value = term;
+        while (true) {
+            const node = self.nodes.items[@intFromEnum(value)];
+            if (node != .select) return value;
+            const edge = node.select;
+            if (edge.control or edge.relation != .identity or edge.read != writer or edge.write >= self.ports.len) return value;
+            if (!self.distinctOnReturn(reader, edge.write)) {
+                while (prior != hit) {
+                    const missed = self.nodes.items[@intFromEnum(prior)].select;
+                    prior = missed.fallback;
+                    if (missed.write == edge.write) break;
+                } else return value;
+            }
+            value = edge.fallback;
+        }
+    }
+
     // An untouched port can reflect several writes. Each hit must yield
     // the producer's final value and the all-miss path must frame the port.
     // Validate the entire chain before allowing any consumer to omit it.
@@ -5413,23 +5437,9 @@ pub const EffectSummary = struct {
             id = edge.fallback;
             node = self.nodes.items[@intFromEnum(id)];
             if (seen != active) continue;
-            // Reaching this hit rules out all earlier identity tests. The
-            // producer aliases the reader here, so those misses also hold
-            // for its final value, even after subsequent conditional writes.
-            var value = self.outputs.items[edge.write];
-            var prior = root;
-            while (value != edge.value) {
-                const current = self.nodes.items[@intFromEnum(value)];
-                if (current != .select or current.select.control or current.select.relation != .identity or current.select.read != edge.write) return null;
-                if (self.distinctOnReturn(port, current.select.write)) {
-                    value = current.select.fallback;
-                    continue;
-                }
-                const previous = self.nodes.items[@intFromEnum(prior)];
-                if (previous != .select or previous.select.write == edge.write) return null;
-                prior = previous.select.fallback;
-                if (current.select.write == previous.select.write) value = current.select.fallback;
-            }
+            const final = self.outputs.items[edge.write];
+            if (final != edge.value and self.onAliasHit(port, active, final) != self.onAliasHit(port, active, edge.value))
+                return null;
         }
         if (node != .input or node.input != port) return null;
         return .{ .nodes = self.nodes.items, .current = root };
@@ -12187,6 +12197,13 @@ test "compositional reflection preserves last writer across late aliasing" {
     defer projected.deinit(a);
     var restored = try projected.effects.items[0].rebind(a, &ports, &.{ 0, 1 });
     defer restored.deinit(a);
+    // The value reflected from 0 can still carry the earlier write
+    // through 1. A miss on 1 rules it out in both compared terms.
+    var again = try restored.thenInstructions(a, &.{
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .set = false } } } },
+    });
+    defer again.deinit(a);
+    try std.testing.expect(again.reflectsWrites(2));
     for ([_][3]u32{ .{ 0, 1, 2 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 0, 0 }, .{ 0, 0, 2 } }) |regions| {
         for ([_]bool{ false, true }) |initial| {
             var result: [3]bool = undefined;
@@ -12194,6 +12211,10 @@ test "compositional reflection preserves last writer across late aliasing" {
             for (regions, result) |region, actual| {
                 const expected = if (region == regions[1]) true else if (region == regions[0]) false else initial;
                 try std.testing.expectEqual(expected, actual);
+            }
+            try std.testing.expectEqual(null, again.apply(&regions, &@as([3]bool, @splat(initial)), &result));
+            for (regions, result) |region, actual| {
+                try std.testing.expectEqual(initial and region != regions[0] and region != regions[1], actual);
             }
         }
     }
