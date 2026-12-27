@@ -370,7 +370,8 @@ on a fact established by that continuation.
   A mention anywhere in the residual graph pins the name through the
   prefix. Public names stay fixed.
 * Forget a private observation register, control bit or variant tag
-  after its last use. Keep the terms wherever they still feed a check,
+  after its last use. The register includes the detached backing bit
+  but never the backing's own state. Keep terms that still feed a check,
   another observation, a grant or a result. Cleanup is a use. A dead
   tag says nothing about whether an owner still needs destruction.
 * Retired storage can lose its non-consumable acquisition origin only
@@ -404,19 +405,33 @@ paths agree on everything outside the new tuple. The comparison covers
 all ordered checks and all remaining roots with one fresh-name bijection.
 A boundary hash only proposes partners. Missing one keeps both paths.
 
-* Limit the differences to private control and occupancy constants
-  and a vacant versus uniquely held fresh custody token. A token
-  shared with a check, a second root or another term cannot be renamed
-  independently. For storage properties require a lexical place with
-  no materialized storage identity or acquisition origin. No assumption
-  about the separation of caller arguments enters this reduction.
+* Use the role of the root to decide what may differ. Private tags,
+  occupancy, custody and detached observations can vary together. Their
+  terms may contain input tokens, saved generations, opaque selections
+  and earlier alias decisions. For addressable state require a lexical
+  place with neither acquisition origin nor materialized identity in
+  either arm. A physical backing bit has indirect readers. Only a
+  detached observation can vary its own saved backing this way.
+* Keep the partial bijection produced by comparing the common roots.
+  Import the second arm with those same names. An unmatched name can
+  keep its number only outside the image of the bijection. Conflicts
+  receive distinct names beyond the first graph. Each arm therefore
+  has an injective renaming. Sharing a spelling between exclusive arms
+  makes no claim that two live resources coincide. Interning identical
+  terms keeps an unchanged selection out of the decision.
 * An unrelated edge forwards the group in the ordinary graph. Before
-  an edge can read or change any member, specialize all surviving members
+  an edge can use a member as an operand, specialize all surviving members
   of that decision together. A single graph can still denote several
   outcomes, so it too must lose dead registers when a branch bypasses
   their last use. Resolve every remaining decision before frame exit
   or transfer into the cyclic remainder. Each specialized graph goes
   through ordinary reduction and disposal checks.
+* Invalidation of copies is a structural rewrite. Given a consumed
+  selection `s`, invalidate `choice(k, s, t)` to
+  `choice(k, absent, t)` when `t` is an independent selection. Rewrite
+  the origin and snapshot under the same key. Two absent arms collapse
+  to absence. This operation never needs to know which arm was taken.
+  A read or disposal through the choice does need that information.
 * A private decision is neither an alias test nor an entry condition.
   It cannot feed an expression or a check while unresolved. Never
   publish it to the caller, use it to settle custody, or reuse it on a
@@ -425,15 +440,16 @@ A boundary hash only proposes partners. Missing one keeps both paths.
 
 For independent binary groups this can retain a linear number of
 roots while demand stays local. A block demanding `k` independent groups
-can still visit `2^k` combinations. Different obligations and captures
-can also prevent pairing. This is an exact local reduction, with no
-widening of the set of possible transitions.
+can still visit `2^k` combinations. Different obligations or an exposed
+storage identity can still prevent pairing. This exact local reduction
+preserves the set of possible transitions.
 
 The solver reuses one demand stamp per port. It scans outgoing edges
 once for the block, independently of how many paths expand there.
 Pairing attempts at most one pending partner per incoming path.
 Fingerprinting scans the graph and exact comparison visits pairs of
-terms. Checking sole use can scan the graph per differing token.
+terms. Checking address exposure can scan the graph per differing
+place. Pairing imports both graphs and discards duplicate terms.
 Specialization copies the surviving graph for each arm. Measure these
 costs separately from path count if wide tuples become the bottleneck.
 See the [measurement](../docs/compiler-performance.md#independent-private-outcomes).

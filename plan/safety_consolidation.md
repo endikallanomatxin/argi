@@ -352,7 +352,13 @@ stale. The source loses its token and changes generation.
   [496X](../tests/feature_tests/concurrency/496X_occupied_range_loan_conditional_cleanup/main.rg)
   keeps the backing alive but lends another element to a reader. Require
   the backing and write-authority failures respectively at the write
-  inside the deferred operation. Neither case should stop at a projection.
+  inside the destructor. Neither case should stop at a projection.
+  Waiting before destruction made the latter run natively. Replacing
+  the range with a mutable view of element zero of a one-element
+  `DynamicArray#(UIntNative)` also exercised retirement. Running the
+  selected destructor before successful growth to capacity 1000
+  preserved both updates on native and VM. Delaying it until after
+  growth failed at the captured write.
 * The [frontend controls](../src/4_semantics/frontend_test_support.zig)
   named `selected_vacancy` and `selected_collision` use the same function.
   Its destination can alias the source on one path. Only that path must
@@ -381,16 +387,26 @@ cleanup after a transfer.
 * **Independent outcomes.** [395](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
   now keeps three erased results and consumes them out of order. Inside
   an acyclic frame a [private choice](sparse_effect_graph.md#independent-outcomes-inside-a-frame)
-  can keep the tag, occupancy and sole fresh custody together while
-  unrelated operations proceed. The finite controls compare all four
-  combinations of two decisions against explicit paths and require
-  rejection on double destruction. A saved address prevents factoring
+  keeps the tag, occupancy, transferred custody and saved observations
+  together while unrelated operations proceed. The finite controls
+  compare all four combinations of two decisions against explicit paths
+  and require rejection on double destruction. An address prevents factoring
   the corresponding storage. A violation on the way into a cycle
   remains visible. [Measurements](../docs/compiler-performance.md#independent-private-outcomes)
-  separate consumed outcomes from retained owners. This still leaves
-  simultaneous demand, differing captures and obligations, and the
-  cyclic population problem open. Preserve this distinction when
-  measuring the next transfer across a boundary.
+  separate consumed outcomes from retained owners. The graph controls
+  also reverse the creation order of two captured generations, retire
+  one of them, and compare the factored result with explicit paths.
+  Consuming an opaque selection rewrites a saved copy on the relevant
+  arm only. Simultaneous demand, differing obligations and cyclic
+  populations remain open. Moving an owner that borrows an opaque
+  element does not establish custody of an owner hidden inside a slot.
+* **Failure order.** A growth loop reached two failures at the saved
+  read in `array_grow_through_parameter_stale`. The two graphs before
+  and after factoring had the same failing operation, call and two
+  reasons in opposite order. The entry checker collects the first
+  failed check of each alternative, deduplicates and sorts the messages.
+  Use `--on-build-error-show-cascade` to see both in CLI builds. Never
+  reorder the checks within an alternative.
 * **Provider independence.** [395](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
   returns an owner through the public outcomes of a method with two
   implementations. The caller never needs private receiver fields for
@@ -532,6 +548,17 @@ their selections. They may coincide during a shift, differ during growth,
 or outlive a backing. Do not equate either with an arbitrary lifetime
 anchor. Do not add a new public promise unless an existing operation
 cannot express the transition.
+
+The smallest remaining contrast to 436 is a heap slot storing the
+**owner itself**. With an initially empty domain, move one of two
+counter owners into the slot, select it again and take the member out.
+The frontend still stops at the insertion. A new selection cannot
+identify the inserted value by address or by its selection event.
+The next proof needs the domain's actual incoming contents, including
+the captured observations on the selected arm. Require the selected
+owner back exactly once, reject a second take and an empty assertion
+while occupied, and forbid ending a hidden dependency. No fresh owner
+can substitute for the inserted one.
 
 **Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
 the selection, alias the captures, refuse the transfer and terminate

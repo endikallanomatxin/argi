@@ -982,6 +982,7 @@ pub const EffectSummary = struct {
         fn intern(self: *Builder, allocator: std.mem.Allocator, original: Node) !Id {
             if (original.repeatedView(self.effect.nodes.items)) |base| return base;
             if (original == .constant) return if (original.constant) .yes else .no;
+            if (original == .choice and original.choice.parts[0] == original.choice.parts[1]) return original.choice.parts[0];
             var node = original;
             if (node == .select) {
                 const key = predicateKey(self.effect.ports, node.select);
@@ -1405,9 +1406,17 @@ pub const EffectSummary = struct {
             return self.intern(allocator, .{ .storage_identity = port });
         }
 
+        const Import = union(enum) {
+            live: std.DynamicBitSetUnmanaged,
+            // Mutually exclusive arms use one injection per sibling.
+            sibling: *const Renaming,
+        };
+
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding, prior: ?*const TermCopy) !TermCopy {
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, projection: ?Import, call: ?CallBinding, prior: ?*const TermCopy) !TermCopy {
+            const live = if (projection != null and projection.? == .live) projection.?.live else null;
+            const aligned = if (projection != null and projection.? == .sibling) projection.?.sibling else null;
             const start = self.effect.nodes.items.len;
             const source_count = source.nodes.items.len;
             const copied_count = if (live) |roots|
@@ -1532,7 +1541,8 @@ pub const EffectSummary = struct {
                     else => {},
                 }
                 if (node.identityName()) |name| {
-                    name.* = std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
+                    const shared = if (aligned) |names| names.reuse(name.*, fresh_offset) else null;
+                    name.* = shared orelse std.math.add(u32, name.*, fresh_offset) catch return error.GraphTooLarge;
                     const next = std.math.add(u32, name.*, 1) catch return error.GraphTooLarge;
                     self.next_fresh = @max(self.next_fresh, next);
                 }
@@ -2816,7 +2826,7 @@ pub const EffectSummary = struct {
                 return builder.seal(allocator);
             }
         }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix, live, call, if (has_prior) &prior else null);
+        var imported = try builder.copyTerms(allocator, self, substitution, prefix, if (live) |mask| .{ .live = mask } else null, call, if (has_prior) &prior else null);
         defer imported.deinit(allocator);
         try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
         _ = try imported.reduce(&builder, allocator);
@@ -2842,7 +2852,7 @@ pub const EffectSummary = struct {
                     const missing: Node = switch (self.ports[from].kind) {
                         .reference_origin, .generation_snapshot => .absent_observation,
                         .acquisition_origin => .absent_receipt,
-                        .local_control, .variant_tag => .{ .constant = false },
+                        .local_control, .variant_tag, .backing_valid => .{ .constant = false },
                         else => return error.InvalidInterface,
                     };
                     try builder.appendOutput(allocator, try builder.intern(allocator, missing));
@@ -3601,6 +3611,10 @@ pub const EffectSummary = struct {
                     const choice = try builder.intern(allocator, cell);
                     break :mapped try builder.reduceDecisionRoot(allocator, choice);
                 }
+                // A structural rewrite that descends into a private
+                // sum acts separately on both arms. Invalidation of a
+                // saved copy cannot invalidate its unrelated sibling.
+                if (cell == .choice) break :mapped try builder.intern(allocator, cell);
                 break :mapped try transform.map(builder, allocator, cell);
             } else try transform.map(builder, allocator, node);
             try resolved.put(allocator, id, value);
@@ -3753,7 +3767,7 @@ pub const EffectSummary = struct {
 
         fn map(self: @This(), builder: *Builder, allocator: std.mem.Allocator, node: Node) !Id {
             // Both the referent and every lifetime bound are necessary.
-            // Choices have already been reduced branch by branch.
+            // mapTerms distributes consumption over decisions.
             for (node.operands()) |operand| {
                 const child = operand orelse continue;
                 if (builder.effect.nodes.items[@intFromEnum(child)] == .absent_observation) return child;
@@ -4565,11 +4579,7 @@ pub const EffectSummary = struct {
         std.hash.autoHash(&hash, self.outputs.items.len);
         for (self.outputs.items, 0..) |output, i| {
             // Pair paths that already share the same private choices.
-            // Ignore only leaves which could form a new tuple.
-            if (i >= visible) switch (self.nodes.items[@intFromEnum(output)]) {
-                .constant, .vacant_custody, .fresh_custody => continue,
-                else => {},
-            };
+            if (i >= visible and LocalChoice.candidate(self.ports[i], self.nodes.items[@intFromEnum(output)])) continue;
             std.hash.autoHash(&hash, hashes[@intFromEnum(output)]);
         }
         return hash.final();
@@ -4848,7 +4858,7 @@ pub const EffectSummary = struct {
         position: usize = 0,
 
         fn touch(self: Continuation, region: u32) void {
-            inline for (.{ .reference_origin, .acquisition_origin, .local_control, .variant_tag, .occupancy, .value_occupied, .custody, .value_custody }) |kind| {
+            inline for (.{ .reference_origin, .generation_snapshot, .backing_valid, .acquisition_origin, .local_control, .variant_tag, .occupancy, .value_occupied, .custody, .value_custody }) |kind| {
                 if (self.index.get(.{ .region = region, .kind = kind })) |i| self.last[i] = self.position;
             }
         }
@@ -4969,6 +4979,11 @@ pub const EffectSummary = struct {
                         for ([_]usize{ i, saved }) |slot| {
                             if (effect.nodes.items[@intFromEnum(effect.outputs.items[slot])] != .absent_observation) dead.set(slot);
                         }
+                        // A detached backing bit belongs to this snapshot.
+                        // Retaining it alone would keep a dead choice live.
+                        if (self.index.get(.{ .region = region, .kind = .backing_valid })) |backing| {
+                            if (backing >= start and !effect.exitIsBooleanConstant(backing, false)) dead.set(backing);
+                        }
                     },
                     .acquisition_origin => {
                         if (!Property.isLexicalRegion(region)) continue;
@@ -5002,24 +5017,17 @@ pub const EffectSummary = struct {
     // outcomes have the same checks and the same remaining graph, up to
     // one bijection of fresh names.
     const LocalChoice = struct {
-        // A constant has no hidden dependencies. A fresh token is a
-        // closed alternative only if this root is its sole use. In
-        // particular a token in a check must keep its original name.
-        fn closedToken(effect: *const EffectSummary, root: Id) bool {
-            const node = effect.nodes.items[@intFromEnum(root)];
-            if (node == .vacant_custody) return true;
-            if (node != .fresh_custody) return false;
-            if (std.mem.countScalar(Id, effect.outputs.items, root) != 1) return false;
-            for (effect.checks.items) |check| if (check.operand == root or check.other == root) return false;
-            for (effect.nodes.items) |term| {
-                for (term.operands()) |operand| if (operand == root) return false;
-            }
-            return true;
+        // Eligibility depends on the role of the root. The terms
+        // underneath can themselves contain symbolic alias decisions.
+        fn candidate(property: Property, node: Node) bool {
+            if (node == .choice) return false;
+            return switch (property.kind) {
+                .reference_origin, .generation_snapshot, .backing_valid, .custody, .value_custody, .local_control, .variant_tag, .occupancy, .value_occupied => true,
+                else => false,
+            };
         }
 
         fn independent(effect: *const EffectSummary, region: u32) bool {
-            if (!Property.isLexicalRegion(region)) return false;
-            for (effect.ports) |port| if (port.region == region and port.kind == .acquisition_origin) return false;
             for (effect.nodes.items) |node| {
                 if (node == .storage_identity and effect.ports[node.storage_identity].region == region) return false;
             }
@@ -5028,44 +5036,62 @@ pub const EffectSummary = struct {
 
         fn merge(allocator: std.mem.Allocator, left: *const EffectSummary, right: *const EffectSummary, visible: usize, demand: ?Continuation) !?EffectSummary {
             if (left.checks.items.len != right.checks.items.len) return null;
+            var scratch: ?Coordinates = null;
+            defer if (scratch) |*index| index.deinit(allocator);
+            const index = if (demand) |next| next.index else try left.portIndex(allocator, &scratch);
             var different = try std.DynamicBitSetUnmanaged.initEmpty(allocator, left.ports.len);
             defer different.deinit(allocator);
             for (left.outputs.items[visible..], right.outputs.items[visible..], left.ports[visible..], visible..) |a, b, prop, i| {
+                const lhs = left.nodes.items[@intFromEnum(a)];
+                const rhs = right.nodes.items[@intFromEnum(b)];
+                if (!candidate(prop, lhs) or !candidate(prop, rhs)) continue;
+                if (Closure.sameEntryTerm(left, a, right, b)) continue;
+                if (demand) |next| if (next.last[i] == next.position) continue;
+                // Only a detached observation is read exclusively via
+                // its register. Physical backing can be read via aliases.
                 switch (prop.kind) {
-                    .occupancy, .value_occupied, .local_control, .variant_tag => {
-                        if (a == b or @intFromEnum(a) > 1 or @intFromEnum(b) > 1) continue;
+                    .reference_origin, .generation_snapshot, .backing_valid => {
+                        if (index.contains(.{ .region = prop.region, .kind = .generation }) or
+                            !index.contains(.{ .region = prop.region, .kind = .reference_origin })) continue;
                     },
-                    .custody, .value_custody => {
-                        if ((left.nodes.items[@intFromEnum(a)] == .vacant_custody) ==
-                            (right.nodes.items[@intFromEnum(b)] == .vacant_custody)) continue;
-                        if (!closedToken(left, a) or !closedToken(right, b)) return null;
-                    },
-                    else => continue,
+                    else => {},
                 }
-                if (demand) |next| if (next.last[i] == next.position) return null;
-                if (prop.storageKind() != null and !independent(left, prop.region)) return null;
+                if (prop.storageKind() != null) {
+                    if (!Property.isLexicalRegion(prop.region) or index.contains(.{ .region = prop.region, .kind = .acquisition_origin })) continue;
+                    if (!independent(left, prop.region) or !independent(right, prop.region)) continue;
+                }
                 different.set(i);
             }
-            const key: u32 = @intCast(different.findFirstSet() orelse return null);
-            // An earlier decision may still have other users.
-            for (left.nodes.items) |node| if (node == .choice and node.choice.key == key) return null;
-            if (!try left.compareRoots(allocator, right, true, different)) return null;
-
+            if (different.count() == 0) return null;
+            // The common roots determine which names the arms share.
+            // In particular a saved generation can name a current place,
+            // a retired version, or a token also appearing in a check.
+            var names: Renaming = .{};
+            defer names.deinit(allocator);
+            if (!try left.compareRoots(allocator, right, true, .{ .private = different, .names = &names })) return null;
             var builder = try Builder.init(allocator, left.ports, left);
             defer builder.deinitScratch(allocator);
             errdefer builder.effect.deinit(allocator);
             var prior = try builder.importPrefix(allocator, left);
             defer prior.terms.deinit(allocator);
             if (!prior.passes) return error.InvalidInterface;
+            var sibling = try builder.copyTerms(allocator, right, null, null, .{ .sibling = &names }, null, null);
+            defer sibling.deinit(allocator);
+            _ = try sibling.reduce(&builder, allocator);
+            var decision: ?u32 = null;
             for (left.outputs.items, right.outputs.items, 0..) |root, alternate, slot| {
                 var value = prior.terms.root(root);
-                if (different.isSet(slot)) {
-                    const term = right.nodes.items[@intFromEnum(alternate)];
-                    const other = if (term == .fresh_custody)
-                        try builder.freshIdentity(allocator, .fresh_custody)
-                    else
-                        try builder.intern(allocator, term);
-                    value = try builder.intern(allocator, .{ .choice = .{ .key = key, .parts = .{ value, other } } });
+                const other = sibling.root(alternate);
+                if (different.isSet(slot) and value != other) {
+                    if (decision == null) {
+                        decision = @intCast(slot);
+                        // A former first member of a tuple can die before its siblings.
+                        for (left.nodes.items) |node| if (node == .choice and node.choice.key == decision.?) {
+                            builder.effect.deinit(allocator);
+                            return null;
+                        };
+                    }
+                    value = try builder.intern(allocator, .{ .choice = .{ .key = decision.?, .parts = .{ value, other } } });
                 }
                 try builder.appendOutput(allocator, value);
             }
@@ -5408,7 +5434,41 @@ pub const EffectSummary = struct {
         return self.compareRoots(allocator, other, diagnostics, null);
     }
 
-    fn compareRoots(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, diagnostics: bool, factored: ?std.DynamicBitSetUnmanaged) !bool {
+    // Common roots impose a partial bijection. Extend it injectively
+    // over the remaining roots of the two mutually exclusive outcomes.
+    const Renaming = struct {
+        right_to_left: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+        used: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+        fn deinit(self: *Renaming, allocator: std.mem.Allocator) void {
+            self.right_to_left.deinit(allocator);
+            self.used.deinit(allocator);
+        }
+
+        fn match(self: *Renaming, allocator: std.mem.Allocator, left: u32, right: u32) !bool {
+            const binding = try self.right_to_left.getOrPut(allocator, right);
+            if (binding.found_existing) return binding.value_ptr.* == left;
+            if ((try self.used.getOrPut(allocator, left)).found_existing) return false;
+            binding.value_ptr.* = left;
+            return true;
+        }
+
+        fn reuse(self: *const Renaming, right: u32, offset: u32) ?u32 {
+            if (self.right_to_left.get(right)) |left| return left;
+            // An unclaimed local number can stay unchanged on both
+            // arms. The term must still match for the choice to fold.
+            // Conflicts go into a separate namespace starting at offset.
+            if (right < offset and !self.used.contains(right)) return right;
+            return null;
+        }
+    };
+
+    const RootMatch = struct {
+        private: std.DynamicBitSetUnmanaged,
+        names: *Renaming,
+    };
+
+    fn compareRoots(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, diagnostics: bool, factored: ?RootMatch) !bool {
         if (self.owner != null and self.owner == other.owner) return true;
         if (self.ports.len != other.ports.len or
             self.checks.items.len != other.checks.items.len or
@@ -5429,14 +5489,13 @@ pub const EffectSummary = struct {
             try pending.append(allocator, .{ .left = left.operand, .right = right.operand });
         }
         for (self.outputs.items, other.outputs.items, 0..) |left, right, i| {
-            if (factored) |skip| if (skip.isSet(i)) continue;
+            if (factored) |match| if (match.private.isSet(i)) continue;
             try pending.append(allocator, .{ .left = left, .right = right });
         }
 
-        var fresh_names: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        defer fresh_names.deinit(allocator);
-        var used_names: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer used_names.deinit(allocator);
+        var local: Renaming = .{};
+        defer local.deinit(allocator);
+        const names = if (factored) |group| group.names else &local;
         while (pending.pop()) |pair| {
             // Fresh leaves in equal subgraphs still constrain the
             // renaming used to compare other roots.
@@ -5452,14 +5511,7 @@ pub const EffectSummary = struct {
             if (left == .suspended and (left.suspended.until != right.suspended.until or
                 left.suspended.lifetime_only != right.suspended.lifetime_only)) return false;
             if (left.identityName()) |name| {
-                const right_name = right.identityName().?.*;
-                const binding = try fresh_names.getOrPut(allocator, name.*);
-                if (binding.found_existing) {
-                    if (binding.value_ptr.* != right_name) return false;
-                } else {
-                    if ((try used_names.getOrPut(allocator, right_name)).found_existing) return false;
-                    binding.value_ptr.* = right_name;
-                }
+                if (!try names.match(allocator, name.*, right.identityName().?.*)) return false;
             }
             switch (left) {
                 .constant => |value| if (value != right.constant) return false,
@@ -11733,6 +11785,54 @@ test "compositional frame retains private failures before divergence and flushes
     try std.testing.expectEqual(failed, failure.checks.getLast().origin.?);
 }
 
+test "compositional frame keeps transferred entry custody and its captured generation together" {
+    const a = std.testing.allocator;
+    const x = Property.lexicalRegion(0);
+    const y = Property.lexicalRegion(1);
+    const ports = [_]Property{
+        .{ .region = x, .kind = .generation },          .{ .region = x, .kind = .backing_valid },
+        .{ .region = x, .kind = .authority },           .{ .region = x, .kind = .read_authority },
+        .{ .region = y, .kind = .generation },          .{ .region = y, .kind = .backing_valid },
+        .{ .region = y, .kind = .authority },           .{ .region = y, .kind = .read_authority },
+        .{ .region = 0, .kind = .value_custody },       .{ .region = 1, .kind = .value_custody },
+        .{ .region = 2, .kind = .value_custody },       .{ .region = 3, .kind = .reference_origin },
+        .{ .region = 3, .kind = .generation_snapshot }, .{ .region = 3, .kind = .backing_valid },
+    };
+    var paths: [2]EffectSummary = undefined;
+    var ready: usize = 0;
+    defer for (paths[0..ready]) |*path| path.deinit(a);
+    // Opposite creation orders. A generation in the right capture
+    // must follow its match in the common roots, not its local number.
+    for ([_]u32{ x, y }, 0..) |source, i| {
+        var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+            .{ .operation = .{ .open_lexical_storage = .{ .region = source, .writable = true } } },
+            .{ .operation = .{ .open_lexical_storage = .{ .region = if (i == 0) y else x, .writable = true } } },
+            .{ .operation = .{ .property = .{ .target = ports[10], .action = .clear_custody } } },
+            .{ .operation = .{ .property = .{ .target = ports[10], .action = .move_linear, .source = ports[8 + i] } }, .diagnostic = @enumFromInt(0) },
+            .{ .operation = .{ .observe = .{ .source = .current(source), .destination = 3 } } },
+        } };
+        paths[i] = try EffectSummary.publishInstructions(a, &ports, &stream);
+        ready += 1;
+    }
+    const Choice = EffectSummary.LocalChoice;
+    var joint = (try Choice.merge(a, &paths[0], &paths[1], 8, null)).?;
+    defer joint.deinit(a);
+    try std.testing.expect(joint.has_choices);
+    const expired: DiagnosticId = @enumFromInt(2);
+    for (&paths, 0..) |*path, i| {
+        var branch = try Choice.bind(a, &joint, 8, i == 0);
+        defer branch.deinit(a);
+        try std.testing.expect(try path.sameEffect(a, &branch));
+        var read = try branch.thenInstructions(a, &.{
+            .{ .operation = .{ .property = .{ .target = ports[0], .action = .fresh } } },
+            .{ .operation = .{ .access_observation = .{ .source = .stored(3), .use = .{ .observe = .{ .backing = @enumFromInt(1), .temporal = expired } } } } },
+        });
+        defer read.deinit(a);
+        try std.testing.expectEqual(i == 1, read.has_normal_exit);
+        if (i == 0) try std.testing.expectEqual(expired, read.checks.items[read.checks.items.len - 1].origin.?);
+    }
+}
+
 test "compositional frame forgets only the last copy of an unused register" {
     const allocator = std.testing.allocator;
     const a = Property.lexicalRegion(0);
@@ -12486,6 +12586,27 @@ test "compositional opaque slot access retains independent snapshots and backing
     } } };
     var aliased = try selected.thenInstructions(a, &.{save});
     defer aliased.deinit(a);
+    // Saving a selection on just one arm does not make the original
+    // register depend on the decision. Both registers are private.
+    {
+        const Choice = EffectSummary.LocalChoice;
+        var joined = (try Choice.merge(a, &aliased, &selected, 10, null)).?;
+        defer joined.deinit(a);
+        for ([_]usize{ 10, 11 }) |port|
+            try std.testing.expect(joined.nodes.items[@intFromEnum(joined.outputs.items[port])] == .dependent);
+        for ([_]usize{ 14, 15 }) |port|
+            try std.testing.expect(joined.nodes.items[@intFromEnum(joined.outputs.items[port])] == .choice);
+
+        var index = try EffectSummary.indexPorts(a, &ports);
+        defer index.deinit(a);
+        var last = @as([ports.len]usize, @splat(0));
+        const continuation = EffectSummary.Continuation{ .ports = &ports, .index = &index, .last = &last, .position = 1 };
+        var cut = try continuation.forget(a, 10, &joined);
+        defer cut.deinit(a);
+        try std.testing.expect(!cut.has_choices);
+        try std.testing.expect(cut.exitIsBooleanConstant(16, false));
+        try std.testing.expect(cut.exitPreservesEntry(2));
+    }
     var cleared = try aliased.thenInstructions(a, &.{consume});
     defer cleared.deinit(a);
     for ([_]usize{ 10, 11, 14, 15 }) |port| try std.testing.expect(cleared.exitIsAbsentObservation(port));
@@ -12582,6 +12703,39 @@ test "compositional opaque slot access retains independent snapshots and backing
     defer emptied.deinit(a);
     try std.testing.expect(emptied.has_normal_exit);
     for (emptied.nodes.items) |node| try std.testing.expect(node != .dependent);
+
+    // The active selection is public, only the saved copy differs.
+    // Consuming the former rewrites the copy pointwise. It does
+    // not force a decision that the instruction never observes.
+    {
+        var index = try EffectSummary.indexPorts(a, &ports);
+        defer index.deinit(a);
+        var touched = @as([ports.len]usize, @splat(0));
+        var demand = EffectSummary.Continuation{ .ports = &ports, .index = &index, .last = &touched };
+        var paths: EffectSummary.Closure = .{};
+        defer paths.deinit(a);
+        try paths.effects.ensureTotalCapacity(a, 2);
+        paths.effects.appendAssumeCapacity(aliased.share());
+        paths.effects.appendAssumeCapacity(independent.share());
+        const Choice = EffectSummary.LocalChoice;
+        try Choice.prepare(a, &paths, 14, &demand, &.{}, false);
+        try std.testing.expectEqual(1, paths.effects.items.len);
+        try std.testing.expect(paths.effects.items[0].has_choices);
+        try Choice.prepare(a, &paths, 14, &demand, &.{.{ .target = 0, .accesses = &.{consume} }}, false);
+        try std.testing.expectEqual(1, paths.effects.items.len);
+        var consumed_group = try paths.effects.items[0].thenInstructions(a, &.{consume});
+        defer consumed_group.deinit(a);
+        try std.testing.expect(consumed_group.has_choices);
+        for ([_]*const EffectSummary{ &aliased, &independent }, 0..) |original, i| {
+            var used = try Choice.bind(a, &consumed_group, 14, i == 0);
+            defer used.deinit(a);
+            var expected = try original.thenInstructions(a, &.{consume});
+            defer expected.deinit(a);
+            try std.testing.expect(try used.sameEffect(a, &expected));
+            try std.testing.expectEqual(i == 0, used.exitIsAbsentObservation(14));
+            try std.testing.expectEqual(i == 0, used.exitIsAbsentObservation(15));
+        }
+    }
 
     // Only one arm reselects. Consuming the reaching handle must
     // spare the saved selection exactly on that arm.
