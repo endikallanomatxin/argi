@@ -4534,23 +4534,32 @@ test "production compositional safety checks dependencies inside a Virtual recei
         \\    reader := Virtual#(Reader)(&cell)
         \\    copy := reader
     ;
+    const two_cells = prefix ++
+        \\
+        \\    other_number :: Int32 = 23
+        \\    other :: Cell = (.number = &other_number)
+        \\    other_reader := Virtual#(Reader)(&other)
+    ;
     try std.testing.expectEqual(@as(i128, 7), try environment.execute(.{
         .name = "virtual_retargeted_field",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++
+        .files = &.{.{ .path = "main.rg", .code = two_cells ++ "\n" ++
             \\    replacement: Int32 = 7
             \\    cell.number = &replacement
+            \\    if read(&other_reader) != 23 { abort }
             \\    target :: Int32
             \\    relocate(.source = $&number, .destination = $&target)
             \\    status_code = read(&copy)
             \\}
         }},
     }, .{}));
-    inline for (.{ false, true }) |expired| {
-        _ = try environment.check(.{
-            .name = if (expired) "virtual_expired_field" else "virtual_live_field",
-            .files = &.{.{ .path = "main.rg", .code = prefix ++ (if (expired) "\n    target :: Int32\n    relocate(.source = $&number, .destination = $&target)" else "") ++ "\n    status_code = read(&copy)\n}" }},
-            .diagnostic = if (expired) .{ .message = "reference observes an expired storage generation" } else null,
-        });
+    inline for (.{ prefix, two_cells }, 0..) |handles, index| {
+        inline for (.{ false, true }) |expired| {
+            _ = try environment.check(.{
+                .name = std.fmt.comptimePrint("virtual_receiver_{d}_expired_{}", .{ index, expired }),
+                .files = &.{.{ .path = "main.rg", .code = handles ++ (if (expired) "\n    target :: Int32\n    relocate(.source = $&number, .destination = $&target)" else "") ++ "\n    status_code = read(&copy)\n}" }},
+                .diagnostic = if (expired) .{ .message = "reference observes an expired storage generation" } else null,
+            });
+        }
     }
 }
 
@@ -5437,6 +5446,57 @@ test "production compositional safety verifies outcome-dependent Virtual custody
         }},
         .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
+}
+
+test "compositional Virtual callers never project private custody through a closed method" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.number: Int32)
+        \\drops :: Int32 = 0
+        \\implement Deinit#(Item) (
+        \\    .deinit = (.self: $&Item) -> () { drops = drops * 10 + self&.number }
+        \\)
+        \\Outcome: Type = (..some Item, ..none)
+        \\Maker#(.T: Type): Contract = (
+        \\    .make: (.self: &T) -> (.result: Outcome) where {
+        \\        no_access()
+        \\        on result ..some { owns(result) }
+        \\    }
+        \\)
+        \\Vault := (.kept: Outcome)
+        \\implement Maker#(Vault) (
+        \\    .make = (.self: &Vault) -> (.result: Outcome) {
+        \\        fresh ::= Item(3)
+        \\        result = ..some ~fresh
+        \\    }
+        \\)
+        \\Empty := (.unused: Int32)
+        \\implement Maker#(Empty) (
+        \\    .make = (.self: &Empty) -> (.result: Outcome) { result = ..none }
+        \\)
+        \\forward := (.handle: &Virtual#(Maker)) -> (.result: Outcome) { result = make(handle) }
+        \\use := (.handle: &Virtual#(Maker)) -> () { owner ::= forward(handle) }
+        \\run := () -> () {
+        \\    saved ::= Item(7)
+        \\    vault ::= Vault(..some ~saved)
+        \\    handle := Virtual#(Maker)(&vault)
+    ;
+    const suffix =
+        \\    use(&handle)
+        \\    if drops != 3 { abort }
+        \\}
+        \\main := () -> (.status_code: Int32) {
+        \\    run()
+        \\    status_code = drops
+        \\}
+    ;
+    inline for (.{ false, true }) |another| {
+        try std.testing.expectEqual(@as(i128, 37), try environment.execute(.{
+            .name = if (another) "virtual_private_custody_many" else "virtual_private_custody_one",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ (if (another) "\n    empty ::= Empty(0)\n    other := Virtual#(Maker)(&empty)" else "") ++ "\n" ++ suffix }},
+        }, .{}));
+    }
 }
 
 test "production compositional safety publishes observations only in the active owning variant" {

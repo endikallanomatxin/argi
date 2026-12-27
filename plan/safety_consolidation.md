@@ -365,18 +365,34 @@ cleanup after a transfer.
   refreshed and stale observations across a call. This result leaves
   the cost of copying the widening frame and the general problem of
   correlated live alternatives open.
-* **Provider dependence.** In [`array_view_live`](safety_repros/array_view_live/main.rg),
-  before constructing the array, add `other_heap :: CAllocator = (.ffi = $&ffi)`
-  and `other ::= Virtual#(Allocator)($&other_heap)`. Never use `other`.
-  The original call now stops in `Allocator.rg` at erased dispatch.
-  Just declaring the second heap, copying the handle or constructing a
-  handle on the original heap succeeds. The two concrete type IDs differ
-  even with the same method ID. [`uniqueDescriptor`](../src/4_semantics/safety/function_effects.zig)
-  declines specialization and `erasedInterface` cannot express the
-  guarded owner result. Check the result role, dependencies and release
-  per outcome at construction. Require the same client proof across
-  provider sets. Comparing type IDs differently would still leave two
-  independently implemented providers unresolved.
+* **Provider independence.** [395](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
+  returns an owner through the public outcomes of a method with two
+  implementations. The caller never needs private receiver fields for
+  this proof. The internal `compositional Virtual callers` control keeps
+  a second owner inside the receiver and checks both destructions with
+  one provider and two. Requiring private fields here used to make the
+  program depend on whether a second layout was present. There is a
+  separate limit inside the implementation. Give the receiver a scalar
+  and a private owner-valued choice. Reading just the scalar through
+  `self` under `reads(self)` can still request the whole borrowed record
+  and fail at the choice. This happens with one or two implementations.
+* **Shared method, distinct receivers.** Adding another heap handle
+  to [array_view_live](safety_repros/array_view_live/main.rg) now works.
+  [185](../tests/feature_tests/collections/185_dynamic_array_two_heaps/main.rg)
+  actually grows the array through the other heap and reads a new view.
+  [186X](../tests/feature_tests/collections/186X_dynamic_array_two_heaps_stale/main.rg)
+  rejects the old one. A common method can still supply an implementation
+  proof for an incomplete interface. Its receiver comes from the current
+  handle. These controls use ordinary `match` arms. The corresponding
+  `unwrap_or_abort` version stops in the error helper before exercising
+  the same operations. Neither case establishes a general allocator contract.
+* **Next gate.** [Two different allocators](safety_repros/array_view_two_allocators/main.rg)
+  still stop at dispatch. Bind the successful owner's [storage and
+  release roles](virtual_execution_safety.md#checking-a-result-role)
+  under the same guard. Require the original observation on refusal and
+  rejection on stale use after successful growth. Neither `owns` nor
+  `depends_on` specifies a backing, its grant or how to release it.
+  Do not choose an implementation based on its observed failure behavior.
 
 ### Shared mechanisms and remaining limits
 
@@ -400,7 +416,7 @@ is lent. This distinction matters at all three boundaries.
 | Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. A direct read after destruction is rejected | [A second parameter can still read that child](#one-place-seen-through-two-arguments). Staged writes restrict which effects may run between selection and commit. A retargeting or retiring RHS needs a saved selection and revalidation |
 | Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. Hidden owners and their captures have no residual carrier |
 | Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` stops at insertion in MaybeUninit. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
-| Virtual | Different providers prove an exact transfer under `no_access()` or [construct a self-contained owner on a declared outcome](virtual_execution_safety.md#checking-a-result-role). Both use the saved receiver | An owner with a captured release operation needs a stronger result contract. Open methods still require concrete evidence. General completion and named domains remain limited |
+| Virtual | Different providers prove an exact transfer under `no_access()` or [construct a self-contained owner on a declared outcome](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg). Both use the saved receiver | An owner with a captured release operation needs a stronger result contract. Open methods still require concrete evidence. General completion and named domains remain limited |
 | Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. 433 stops at the missing verified handoff. Copying bytes or finding a type witness cannot establish either |
 | Cycles | One circulating owner can stabilize. Repeated pure lifetime bounds retain distinct origin and version pairs. A failed transfer keeps earlier checks even on divergence | Distinct retained resources, growing guards or independent selection events can keep adding terms. Recursive inference rejects a pending publication |
 

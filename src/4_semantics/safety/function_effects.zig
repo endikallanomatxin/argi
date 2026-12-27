@@ -703,7 +703,7 @@ pub const FunctionEffects = struct {
             defer flow.deinit(allocator);
             var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
             defer body_nodes.deinit();
-            var traversed: std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, void) = .empty;
+            var traversed: Traversals = .empty;
             defer traversed.deinit(allocator);
             var ingress: ?Graph.GlobalBindingId = null;
             var output_type: ?Graph.GlobalTypeId = null;
@@ -712,7 +712,7 @@ pub const FunctionEffects = struct {
                 const node = graph.node(site.*);
                 if (node.content == .pointer_assignment) {
                     const pointer = graph.node(node.content.pointer_assignment.pointer).content;
-                    if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
+                    if (pointer == .binding_use) try traversed.put(allocator, .{ .binding = pointer.binding_use }, {});
                 }
                 if (signature.flags.is_c_abi and node.content == .binding_declaration) {
                     const binding = node.content.binding_declaration;
@@ -739,14 +739,17 @@ pub const FunctionEffects = struct {
                 }
                 if (node.content == .address_of) {
                     const target = graph.node(node.content.address_of).content;
-                    if (target == .binding_use) try traversed.put(allocator, target.binding_use, {});
+                    if (target == .binding_use) try traversed.put(allocator, .{ .binding = target.binding_use }, {});
                 }
                 if (node.content == .virtual_call) {
                     const call = graph.virtual_calls.items[@intFromEnum(node.content.virtual_call)];
                     try self.demandForwardedPointees(graph, allocator, call.input, null, &traversed);
                     const handle = graph.node(call.handle).content;
                     const source = if (handle == .address_of) graph.node(handle.address_of).content else handle;
-                    if (source == .binding_use) try traversed.put(allocator, source.binding_use, {});
+                    if (source == .binding_use) try traversed.put(allocator, .{
+                        .binding = source.binding_use,
+                        .receiver = try self.discoverTarget(site.*) != null,
+                    }, {});
                 }
                 if (node.content != .struct_field_access and node.content != .dereference) continue;
                 const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
@@ -754,7 +757,7 @@ pub const FunctionEffects = struct {
                 const receiver = graph.node(try peelFields(graph, site.*, null)).content;
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;
-                if (pointer == .binding_use) try traversed.put(allocator, pointer.binding_use, {});
+                if (pointer == .binding_use) try traversed.put(allocator, .{ .binding = pointer.binding_use }, {});
             }
 
             // A local copy can expose its source's dependencies. Close
@@ -763,12 +766,13 @@ pub const FunctionEffects = struct {
             // nor that a later read still sees the initial value.
             var traversal_index: usize = 0;
             while (traversal_index < traversed.count()) : (traversal_index += 1) {
-                const binding = traversed.keys()[traversal_index];
+                const demand = traversed.keys()[traversal_index];
+                const binding = demand.binding;
                 const initializer = graph.binding(binding).initialization orelse continue;
                 if (!body_nodes.contains(initializer) or std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null) continue;
                 const value = graph.node(initializer).content;
                 const source = if (value == .move_value) graph.node(value.move_value).content else value;
-                if (source == .binding_use) try traversed.put(allocator, source.binding_use, {});
+                if (source == .binding_use) try traversed.put(allocator, .{ .binding = source.binding_use, .receiver = demand.receiver }, {});
             }
 
             // The typed buffer is an extra symbolic parameter. The native
@@ -805,18 +809,15 @@ pub const FunctionEffects = struct {
                 const input_transport = value_shape.transport(graph, ty);
                 const owner = input_transport.movesOwner();
                 const shape = value_shape.describe(graph, ty);
-                if (traversed.contains(binding) and (shape == .reference or shape == .virtual)) {
+                const needs_receiver = traversed.contains(.{ .binding = binding, .receiver = true });
+                if ((needs_receiver or traversed.contains(.{ .binding = binding })) and (shape == .reference or shape == .virtual)) {
                     const target = if (shape == .reference) shape.reference.child else ty;
                     const child = value_shape.describe(graph, target);
                     const depth: usize = @intFromBool(shape == .reference);
-                    if (child == .virtual) {
-                        if (uniqueDescriptor(graph, target)) |descriptor| {
-                            const receiver = graph.node(descriptor.value).ty orelse return error.UnsupportedVirtual;
-                            const pointer = value_shape.describe(graph, receiver);
-                            if (pointer != .reference) return error.UnsupportedVirtual;
-                            if (value_shape.describe(graph, pointer.reference.child) == .record)
-                                try appendValuePorts(graph, allocator, paths.allocator(), binding, pointer.reference.child, &next_region, &ports, &boundary, .{ .through = depth + 1 });
-                        }
+                    if (child == .virtual and needs_receiver) {
+                        const receiver = receiverLayout(graph, target) orelse return error.UnsupportedVirtual;
+                        if (value_shape.describe(graph, receiver) == .record)
+                            try appendValuePorts(graph, allocator, paths.allocator(), binding, receiver, &next_region, &ports, &boundary, .{ .through = depth + 1 });
                     }
                     if (child == .record or child == .virtual)
                         try appendValuePorts(graph, allocator, paths.allocator(), binding, target, &next_region, &ports, &boundary, .{ .through = depth });
@@ -6328,7 +6329,15 @@ pub const FunctionEffects = struct {
             }
         }
 
-        fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, traversed: *std.AutoArrayHashMapUnmanaged(Graph.GlobalBindingId, void)) !void {
+        // A handle exposes an observation. Only a further dereference
+        // exposes its receiver's private layout. Propagate both demands
+        // independently through local copies and ordinary call boundaries.
+        const Traversals = std.AutoArrayHashMapUnmanaged(struct {
+            binding: Graph.GlobalBindingId,
+            receiver: bool = false,
+        }, void);
+
+        fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, traversed: *Traversals) !void {
             if (target) |id| {
                 const function = graph.function(id);
                 if (function.safety_primitive != .relocate and !function.safety_primitive.isExecutionLoan() and (!function.safety_primitive.checksBody() or function.body == null)) return;
@@ -6337,23 +6346,33 @@ pub const FunctionEffects = struct {
             if (packet != .struct_value_literal) return;
             const fields = packet.struct_value_literal.fields;
             const arguments = graph.value_fields.items[fields.start..][0..fields.len];
-            for (arguments) |argument| {
-                const node = graph.node(argument.value).content;
-                if (node != .binding_use) continue;
-                const shape = value_shape.describe(graph, graph.binding(node.binding_use).ty);
-                if (shape == .virtual) {
-                    const id = target orelse {
-                        try traversed.put(allocator, node.binding_use, {});
-                        continue;
-                    };
-                    const callee = try self.discoverFlow(id) orelse continue;
-                    for (callee.inputs) |port| {
-                        if (port.property.kind != .generation or !std.mem.eql(u8, graph.text(graph.binding(port.binding).name), graph.text(argument.name))) continue;
-                        try traversed.put(allocator, node.binding_use, {});
-                        break;
-                    }
-                } else if (shape == .reference and (value_shape.containsObservation(graph, shape.reference.child) or value_shape.containsCustody(graph, shape.reference.child)))
-                    try traversed.put(allocator, node.binding_use, {});
+            for (arguments, 0..) |argument, ordinal| {
+                const node = graph.node(argument.value);
+                const source = if (node.content == .address_of) graph.node(node.content.address_of).content else node.content;
+                if (source != .binding_use) continue;
+                const shape = value_shape.describe(graph, node.ty orelse continue);
+                const indirect = shape == .reference;
+                if (indirect and node.content == .binding_use and
+                    (value_shape.containsObservation(graph, shape.reference.child) or value_shape.containsCustody(graph, shape.reference.child)))
+                    try traversed.put(allocator, .{ .binding = source.binding_use }, {});
+                const value = if (indirect) value_shape.describe(graph, shape.reference.child) else shape;
+                if (value != .virtual) continue;
+                const id = target orelse {
+                    try traversed.put(allocator, .{ .binding = source.binding_use }, {});
+                    continue;
+                };
+                const callee = try self.discoverFlow(id) orelse continue;
+                const bindings = graph.function(id).input_bindings;
+                if (ordinal >= bindings.len) return error.InvalidInterface;
+                const formal = graph.binding_refs.items[bindings.start + ordinal];
+                const depth: usize = @intFromBool(indirect);
+                for (callee.inputs) |port| {
+                    if (port.binding != formal) continue;
+                    const receiver = port.projections.len > depth and port.projections[depth] == .dereference;
+                    if (!receiver and port.property.kind != .generation) continue;
+                    try traversed.put(allocator, .{ .binding = source.binding_use, .receiver = receiver }, {});
+                    if (receiver) break;
+                }
             }
         }
 
@@ -6441,55 +6460,61 @@ pub const FunctionEffects = struct {
             return if (dispatch) |known| known.callee else null;
         }
 
-        // A unique implementation fixes code and receiver layout only.
-        // Never import the creating expression as the current receiver.
-        fn uniqueDescriptor(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) ?Graph.Virtualize {
+        // A layout determines which paths can be represented. It says
+        // nothing about the identity or lifetime of a particular receiver.
+        fn receiverLayout(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId) ?Graph.GlobalTypeId {
             const shape = value_shape.describe(graph, ty);
             if (shape != .virtual) return null;
             const contract = evidence.contractDefinition(graph, shape.virtual) orelse return null;
-            var selected: ?Graph.Virtualize = null;
+            const types = @import("../global/types.zig");
+            var layout: ?Graph.GlobalTypeId = null;
             for (graph.virtualizes.items) |candidate| {
                 if (candidate.contract_decl != contract) continue;
-                const types = @import("../global/types.zig");
-                if (!types.equal(graph, candidate.virtual_type, ty)) return null;
+                if (!types.identityEqual(graph, candidate.virtual_type, ty)) return null;
+                if (layout) |prior| {
+                    if (!types.identityEqual(graph, prior, candidate.concrete_type)) return null;
+                } else layout = candidate.concrete_type;
+            }
+            return layout;
+        }
+
+        // Open contracts may need an implementation proof. Only the
+        // selected operation matters. Check its receiver and permission
+        // for every construction, then bind it to the evaluated handle.
+        fn selectDispatch(graph: *const Graph.GlobalSemanticGraph, call: Graph.VirtualCall) !?Dispatch {
+            const types = @import("../global/types.zig");
+            const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
+            const pointer = value_shape.describe(graph, graph.node(call.handle).ty orelse return error.UnsupportedVirtual);
+            if (pointer != .reference) return error.UnsupportedVirtual;
+            var selected: ?Dispatch = null;
+            for (graph.virtualizes.items) |candidate| {
+                if (candidate.contract_decl != operation.contract) continue;
+                if (!types.identityEqual(graph, candidate.virtual_type, pointer.reference.child)) return null;
+                if (operation.index >= candidate.methods.len or operation.index >= candidate.safety_methods.len) return error.InvalidInterface;
+                const registry = graph.virtual_registry_refs.items[candidate.safety_methods.start + operation.index];
+                const method = graph.virtual_registries.items[@intFromEnum(registry)];
+                if (method.receiver_input_index != call.self_input_index) return error.UnsupportedVirtual;
+                const callee = graph.function_refs.items[candidate.methods.start + operation.index];
                 if (selected) |prior| {
-                    if (prior.domains.len != candidate.domains.len) return null;
+                    if (prior.callee != callee or prior.domains.len != candidate.domains.len) return null;
                     for (prior.domains, candidate.domains) |lhs, rhs| {
                         if (lhs.domain_index != rhs.domain_index or lhs.paths.len != rhs.paths.len) return null;
                         for (lhs.paths, rhs.paths) |a, b| {
                             if (a.nested_domain != b.nested_domain or !std.mem.eql(u32, a.fields, b.fields)) return null;
                         }
                     }
-                    if (prior.concrete_type != candidate.concrete_type or !std.mem.eql(Graph.GlobalFunctionId, graph.function_refs.items[prior.methods.start..][0..prior.methods.len], graph.function_refs.items[candidate.methods.start..][0..candidate.methods.len])) return null;
                 }
-                selected = candidate;
+                const concrete = graph.function(callee);
+                if (call.self_input_index >= concrete.input.len or concrete.safety_primitive != .none) return error.UnsupportedVirtual;
+                const receiver = graph.semanticType(graph.fields.items[concrete.input.start + call.self_input_index].ty);
+                const captured = graph.semanticType(graph.node(candidate.value).ty orelse return error.UnsupportedVirtual);
+                if (receiver != .pointer or captured != .pointer or
+                    !types.identityEqual(graph, receiver.pointer.child, candidate.concrete_type) or
+                    (receiver.pointer.mutability == .read_write and captured.pointer.mutability != .read_write))
+                    return error.UnsupportedVirtual;
+                selected = .{ .callee = callee, .domains = candidate.domains };
             }
             return selected;
-        }
-
-        // Specialize only when the program fixes one implementation for
-        // this handle type. Equal observations never prove equal methods.
-        fn selectDispatch(graph: *const Graph.GlobalSemanticGraph, call: Graph.VirtualCall) !?Dispatch {
-            const ty = graph.node(call.handle).ty orelse return error.UnsupportedVirtual;
-            const pointer = value_shape.describe(graph, ty);
-            if (pointer != .reference) return error.UnsupportedVirtual;
-            const descriptor = uniqueDescriptor(graph, pointer.reference.child) orelse return null;
-            if (call.method_index >= descriptor.methods.len or call.method_index >= descriptor.safety_methods.len)
-                return error.InvalidInterface;
-            const registry = graph.virtual_registry_refs.items[descriptor.safety_methods.start + call.method_index];
-            const method = graph.virtual_registries.items[@intFromEnum(registry)];
-            if (method.receiver_input_index != call.self_input_index) return error.UnsupportedVirtual;
-            const callee = graph.function_refs.items[descriptor.methods.start + call.method_index];
-            const concrete = graph.function(callee);
-            if (call.self_input_index >= concrete.input.len or concrete.safety_primitive != .none) return error.UnsupportedVirtual;
-            const receiver_ty = graph.fields.items[concrete.input.start + call.self_input_index].ty;
-            const receiver = graph.semanticType(receiver_ty);
-            const captured_ty = graph.node(descriptor.value).ty orelse return error.UnsupportedVirtual;
-            const captured = graph.semanticType(captured_ty);
-            if (receiver != .pointer or captured != .pointer or
-                (receiver.pointer.mutability == .read_write and captured.pointer.mutability != .read_write))
-                return error.UnsupportedVirtual;
-            return .{ .callee = callee, .domains = descriptor.domains };
         }
 
         fn resolveCall(self: *Publisher, site: Site, boundary: []const Port, snapshots: *Snapshots) !?ResolvedCall {
@@ -6558,8 +6583,8 @@ pub const FunctionEffects = struct {
             var ty = graph.binding(port.binding).ty;
             for (port.projections) |step| {
                 if (step == .dereference and value_shape.describe(graph, ty) == .virtual) {
-                    const descriptor = uniqueDescriptor(graph, ty) orelse return error.UnsupportedVirtual;
-                    ty = graph.node(descriptor.value).ty orelse return error.UnsupportedProjection;
+                    ty = receiverLayout(graph, ty) orelse return error.UnsupportedVirtual;
+                    continue;
                 }
                 ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedProjection;
             }

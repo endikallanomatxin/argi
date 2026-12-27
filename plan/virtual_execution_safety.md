@@ -78,6 +78,23 @@ transfer of execution authority or a release operation. An ownership
 clause alone gives no such evidence. Check exact forwarding separately
 because the identity of the input must survive.
 
+### When an implementation proof is still needed
+
+Demand for a handle and for its receiver's contents are distinct.
+Propagate the latter through a wrapper only for a formal path that
+crosses the handle. A closed method can read its receiver under its
+contract without importing the private layout into each caller.
+
+For an open method, selection checks the method, its receiver type,
+permission and mapped domains at every applicable construction. Use
+semantic type identity, since two handles can have different graph
+indices for the same type. This evidence can identify code and paths.
+Only the evaluated handle supplies the actual storage and generation.
+Check that expiring a stored reference in one instance still prevents
+its use with another instance live. Keep the proof of shared code
+separate from the stronger case of different implementations satisfying
+one interface.
+
 ## Checking a result role
 
 The [adopted rule](resource_authority.md#adopted-interface-rules) adds
