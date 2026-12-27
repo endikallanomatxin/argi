@@ -619,6 +619,15 @@ resolved change the query scans the frame ports and visits each reachable
 support term at most once. Multiple affected places can repeat that
 work. This bound does not cover the number of flow alternatives.
 
+After the last incoming edge of an acyclic block, reduce its frontier
+and record whether it contains one determinate path. Drop its index
+at that point. The scheduler visits the alternatives in reverse order
+and transfers each graph to the visitor as it pops the path. Consuming
+the other paths cannot make the final path eligible for linear fusion.
+Residual cyclic blocks keep their graphs and indexes for subsumption
+until the fixed point. This changes peak residency without changing
+the number of alternatives explored.
+
 #### Work at the boundary
 
 The [owner oracle](../src/4_semantics/safety/owner_transfer_test.zig)
@@ -659,6 +668,25 @@ queue pops in both runs. The remaining priority is to bound intermediate
 populations while preserving a selected member's captures and the
 obligations of the remainder. Keep the exact routing oracle until the
 [closure gate](safety_consolidation.md#owner-populations-across-calls) holds.
+
+**Residency across a cut.** In a separate Debug comparison, put seven
+owners with distinct counters, extract them in order, and pass each by
+value to a helper that moves and destroys it. Mark empty after the last
+destruction. Vary only whether all seven results survive until the last
+extraction. Use the same CLI flags and heap setup as the
+[row measurements](safety_consolidation.md#owner-populations-across-calls).
+Each cell gives GlobalSafety seconds and peak CLI RSS in MiB, without
+instrumentation. The final column spans two runs.
+
+| Cleanup order | `99c17f26a` | Lifetime checks on the active path | Release paths as consumed |
+|---|---:|---:|---:|
+| At each extraction | 1.86 / 128 | 1.86 / 129 | 1.83–1.84 / 123–125 |
+| After all extractions | 13.68 / 338 | 14.00 / 397 | 13.53–13.59 / 195–218 |
+
+These are local observations. Releasing a completed alternative before
+building the next successor reduces simultaneous residency. The time
+gap remains substantial even though both helpers expose one root
+alternative at the program entry.
 
 ### Linear transport
 

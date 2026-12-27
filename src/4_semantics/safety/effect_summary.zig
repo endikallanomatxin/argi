@@ -5696,6 +5696,7 @@ pub const EffectSummary = struct {
         const Header = struct {
             effects: Closure = .{},
             index: EffectIndex = .empty,
+            singleton: bool = false,
         };
         const headers = try allocator.alloc(Header, edges.len);
         @memset(headers, .{});
@@ -5743,6 +5744,11 @@ pub const EffectSummary = struct {
                         } else false;
                         try LocalChoice.prepare(allocator, effects, visible, &demand, edges[block], flush);
                     }
+                    // This is the complete acyclic frontier. Remember its
+                    // shape before consuming individual alternatives.
+                    headers[block].singleton = !effects.hasAlternatives();
+                    headers[block].index.deinit(allocator);
+                    headers[block].index = .empty;
                     for (effects.effects.items, 0..) |_, alternative|
                         try work.append(allocator, .{ .block = block, .alternative = alternative });
                     continue;
@@ -5758,18 +5764,15 @@ pub const EffectSummary = struct {
                 }
                 break :schedule null;
             } orelse break;
-            const paths = headers[visit.block].effects.effects.items;
-            const unique = !solving_cycles and paths.len == 1 and !paths[0].has_choices;
-            var prefix = paths[visit.alternative].share();
+            const header = &headers[visit.block];
+            const paths = &header.effects.effects;
+            // Only cyclic headers need earlier paths for subsumption.
+            // Acyclic alternatives leave in reverse order and can transfer
+            // ownership immediately, while successors are still being built.
+            if (!solving_cycles) std.debug.assert(visit.alternative + 1 == paths.items.len);
+            var prefix = if (solving_cycles) paths.items[visit.alternative].share() else paths.pop().?;
             defer prefix.deinit(allocator);
-            // The acyclic scheduler pops alternatives in reverse order.
-            // No later incoming edge can enter a completed header.
-            if (!solving_cycles and visit.alternative == 0) {
-                const done = &headers[visit.block];
-                done.effects.deinit(allocator);
-                done.index.deinit(allocator);
-                done.* = .{};
-            }
+            if (paths.items.len == 0) paths.clearAndFree(allocator);
             if (visit.block == exit) {
                 try result.appendDistinct(allocator, &results, prefix.share());
                 continue;
@@ -5779,7 +5782,7 @@ pub const EffectSummary = struct {
                 continue;
             }
             for (edges[visit.block]) |edge| {
-                const path = try edge.applyPath(allocator, &prefix, if (unique) linear else &.{}) orelse continue;
+                const path = try edge.applyPath(allocator, &prefix, if (header.singleton) linear else &.{}) orelse continue;
                 var next = path.effect;
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
