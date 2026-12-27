@@ -6,8 +6,10 @@ The [authority rules](resource_authority.md#execution-and-publication)
 and the [release gates](0.5.md#architecture-gates) are shared with
 sequential code. This note specifies what those rules must allow a library
 to express, where the [current API](../description/173_concurrency.md)
-falls short and which costs to check. The pool, progress contract, guard
-and group designs below are targets for review, not implemented APIs.
+falls short and which costs to check. The [progress and retry rules](resource_authority.md#adopted-interface-rules)
+are settled. The provider representation, pool, guard and group designs
+are implementation proposals. The distinction matters when comparing
+the design with the installed library.
 
 The [integration record](safety_consolidation.md#submission-and-recovery)
 covers borrowed submission and recovery. The [pair of owners](resource_authority.md#one-challenge-across-all-boundaries)
@@ -122,9 +124,10 @@ A pool with its own wait queue cannot return an arbitrary job ID and
 expect this await path to work. A request also borrows the prepared
 packet. Storing that pointer in a queue past submission is unsound.
 
-The design target for application code is still `async#(F)(.args = ...)`
-under an assumed executor, `await` and ordinary cleanup. Evaluate defaults
-and assumed arguments once at the submitting site. Retain the explicit
+The application chooses `async#(F)(.args = ...)` or
+`concurrent#(F)(.args = ...)` under an assumed executor. Both use `await`
+and ordinary cleanup. Evaluate defaults and assumed arguments once at
+the submitting site. Retain the explicit
 `~` for a moved value. Expose no scheduler-specific Future type, manual
 proof of completion or extra FFI input to ordinary users. Keep file,
 network, time and allocation capabilities separate. An executor cannot
@@ -138,7 +141,7 @@ them.
 
 | Holder | Responsibility | End condition |
 | --- | --- | --- |
-| Typed adapter generated for `F` | Prepare and dispose the input on refusal. Provide validated ingress and result installation. Own the reservation for the typed output and its cleanup after publication | Transfer the reservation to the future, or resolve it before returning the submission error |
+| Typed adapter generated for `F` | Prepare the input. Return it or dispose of it on refusal. Provide validated ingress and result installation. Own the reservation for the typed output and its cleanup after publication | Transfer the reservation to the future, or resolve it before returning the submission error |
 | Scheduler | Accept the sealed request once or refuse. Retain a stable invocation with a single right to run. Arrange execution, visibility and reclamation | No worker, queue entry or notifier can still act on released storage |
 | Receipt owner | Keep the exact completion operation, its context, lifetime and access requirements and the matching obligation | Authenticate publication once, then release the scheduler resources under the actual disposition rule |
 
@@ -214,9 +217,9 @@ simply adding a thread-pool builtin would not demonstrate independence.
 
 | Observation | What remains to do |
 | --- | --- |
-| Refused before commit | Release reservations. Dispose the prepared input exactly once. A move at the API boundary remains a move |
+| Refused before commit | Release reservations. Return the prepared input in a certified refusal for retry, or dispose of it exactly once. A move at the API boundary remains a move |
 | Accepted, receipt returned | Move the completion duty and result reservation together. Keep the actual grants suspended |
-| Accepted, provider reports failure | A provider promising completion on error must first synchronize. Dispose a published result at the typed boundary. Worker writes may be visible even on error |
+| Accepted, provider reports failure | Keep the handle if work can still run. A provider promising completion on error must first synchronize. Dispose a published result at the typed boundary. Worker writes may be visible even on error |
 | Wait failed without publication | Keep the waitable owner, storage and restrictions. Explicit await can report failure. Current dropping cleanup aborts if it cannot complete |
 | Wait succeeded, extraction failed | Preserve publication and the actual output state. Do not run the worker again, reissue a loan or lose an unclaimed owner |
 | Worker returned an ordinary error | Transport that value with its own dependencies and cleanup. The scheduler operation itself may have succeeded |
@@ -232,20 +235,75 @@ the distinction. In particular **do not implement a sequential retry on
 generic submission failure**. A worker that already incremented a counter
 would run twice. Retrying a moved argument also requires its actual return.
 
+### What the typed adapter must see
+
+Allow refusal only before the scheduler accepts. Put
+the requested progress mode on the sealed offer. Make it observable to
+the provider and preserve it on forwarding. The accepting operation must
+support that mode. A provider with only the inline adapter must decline
+an independent request. A raw provider attests to its scheduling guarantees
+at the adapter boundary. The checker verifies use of that adapter and
+conservation of the offer. It cannot certify the scheduler's behavior.
+
+Use the following internal outcomes. These are logical distinctions.
+An implementation can use existing tags and reservations where they
+communicate the same distinctions.
+
+| Provider returns | What must follow in the typed adapter |
+| --- | --- |
+| Declined before acceptance | Consume the right to start. Confirm that no copy can run or retain the packet. End provisional restrictions. The original prepared owner is still present |
+| Accepted with a completion owner | The worker acquired any moved input at acceptance. Install the matching owner in the future, including any result reservation. It may already be ready |
+| Failure after authenticated completion | Sender cleanup of a moved input remains disabled. Account for worker changes and dispose of the output under its actual cleanup contract. Return a non-retryable error |
+
+Keep the typed packet at the submitting site until the synchronous
+handoff finishes. An erased provider need only return evidence about
+that offer. It need not reconstruct an arbitrary value of the input
+type. While the offer is out, even a reentrant callback must be unable
+to use or clean up the reserved packet. Recording acceptance on return
+reports a transfer that has already happened.
+
+On the first arm alone, a retryable API can move the still-owned
+packet into a distinct refusal result. The ordinary consuming API can
+run its cleanup instead. A refusal with no returned input confers no
+retry right. The party retrying rechecks current authority and uses
+the returned packet once, without reevaluating defaults or replaying
+earlier effects of the submitter or provider. Refusal proves that this
+worker did not run. It does not roll back queue statistics or other
+synchronous effects.
+
+**Reserve the return path before accepting.** Suppose a child needs a
+message that its parent will send after `concurrent` returns. The pool
+accepts, then fails to allocate a future. Waiting for the child to
+finish in order to report a clean submission error blocks both parties.
+Prepare a stable completion context and the means to return it first.
+After acceptance, installing the handle must be infallible. A scheduling
+fault with outstanding work travels with that owner. An error without a
+handle requires actual settlement and cannot rely on waiting for the
+submitting continuation. If the task already finished, the third arm
+is valid. Apply this constraint to every forwarding wrapper too.
+
+In the current [owned adapter](../core/tasks/future.rg) the success tag,
+`_task_output_accepted` and the bound output slot carry different parts
+of this information. Replace separate recovery in Safety when these
+outcomes follow from the checked provider contract. Keep a runtime
+discriminator wherever generated code must decide which destructor to
+run. A static receipt cannot select a runtime branch. A status bit
+cannot manufacture a matching static receipt.
+
 ### Progress and reentry
 
-Keep ordinary `async` eligible for inline execution. Recommend a distinct
-fallible request for work that needs independent progress, following
-the distinction in the local Zig reference (`references/zig/lib/std/Io.zig`,
-`async` and `concurrent`). A consumer blocked until the submitter sends
-the first message cannot run inline before submit returns. A single
-worker that queues a child and blocks on its join can deadlock too.
-For the stronger request the provider must supply independent progress
+Keep `async` eligible for inline execution. Use `concurrent` for work
+that needs independent progress. These are library entry points following
+the distinction in the local Zig reference (`references/zig/lib/std/Io.zig`).
+They need no new syntax or second set of worker rules. A consumer blocked
+until the submitter sends the first message cannot run inline before
+submit returns. A single worker that queues a child and blocks on its
+join can deadlock too. For `concurrent` the provider must supply independent progress
 under its documented blocking and scheduling assumptions or refuse
 before commitment. Do not infer this from `isolated()`, the number of
 threads or a permission proof. No general deadlock guarantee follows.
 
-For the stronger request, submission must be able to return an accepted
+Submission in this mode must be able to return an accepted
 handle without waiting for any action that only the submitting continuation
 can perform. Once accepted, runnable work must have a way to advance even
 if the submitter parks without calling `await`. State the scope of that
@@ -418,9 +476,7 @@ interface. Green threads would additionally require suspended-stack lifetimes,
 cleanup, context switching, migration constraints and adapters for blocking FFI.
 Do not promise transparent suspension for arbitrary foreign calls or introduce
 async function annotations merely to settle the runtime representation early.
-Distinguish optional independent execution, which may run inline, from work that
-requires concurrency to make progress. An executor must reject the latter when it
-cannot provide the required progress guarantee.
+Any future scheduler must implement the same [progress contract](#progress-and-reentry).
 
 Atomic access, publication and permission to use ordinary data are separate.
 Future memory-order APIs and audited shared-storage protocols must preserve that

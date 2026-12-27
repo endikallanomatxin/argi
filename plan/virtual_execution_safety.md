@@ -57,6 +57,59 @@ construction and import paths. Then remove the dependence on the set of
 candidates in the calling unit. Neither a unique descriptor nor proof
 about one receiver can authorize a different receiver's hidden references.
 
+## Checking a result role
+
+The [adopted rule](resource_authority.md#adopted-interface-rules) adds
+a guarantee on a particular result under a particular outcome. Start
+with storage and its release operation. Reuse an existing explicit
+carrier whenever its type and contract already express the guarantee.
+Avoid a general predicate language.
+
+Consider [Allocator](../core/memory/heap_allocation/Allocator.rg). The
+following is a proof obligation, independent of the source spelling.
+
+| Contract component | On success | On allocation failure |
+| --- | --- | --- |
+| Value | An owner in the active result payload | No owner in that payload |
+| Storage role | The owner controls a range under the declared grant, lifetime and permitted parent coverage | No range exported here |
+| Release role | The actual disposition is bound to this owner and range with its own operation bound and captures | Account for any provisional acquisition in the implementation |
+| Accesses and effects | Include preparation, provider calls and cleanup | Check the same prefix obligations up to failure. A false success tag alone cannot prove rollback |
+
+Use the following implementation strategy.
+
+1. Resolve the outcome and result path against the completed contract
+   types. Allocate a formal role for the resource and connect its
+   lifetime, possible coverage and release operation. Never require
+   private fields in the client or name a particular allocator.
+2. At implementation checking, bind that role to the actual output
+   after result construction and exit cleanup. For every applicable
+   returning edge prove the complete relation under the **same guard**.
+   Proving that some range is valid on one path and some release method
+   exists on another is insufficient. Verify against all legal inputs
+   and frames. An implementation without a successful return creates
+   no concrete witness. A client still reasons from the declared bound.
+3. At dispatch, introduce an unknown satisfying the proved interface.
+   Bind caller-relative captures and parent restrictions. Keep identity
+   with the returned value. Projection or forwarding preserves it only
+   along verified paths. This role describes access through operations
+   on the owner. It grants no source-level access to its private fields.
+4. On replacement through any alias, update the affected guarantee.
+   Transport it on an exact move, reprove it for a new value or lose it.
+   A capability required by the declared type must be restored before
+   observation through that interface. Disposing consumes the current
+   owner's duty under its actual operation constraints.
+
+**Two different extents matter.** Keeping the new payload outside an
+old payload is insufficient if releasing the old reservation overwrites
+the new one. Include metadata, release footprints and effects on parent
+storage when establishing coexistence. A child of an arena may need only
+logical retirement. Its backing stays dependent on the parent. A range
+guarantee implies neither a fresh heap acquisition nor arbitrary access
+to the rest of the parent. Keep the explicit geometry and `preserve`
+checks in the library until the stronger contract and the implementation
+jointly cover every conflicting extent. Preserve any runtime validation
+still required for physical bounds.
+
 ## Carrying a stronger guarantee without splitting every type
 
 Consider [String](../core/strings/string.rg). One constructor takes
@@ -69,9 +122,9 @@ access bound does not establish those properties for that erased method.
 Special constructors for each transferable allocator would multiply
 across every collection and wrapper.
 
-The design target is a **verified guarantee on the particular operation**
-carried by a value. Keep the common data representation. This is a
-proposed extension where the existing contract cannot state the relation.
+Require a **verified guarantee on the particular operation** carried by
+a value. Keep the common data representation. Extending the contract to
+express that guarantee leaves the current unqualified method weak.
 
 1. At construction, allow a provider to opt into a stronger public bound
    on a method, using the existing access, isolation and capture rules.
@@ -97,10 +150,9 @@ proposed extension where the existing contract cannot state the relation.
    A caller with only the base contract cannot upgrade it by assertion.
    It may keep the owner local and lend a bounded payload instead.
 
-First try expressing this as ordinary contract evidence attached to a
-known result role. If that cannot survive a private result layout, require
-an explicit refined capability selected before erasure. Do not silently
-change the [existing dispatch rule](../description/134_virtual_types.md#access-bounds).
+Attach the operation bound to the result role above. If the operation
+is selected separately, require the refined capability before erasure.
+Preserve the [existing dispatch rule](../description/134_virtual_types.md#access-bounds).
 The two-pointer handle need not grow for facts proved at construction.
 If selection really depends on a runtime property, the library must
 expose a checked result distinguishing success and failure or decline

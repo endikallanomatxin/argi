@@ -915,21 +915,37 @@ hold. It cannot reuse the implementer's private proof for an unrelated
 selection. A promise of initialization cannot revive a region, authorize
 access, duplicate a receipt or cancel known destruction obligations.
 
-An opaque selection has an identity separate from its backing and
-anchor. Both halves of the observation share one name. Copies keep it,
-including copies through record fields. Composition renames the selection
-with the other fresh identities. A transfer checks both lifetimes and
-the backing authority before consuming that name in reaching observation
-outputs. Prior obligations keep their original operands. Two selections
-can share both dependencies without being copies. Their names prove
-neither physical separation nor independent ownership.
+### Guards and single-use rights
 
-Selection, borrowing and restriction read the same two operands in
-`observe`. Load the target and bound before installing either result.
-An argument with a known place still carries its caller's snapshot.
-Providing it directly or through a saved value must publish equivalent
-effects. No intermediate slot is needed to recover an address, and an
-overlapping destination cannot overwrite the other operand mid-operation.
+The [adopted interfaces](resource_authority.md#adopted-interface-rules)
+repeatedly require the same distinction. A freely copied tag describes
+an outcome of a particular evaluation. A right obtained on that outcome
+can already have been spent. Keep the guard and the reaching definition
+of the carrier as separate operands in the reduced graph.
+
+| Saved fact | Current fact the operation still needs |
+| --- | --- |
+| A position was in bounds when selected | Its original backing and restrictions still hold. Bind a new vacancy or member decision on this domain version |
+| A traversal reported exhaustion | The domain is still empty. A later insertion has a new post-state |
+| A factory returned an owner under a particular grant | This value still carries that grant and the cleanup operation still has authority |
+| A provider refused submission | The matching input was returned and is still available for the next move |
+| A wait published a result | The result has not already been delivered or discarded |
+
+For example, take a member and refill the same slot. A copied
+`MaybeUninit` can designate it again while its backing and bounds
+still hold. A saved observation of the previous occupant remains stale.
+Spending the old opening through one copy must also prevent spending
+it through any other. Another selection can reach the same place
+without producing the same term. Check the current domain and possible
+overlap. A new term proves no separation.
+
+At a call, rename locally produced identities once, substitute actual
+inputs and keep each relevant guard shared by its projections. At a join,
+an unchanged historical tag cannot restore the entry version of an
+overwritten carrier. At a back edge preserve the relation if it can
+be named in the finite interface. Otherwise allow only uses proved on
+every represented path. No scan to find and clear copied handles is
+necessary once all users check the reaching state.
 
 **Audit the invariant's writers.** A method that changes a private length
 or capacity can invalidate a trusted read elsewhere. Include every writer,

@@ -26,15 +26,18 @@ the additional acceptance transition below.
 ## Native input handoff
 
 The current task adapter copies its input bytes before attempting to start the
-worker. For an owning input, treat this copy as provisional until submission
-succeeds. A failed start discards the provisional bytes and the submitting
-scope cleans up its original value. An accepted start authorizes exactly one
-worker to consume the copy. The submitting scope then retires its original
-cleanup obligation without invoking it. Inline submission follows the same
+worker. For an owning input, treat this copy as provisional until acceptance.
+Certified refusal discards any provisional bytes. The submitting scope
+must either destroy the prepared owner or return it explicitly for retry.
+Acceptance authorizes exactly one worker to consume the copy and ends
+the submitting scope's cleanup responsibility for the moved input.
+Inline submission follows the same
 ownership rule, including when the worker has already completed on return.
 
-The acceptance proof must originate at the authenticated native submission.
-Carry it through TaskRequest and executor results so a provider cannot
+The acceptance proof must originate at the authenticated handoff, currently
+the native adapter. Use the [same outcomes](concurrency.md#what-the-typed-adapter-must-see)
+for an independent provider. Carry the proof through `TaskRequest` and
+executor results so a provider cannot
 manufacture acceptance, submit a request twice, or disguise acceptance as a
 failure that would reactivate sender cleanup. The receipt retains execution
 loans until completion. Its lifetime and the actual result's transfer evidence
@@ -46,7 +49,8 @@ request inline, close its receipt and then report failure. The
 [execution rule](resource_authority.md#execution-and-publication) requires
 the disposition of an accepted result in that case. No pending execution
 remains, but the submitting scope cannot clean the input a second time.
-Keep that path separate from refusal before start.
+Keep that path separate from refusal before acceptance. No error code
+alone permits retry.
 
 The worker's cleanup can end structural subobjects of its owned input.
 Following a stored reference crosses the boundary of that backing and

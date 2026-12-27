@@ -9,7 +9,8 @@ workloads. Only version plans schedule work. Language rules live in
 
 | Question | Working document |
 | --- | --- |
-| Which safety architecture did we choose? | [Safety architecture and decisions](resource_authority.md) |
+| What does safety require? | [Architecture](resource_authority.md), [adopted interface rules](resource_authority.md#adopted-interface-rules) |
+| How should the compiler implement it? | [From operand to checked effect](compiler.md#implementing-a-transition), [publication](compiler.md#publication-and-invalidation) |
 | What must a programmer say explicitly? | [Responsibilities](0.5.md#what-an-argi-programmer-should-have-to-say), [manual obligations](resource_authority.md#when-to-ask-the-programmer) |
 | Where could it fail as a whole? | [Architecture gates](0.5.md#architecture-gates), [compiler costs](compiler.md#performance-validation), [executor independence](concurrency.md#executor-independence) |
 | What does the current compiler demonstrate? | [Integration and acceptance](safety_consolidation.md#cross-boundary-evidence) |
