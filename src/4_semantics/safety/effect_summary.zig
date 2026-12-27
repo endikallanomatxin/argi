@@ -287,7 +287,8 @@ pub const EffectSummary = struct {
         const Link = struct { previous: Edge = .none, next: Edge = .none };
         const Uses = struct {
             first: Edge = .none,
-            roots: u32 = 0,
+            // Pinned at publication, then remapped in topological order.
+            root: Id = .no,
             predicates: u32 = 0,
             pending_binding: bool = false,
             unresolved: bool = false,
@@ -296,7 +297,7 @@ pub const EffectSummary = struct {
             operands: [2]Link = @splat(.{}),
 
             fn empty(self: Uses) bool {
-                return self.first == .none and self.roots == 0;
+                return self.first == .none and self.root == .no;
             }
         };
 
@@ -332,15 +333,17 @@ pub const EffectSummary = struct {
         // Import a frozen predecessor once, including its ordered facts.
         // Subsequent instructions and calls advance roots in this DAG.
         fn openPrefix(self: *Builder, allocator: std.mem.Allocator, prefix: *const EffectSummary) !void {
+            std.debug.assert(self.effect.nodes.items.len == 2);
             var imported = try self.importPrefix(allocator, prefix);
             defer imported.terms.deinit(allocator);
             if (!imported.passes or !prefix.has_normal_exit) return self.stop();
             self.effect.checks_only = prefix.checks_only;
             try self.effect.outputs.ensureTotalCapacityPrecise(allocator, prefix.outputs.items.len);
-            for (prefix.outputs.items) |root| {
-                const value = imported.terms.root(root);
-                self.addRoot(value);
-                self.effect.outputs.appendAssumeCapacity(value);
+            // This import has no substitution, projection or offset. Each
+            // source term occupies its original slot unless redirected.
+            self.effect.outputs.appendSliceAssumeCapacity(prefix.outputs.items);
+            if (imported.terms.redirects.count() != 0) {
+                for (self.effect.outputs.items) |*id| id.* = imported.terms.root(id.*);
             }
         }
 
@@ -349,7 +352,6 @@ pub const EffectSummary = struct {
         fn advance(self: *Builder) void {
             std.debug.assert(!self.streaming and self.effect.has_normal_exit);
             std.mem.swap(std.ArrayList(Id), &self.previous, &self.effect.outputs);
-            for (self.previous.items) |value| self.removeRoot(value);
             self.effect.outputs.clearRetainingCapacity();
             self.writes.clearRetainingCapacity();
             self.write_order = .initFill(.{});
@@ -431,20 +433,12 @@ pub const EffectSummary = struct {
             uses.dead_next = .no;
         }
 
-        fn addRoot(self: *Builder, id: Id) void {
+        fn pin(self: *Builder, id: Id) void {
             const index = @intFromEnum(id);
             if (index < 2 or index >= self.uses.items.len) return;
             const uses = &self.uses.items[index];
             if (uses.empty()) self.dequeueUnreferenced(id);
-            uses.roots += 1;
-        }
-
-        fn removeRoot(self: *Builder, id: Id) void {
-            const index = @intFromEnum(id);
-            if (index < 2 or index >= self.uses.items.len) return;
-            const uses = &self.uses.items[index];
-            uses.roots -= 1;
-            if (uses.empty()) self.enqueueUnreferenced(id);
+            uses.root = .yes;
         }
 
         fn link(self: *Builder, edge: Edge) *Link {
@@ -523,8 +517,6 @@ pub const EffectSummary = struct {
                 if (check.origin) |origin| check.origin = try binding.resolve(binding.context, allocator, origin);
             }
             try self.effect.checks.append(allocator, check);
-            self.addRoot(check.operand);
-            if (check.other) |other| self.addRoot(other);
         }
 
         fn followKnownDecision(self: *const Builder, term: Id) Id {
@@ -944,16 +936,7 @@ pub const EffectSummary = struct {
             else
                 term;
             try self.effect.outputs.append(allocator, output);
-            self.addRoot(output);
             if (port < self.effect.ports.len) try self.reduceBounds(allocator, port);
-        }
-
-        fn replaceOutput(self: *Builder, port: usize, value: Id) void {
-            const output = &self.effect.outputs.items[port];
-            if (output.* == value) return;
-            self.addRoot(value);
-            self.removeRoot(output.*);
-            output.* = value;
         }
 
         // A backing predicate is a conjunction of live bits. A temporal
@@ -967,7 +950,7 @@ pub const EffectSummary = struct {
             const property = self.effect.ports[port];
             if (property.kind == .backing_valid) {
                 const reduced = try self.reduceSupport(allocator, [1]Id{value});
-                self.replaceOutput(port, reduced[0]);
+                outputs[port] = reduced[0];
                 return;
             }
             const origin = property.kind == .reference_origin;
@@ -983,8 +966,8 @@ pub const EffectSummary = struct {
             const target = if (origin) port else other;
             const version = if (origin) other else port;
             const pair = try self.reduceSupport(allocator, [2]Id{ outputs[target], outputs[version] });
-            self.replaceOutput(target, pair[0]);
-            self.replaceOutput(version, pair[1]);
+            outputs[target] = pair[0];
+            outputs[version] = pair[1];
         }
 
         fn splitRestrictions(self: *const Builder, root: anytype) ?[2]@TypeOf(root) {
@@ -1790,10 +1773,7 @@ pub const EffectSummary = struct {
                 if (root.use.suspension() != null) {
                     const id = self.followKnownDecision(root.operand);
                     const value = self.effect.nodes.items[@intFromEnum(id)];
-                    if (value == .fresh_receipt or value == .absent_receipt) {
-                        self.removeRoot(root.operand);
-                        continue;
-                    }
+                    if (value == .fresh_receipt or value == .absent_receipt) continue;
                     // An input names obligations in the caller's frame.
                     // Expose the return even if this frame mentions none.
                     // A later check can still depend on it before divergence.
@@ -1814,8 +1794,6 @@ pub const EffectSummary = struct {
                 while (self.effect.checks.getLastOrNull()) |last| {
                     if (last.origin != null or last.use == .invalidate) break;
                     _ = self.effect.checks.pop();
-                    self.removeRoot(last.operand);
-                    if (last.other) |other| self.removeRoot(other);
                 }
             }
             const checks = self.effect.checks.items;
@@ -1829,15 +1807,10 @@ pub const EffectSummary = struct {
                 }
                 // A definite last failure with the same diagnostic as
                 // every earlier check makes those checks unobservable.
-                for (checks) |check| {
-                    self.removeRoot(check.operand);
-                    if (check.other) |other| self.removeRoot(other);
-                }
                 checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
                 self.effect.checks.shrinkAndFree(allocator, 1);
             }
-            try self.trimDeadSuffix(allocator);
-            if (self.unreferenced != .no) try self.compact(allocator);
+            try self.collect(allocator);
             if (self.effect.has_choices) {
                 // A missed demand is an internal error. Private sums may
                 // only be forwarded or dropped, never inspected as data.
@@ -1864,7 +1837,14 @@ pub const EffectSummary = struct {
             }
         }
 
-        fn trimDeadSuffix(self: *Builder, allocator: std.mem.Allocator) !void {
+        // Only final roots keep producers alive. Between cuts the same
+        // version may have many readers, but none can reclaim any term.
+        fn collect(self: *Builder, allocator: std.mem.Allocator) !void {
+            for (self.effect.outputs.items) |id| self.pin(id);
+            for (self.effect.checks.items) |check| {
+                self.pin(check.operand);
+                if (check.other) |other| self.pin(other);
+            }
             const original_len = self.effect.nodes.items.len;
             var live_len = original_len;
             // Nodes follow their producers. Removing an unused tail node
@@ -1875,6 +1855,7 @@ pub const EffectSummary = struct {
                 live_len -= 1;
                 self.detachDeadNode(live_len);
             }
+            if (self.unreferenced != .no) return self.compact(allocator);
             if (live_len != original_len) {
                 try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
                 self.uses.shrinkRetainingCapacity(live_len);
@@ -1883,7 +1864,7 @@ pub const EffectSummary = struct {
 
         fn packedId(self: *const Builder, id: Id) Id {
             if (@intFromEnum(id) < 2) return id;
-            return @enumFromInt(self.uses.items[@intFromEnum(id)].roots);
+            return self.uses.items[@intFromEnum(id)].root;
         }
 
         fn compact(self: *Builder, allocator: std.mem.Allocator) !void {
@@ -1893,8 +1874,7 @@ pub const EffectSummary = struct {
             while (self.unreferenced != .no)
                 self.detachDeadNode(@intFromEnum(self.unreferenced));
 
-            // Publication discards the mutable use index. Reuse its root
-            // counts for the forwarding map once liveness has been decided.
+            // Reuse the root marks for the forwarding map.
             var live_len: usize = 2;
             for (nodes[2..], 2..) |original, old| {
                 const uses = &self.uses.items[old];
@@ -1905,7 +1885,7 @@ pub const EffectSummary = struct {
                         node.operandPtr(@intCast(slot)).* = self.packedId(producer);
                 }
                 nodes[live_len] = node;
-                uses.roots = @intCast(live_len);
+                uses.root = @enumFromInt(live_len);
                 live_len += 1;
             }
             for (self.effect.checks.items) |*check| {
@@ -3198,7 +3178,7 @@ pub const EffectSummary = struct {
                     .missing = .no,
                 }, &selection_cache);
                 selection_cache.clearRetainingCapacity();
-                builder.replaceOutput(backing, validity);
+                outputs[backing] = validity;
                 try builder.reduceBounds(allocator, backing);
             }
         }
@@ -4900,7 +4880,9 @@ pub const EffectSummary = struct {
                             has_symbolic = true;
                             continue;
                         };
-                    const target = prefix.interface_owner.?.coordinates.?.get(property);
+                    // A fixed place may be the first access on this path.
+                    // It need not have loaded an observation to build the index.
+                    const target = (try prefix.portIndex(allocator, &builder.scratch_index)).get(property);
                     if (formal.kind == .reference_origin and property.kind == .generation) {
                         slot.* = symbolic_storage;
                         has_symbolic = true;
@@ -4958,6 +4940,7 @@ pub const EffectSummary = struct {
             };
             var plan = try callee.planBinding(allocator, prefix.ports, mapping, prefix, binding);
             defer plan.deinit(allocator);
+            const entry_checks = prefix.checks.items.len;
             const changed = !plan.unchanged and !(plan.positional and callee.identity);
             if (changed) {
                 try callee.extendTerms(allocator, builder, if (plan.positional) null else mapping, null, null, plan.live, if (plan.positional) null else binding);
@@ -4968,6 +4951,7 @@ pub const EffectSummary = struct {
             // so that no node slice can dangle when the arrays grow.
             if (call.frame) |frame| {
                 var before = bound.*;
+                before.checks.items = before.checks.items[0..entry_checks];
                 if (changed) before.outputs = builder.previous;
                 try frame.checkReturn(allocator, callee, &before, bound, mapping[0..call.input_count], call.origins);
             }
@@ -5106,9 +5090,17 @@ pub const EffectSummary = struct {
         const Path = struct { target: usize, effect: EffectSummary };
 
         fn applyPath(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary, linear: []const ?*const FlowEdge) !?Path {
+            var edge = self;
+            // Traversing empty control flow needs neither a mutable copy
+            // nor a new publication. An empty call may still bind results.
+            while (edge.accesses.len == 0 and edge.call_transition == null and
+                (edge.effect == null or edge.effect.?.identity))
+            {
+                const next = if (linear.len == 0) null else linear[edge.target];
+                edge = if (next) |step| step.* else return .{ .target = edge.target, .effect = incoming.share() };
+            }
             var builder = try Builder.open(allocator, incoming);
             defer builder.deinit(allocator);
-            var edge = self;
             // Bound temporary history even on long straight-line paths.
             // Charge a rebuild to at least one previous graph of new nodes.
             var budget = builder.effect.nodes.items.len *| 2;
@@ -7653,7 +7645,7 @@ test "sparse compositional graph compaction scratch follows live terms" {
         } });
         try builder.appendCheck(gpa, .{ .operand = observed, .expected = true, .origin = @enumFromInt(17) });
         const before = tracked.allocated_bytes;
-        try builder.compact(gpa);
+        try builder.collect(gpa);
         bytes.* = tracked.allocated_bytes - before;
         try std.testing.expectEqual(@as(usize, 4), builder.effect.nodes.capacity);
         try std.testing.expectEqual(@as(EffectSummary.Id, @enumFromInt(3)), builder.effect.checks.items[0].operand);
@@ -10134,7 +10126,7 @@ test "sparse compositional graph trims a dead consumer chain without renumbering
     try std.testing.expectEqual(head, builder.link(previous_consumer).previous);
     const term_count = builder.effect.nodes.items.len;
     try std.testing.expect(term_count > 4096);
-    try builder.trimDeadSuffix(allocator);
+    try builder.collect(allocator);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.capacity);
     try std.testing.expectEqual(EffectSummary.Id.no, builder.unreferenced);
     try std.testing.expectEqual(@as(usize, 3), builder.effect.nodes.items.len);
@@ -14751,7 +14743,17 @@ test "compositional stream applies a return before the next use in any grouping"
                 defer stitched.deinit(a);
                 var connected = try prefix.thenInstructions(a, operations[split..]);
                 defer connected.deinit(a);
-                for ([_]*const EffectSummary{ &stitched, &connected }) |effect| {
+                const call: EffectSummary.CallTransition = .{
+                    .input_count = ports.len,
+                    .coordinates = &.{ 0, 1, 2, 3, 4, 5 },
+                    .origins = &.{},
+                    .arguments = operations[0..split],
+                };
+                var identity = try EffectSummary.publishIdentity(a, &ports);
+                defer identity.deinit(a);
+                var active = try call.apply(a, &identity, &suffix);
+                defer active.deinit(a);
+                for ([_]*const EffectSummary{ &stitched, &connected, &active }) |effect| {
                     var output: [ports.len]EffectSummary.Value = undefined;
                     try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &mapping, &input, &output, 1));
                     if (expected == .normal) try std.testing.expectEqualDeep(input, output);
@@ -14860,6 +14862,44 @@ test "compositional active path keeps the producer index across instruction grou
     defer result.deinit(a);
     try std.testing.expectEqual(ports.len - 65 + 2, result.nodes.items.len);
     try std.testing.expect(incoming.identity and incoming.outputs.items[65] != .yes);
+}
+
+test "compositional active path compacts renewed generations without recycling a live snapshot" {
+    const a = std.testing.allocator;
+    const S = EffectSummary;
+    const I = elementary.Instruction;
+    const place = Property.lexicalRegion(0);
+    const ports = [_]Property{
+        .{ .region = place, .kind = .generation },
+        .{ .region = 1, .kind = .generation_snapshot },
+    };
+    const renew: I = .{ .operation = .{ .property = .{ .target = ports[0], .action = .fresh } } };
+    const keep: I = .{ .operation = .{ .property = .{ .target = ports[1], .source = ports[0], .action = .copy } } };
+    const saved = [_]I{ renew, keep };
+    const later = [_]I{renew};
+    var steps: [1025]S.FlowEdge = undefined;
+    var edges: [steps.len + 1][]const S.FlowEdge = undefined;
+    for (&steps, 0..) |*step, i| {
+        step.* = .{ .target = i + 1, .accesses = if (i == 0) &saved else &later };
+        edges[i] = step[0..1];
+    }
+    edges[steps.len] = &.{};
+    var paths = try S.closeFlow(a, &ports, &edges, 0, steps.len);
+    defer paths.deinit(a);
+    const result = &paths.effects.items[0];
+    try std.testing.expectEqual(4, result.nodes.items.len);
+    var operations: I.Cursor = .{ .remaining = &.{ renew, keep, renew } };
+    var short = try S.publishInstructions(a, &ports, &operations);
+    defer short.deinit(a);
+    try std.testing.expect(try short.sameEffect(a, result));
+    const stale: DiagnosticId = @enumFromInt(31);
+    var checked = try result.thenInstructions(a, &.{.{
+        .operation = .{ .property = .{ .target = ports[1], .other = ports[0], .action = .{ .require_identity = true } } },
+        .diagnostic = stale,
+    }});
+    defer checked.deinit(a);
+    try std.testing.expect(!checked.has_normal_exit);
+    try std.testing.expectEqual(stale, checked.checks.items[0].origin.?);
 }
 
 test "compositional active path protects both endpoints of a move from a retained population" {
