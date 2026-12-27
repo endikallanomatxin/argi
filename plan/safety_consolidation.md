@@ -1495,14 +1495,18 @@ active path](#one-place-seen-through-two-arguments) visible separately.
 An unsupported session, foreign contract or projection is not a verified
 negative, even if execution never starts.
 
-Check entry selection independently of persistent submissions. The
-[session control](../src/execution/compilation_session.zig) named
-`unit selection retains dormant bodies and checks them when selected later`
-expects rejection of a newly selected function returning a local reference.
-The Linux internal run at `f70752532` accepted the preparation. Compare
-the explicitly requested roots with the roots validated by
-`analyzeProgram` when `main` is also present. The failure concerns
-preparation. It does not show that the result was executed.
+Check entry selection independently of persistent submissions. A unit
+retains its explicit requests even with eager body discovery. Validate
+those roots alongside program entries. A helper needed for materialization
+alone does not become an extra request. The transaction restores both
+sets on rollback. A successful candidate owns the cleanup annotations
+for its revision until lowering has consumed them.
+
+The [session controls](../src/execution/compilation_session.zig) cover
+selecting a dormant local escape alongside `main` (incorrectly accepted
+at `f70752532`), retry and rollback, and explicit destruction in a
+separately requested function under allocation failure injection.
+Run with filters `unit selection` and `definition publication`.
 
 Record failing test names and first diagnostics, including newly unmasked
 failures. Never treat a stable failure count as equivalence. Widen to the

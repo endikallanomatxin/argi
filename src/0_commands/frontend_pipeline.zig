@@ -60,6 +60,7 @@ pub const FrontendPipeline = struct {
     /// can be materialized by this pipeline anymore.
     global_graph: ?global_sg.GlobalSemanticGraph = null,
     global_stats: global_semantizer.Stats = .{},
+    execution_requests: std.ArrayList(global_sg.GlobalFunctionId) = .empty,
     global_unit: ?@import("../4_semantics/global/reachability.zig").FunctionSet = null,
     global_safety_stats: global_safety_checker.Stats = .{},
     safety_ctx: ?global_safety_checker.Checker = null,
@@ -459,7 +460,7 @@ pub const FrontendPipeline = struct {
         self.safety_ctx.?.cancellation = self.options.cancellation;
         const safety_start = std.Io.Timestamp.now(self.io, .boot).nanoseconds;
         defer self.safety_ns = @intCast(std.Io.Timestamp.now(self.io, .boot).nanoseconds - safety_start);
-        try self.safety_ctx.?.analyzeProgram(self.options.semantizing.selected_test_name, if (self.global_unit) |*unit| unit else null);
+        try self.safety_ctx.?.analyzeProgram(self.options.semantizing.selected_test_name, if (self.global_unit) |*unit| unit else null, self.execution_requests.items);
         self.global_safety_stats = self.safety_ctx.?.stats;
     }
 
@@ -643,6 +644,7 @@ pub const FrontendPipeline = struct {
         self.global_graph = result.graph;
         self.global_stats = result.stats;
         self.global_unit = result.unit;
+        self.execution_requests = result.requests;
         if (self.options.semantizing.body_module_dir) |path| {
             try global_once_verify.verifyModule(self.allocator, &self.global_graph.?, self.diagnostics, path);
         } else try global_once_verify.verify(
@@ -874,6 +876,8 @@ pub const FrontendPipeline = struct {
         self.clearSafety();
         if (self.global_unit) |*unit| unit.deinit();
         self.global_unit = null;
+        self.execution_requests.deinit(self.allocator);
+        self.execution_requests = .empty;
         if (self.global_graph) |*graph| graph.deinit(self.allocator);
         self.global_graph = null;
         if (self.options.module_cache != null) {

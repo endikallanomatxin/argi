@@ -247,8 +247,12 @@ fn checkUnit(semantic: *sema.Session, allocator: std.mem.Allocator, diagnostics:
     }
     try @import("comptime.zig").resolve(allocator, graph, diagnostics);
     try semantic.stabilizePropagation();
-    try safety.analyzeProgram(null, unit);
-    return .{ .graph = graph, .stats = stats, .unit = unit };
+    try safety.analyzeProgram(semantic.options.selected_test_name, unit, semantic.requests.items);
+    // The candidate owns the proofs produced for this exact revision.
+    // The publisher's scratch state dies here, before bytecode lowering.
+    const annotations = safety.annotations;
+    safety.annotations = .{};
+    return .{ .graph = graph, .stats = stats, .unit = unit, .annotations = annotations };
 }
 
 test "compilation session publishes checked candidates and rejects stale revisions" {
@@ -314,7 +318,7 @@ test "compilation session rejects unsafe source without publishing definitions" 
     try std.testing.expect(diagnostics.hasErrors());
     var local_escape = false;
     for (diagnostics.list.items) |diagnostic| {
-        if (std.mem.indexOf(u8, diagnostic.msg, "function output cannot depend on a local storage generation") != null) local_escape = true;
+        if (std.mem.indexOf(u8, diagnostic.msg, "observation depends on storage that cannot escape this function") != null) local_escape = true;
     }
     try std.testing.expect(local_escape);
     try std.testing.expectEqualDeep(saved, session.semantic.relocation.graph.checkpoint());
@@ -599,7 +603,8 @@ fn publishDefinitionWithAllocationFailures(allocator: std.mem.Allocator) !void {
         "Deinit#(.T: Type): Contract = (.deinit: (.self: $&T) -> ())\n" ++
         "Resource: Type = ()\n" ++
         "implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})\n" ++
-        "answer := () -> () { resource: Resource = ()\n deinit(.self = $&resource) }\n";
+        "answer := () -> () { resource :: Resource = ()\n deinit(.self = $&resource) }\n" ++
+        "main := () -> () {}\n";
     var diagnostic_arena = std.heap.ArenaAllocator.init(a);
     defer diagnostic_arena.deinit();
     const diagnostic_allocator = diagnostic_arena.allocator();
@@ -609,20 +614,28 @@ fn publishDefinitionWithAllocationFailures(allocator: std.mem.Allocator) !void {
     var module = try sourceModule(a, source, &diagnostics);
     defer module.deinit(a);
     module.is_bundled_core = true;
-    var session = try CompilationSession.init(allocator, &.{}, .{});
+    var session = try CompilationSession.init(allocator, &.{module}, .{});
     defer session.deinit();
-    var candidate = try session.prepare(&.{module}, &diagnostics);
+    const declarations = &session.semantic.relocation.graph;
+    const answer: @import("../4_semantics/global/graph.zig").GlobalFunctionId = for (declarations.functions.items, 0..) |function, index| {
+        if (std.mem.eql(u8, declarations.text(declarations.declaration(function.declaration).name), "answer"))
+            break @enumFromInt(index);
+    } else return error.MissingHelper;
+    var draft = try session.beginPreparation(&diagnostics);
+    defer draft.deinit();
+    try draft.semantic.?.includeExecutionRoot(answer);
+    var candidate = try draft.finishDefinitions(&.{}, &diagnostics);
     defer candidate.deinit();
     try std.testing.expect(candidate.checked != null);
     const graph = candidate.checked.?.graph;
     var consumed: usize = 0;
     for (graph.nodes.items, 0..) |node, index| if (node.content == .function_call) {
-        for (candidate.checked.?.annotations.call(@enumFromInt(index)).consumed_auto_deinits) |cleanup| {
+        if (candidate.checked.?.annotations.call(@enumFromInt(index)).consumes_auto_deinit) |cleanup| {
             _ = graph.node(cleanup);
             consumed += 1;
         }
     };
-    try std.testing.expect(consumed != 0);
+    try std.testing.expectEqual(@as(usize, 1), consumed);
     try session.acceptDefinitions(&candidate);
     try std.testing.expectEqual(@as(u64, 1), session.revision);
     try std.testing.expect(session.semantic.relocation.graph.functions.items.len != 0);
@@ -662,11 +675,16 @@ test "unit selection retains dormant bodies and checks them when selected later"
     try std.testing.expect(dormant != null);
     try std.testing.expect(!diagnostics.hasErrors());
     try session.accept(&candidate);
-    var draft = try session.beginPreparation(&diagnostics);
-    defer draft.deinit();
-    try draft.semantic.?.includeExecutionRoot(dormant.?);
-    try std.testing.expectError(error.Reported, draft.finishDefinitions(&.{}, &diagnostics));
-    try std.testing.expect(diagnostics.hasErrors());
+    {
+        var draft = try session.beginPreparation(&diagnostics);
+        defer draft.deinit();
+        try draft.semantic.?.includeExecutionRoot(dormant.?);
+        try std.testing.expectError(error.Reported, draft.finishDefinitions(&.{}, &diagnostics));
+        try std.testing.expect(diagnostics.hasErrors());
+        try std.testing.expectEqualStrings("observation depends on storage that cannot escape this function", diagnostics.list.items[0].msg);
+    }
+    try std.testing.expectEqual(@as(usize, 0), session.semantic.requests.items.len);
+    try std.testing.expect(!session.semantic.reachable.?.contains(dormant.?));
     try std.testing.expect(session.semantic.relocation.graph.function(dormant.?).body != null);
 }
 
@@ -726,6 +744,7 @@ test "unit selection preserves pending binding types for later materialization" 
     var selected = try draft.finishDefinitions(&.{}, &diagnostics);
     defer selected.deinit();
     try std.testing.expect(selected.checked.?.unit.?.contains(helper));
+    try std.testing.expectEqualSlices(@TypeOf(helper), &.{helper}, selected.semantic.?.requests.items);
     try std.testing.expect(!selected.checked.?.graph.isBindingTypeUnresolved(pending.?));
     try std.testing.expect(selected.checked.?.graph == &session.semantic.relocation.graph);
     try std.testing.expect(selected.semantic.?.relocation.graph.checkpoint().function_rewrites_len != 0);

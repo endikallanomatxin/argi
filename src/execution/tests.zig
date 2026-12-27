@@ -1276,7 +1276,7 @@ test "compositional entry arguments never carry module permissions into compile-
     defer checker.deinit();
     // Discharge the same publication three times. Neither the sequential
     // grant nor exclusion of the write can become part of the summary.
-    try checker.analyzeProgram(null, null);
+    try checker.analyzeProgram(null, null, &.{});
     try checker.analyzeEvaluation(entry, &.{false});
     try std.testing.expect(!diagnostics.hasErrors());
     try std.testing.expectError(error.Reported, checker.analyzeEvaluation(entry, &.{true}));

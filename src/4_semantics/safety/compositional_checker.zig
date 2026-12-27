@@ -426,22 +426,19 @@ pub const Checker = struct {
         }
     }
 
-    pub fn analyzeProgram(self: *Checker, selection: ?[]const u8, unit: ?*const reachability.FunctionSet) !void {
-        var candidates = try reachability.executionRoots(self.allocator, self.graph, selection);
-        defer candidates.deinit();
+    pub fn analyzeProgram(self: *Checker, selection: ?[]const u8, unit: ?*const reachability.FunctionSet, requests: []const Graph.GlobalFunctionId) !void {
+        const entries = reachability.ProgramEntries.select(self.graph, selection);
         var roots: std.ArrayList(Graph.GlobalFunctionId) = .empty;
         defer roots.deinit(self.allocator);
         for (self.graph.functions.items, 0..) |function, index| {
             const id: Graph.GlobalFunctionId = @enumFromInt(index);
             if (unit) |selected| if (!selected.contains(id)) continue;
-            const name = self.graph.text(self.graph.declaration(function.declaration).name);
-            const named_entry = if (selection) |wanted|
-                function.flags.is_test and std.mem.eql(u8, name, wanted)
-            else
-                !function.flags.is_test and std.mem.eql(u8, name, "main");
-            const candidate = candidates.contains(id) and named_entry;
-            if (candidate or function.flags.is_entry or function.flags.is_c_export)
-                try roots.append(self.allocator, id);
+            if (entries.contains(self.graph, function)) try roots.append(self.allocator, id);
+        }
+        for (requests) |id| {
+            if (@intFromEnum(id) >= self.graph.functions.items.len or (unit != null and !unit.?.contains(id)))
+                return error.InvalidInterface;
+            if (!entries.contains(self.graph, self.graph.function(id))) try roots.append(self.allocator, id);
         }
         if (roots.items.len == 0) {
             for (self.graph.functions.items, 0..) |function, index| {

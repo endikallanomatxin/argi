@@ -129,7 +129,12 @@ pub const Stats = struct {
     timings: Timings = .{},
 };
 
+// Explicit requests are scoped to a unit even when all bodies are
+// materialized. They are never inferred from its dependency closure.
+const ExecutionRequests = std.ArrayList(global_sg.GlobalFunctionId);
+
 pub const Result = struct {
+    requests: ExecutionRequests = .empty,
     graph: global_sg.GlobalSemanticGraph,
     stats: Stats,
     // Compilation selection owns IDs only. Materialized bodies and semantic
@@ -138,6 +143,7 @@ pub const Result = struct {
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         if (self.unit) |*unit| unit.deinit();
+        self.requests.deinit(allocator);
         self.graph.deinit(allocator);
         self.* = undefined;
     }
@@ -484,6 +490,7 @@ pub const Session = struct {
     resolvers_initialized: bool = false,
     resolution: ResolutionState,
     reachable: ?reachability_mod.FunctionSet = null,
+    requests: ExecutionRequests = .empty,
     phase: enum { preparing, ready, quiescent, published, failed } = .preparing,
     setup_stages: [setup_stage_count]i96 = @splat(0),
     profile_start: i96 = 0,
@@ -500,6 +507,7 @@ pub const Session = struct {
         modules: usize,
         offsets: usize,
         previous_unit: ?reachability_mod.FunctionSet,
+        previous_requests: ExecutionRequests,
         options: Options,
         timings: struct {
             setup: [setup_stage_count]i96,
@@ -524,6 +532,8 @@ pub const Session = struct {
             self.resolution.deinit(owner.allocator);
             if (owner.reachable) |*unit| unit.deinit();
             owner.reachable = self.previous_unit;
+            owner.requests.deinit(owner.allocator);
+            owner.requests = self.previous_requests;
             self.previous_unit = null;
             owner.options = self.options;
             owner.setup_stages = self.timings.setup;
@@ -545,6 +555,7 @@ pub const Session = struct {
             owner.resolution.transaction_active = false;
             self.resolution.deinit(owner.allocator);
             if (self.previous_unit) |*unit| unit.deinit();
+            self.previous_requests.deinit(owner.allocator);
             self.previous_unit = null;
             owner.transaction_active = false;
             owner.commitCompletions();
@@ -575,11 +586,13 @@ pub const Session = struct {
             .modules = self.modules.len,
             .offsets = self.relocation.offsets.items.len,
             .previous_unit = self.reachable,
+            .previous_requests = self.requests,
             .options = self.options,
             .timings = .{ .setup = self.setup_stages, .start = self.profile_start, .relocated = self.profile_relocated, .preloop = self.profile_preloop, .postloop = self.profile_postloop, .fixed_point = self.fixed_point_ns },
         };
         self.transaction_active = true;
         self.reachable = null;
+        self.requests = .empty;
         errdefer transaction.rollback();
         try self.beginUnit();
         return transaction;
@@ -711,6 +724,7 @@ pub const Session = struct {
         candidate.resolvers.rebindModuleViews(candidate.modules, candidate.relocation.offsets.items);
         candidate.resolution = try self.resolution.clone(allocator);
         if (self.reachable) |*set| candidate.reachable = try set.clone(allocator);
+        candidate.requests = try self.requests.clone(allocator);
         candidate.setup_stages = self.setup_stages;
         candidate.profile_start = self.profile_start;
         candidate.profile_relocated = self.profile_relocated;
@@ -732,6 +746,7 @@ pub const Session = struct {
             null;
         if (self.reachable) |*previous| previous.deinit();
         self.reachable = next;
+        self.requests.clearRetainingCapacity();
         self.phase = .ready;
     }
 
@@ -964,6 +979,8 @@ pub const Session = struct {
             _ = try set.include(function);
             try reachability_mod.includeRuntimeSupport(&self.relocation.graph, set);
         }
+        if (std.mem.indexOfScalar(global_sg.GlobalFunctionId, self.requests.items, function) == null)
+            try self.requests.append(self.allocator, function);
         self.phase = .ready;
     }
 
@@ -1313,7 +1330,9 @@ pub const Session = struct {
         self.phase = .published;
         const unit = self.reachable;
         self.reachable = null;
-        return .{ .graph = self.relocation.takeGraph(self.allocator), .stats = stats, .unit = unit };
+        const requests = self.requests;
+        self.requests = .empty;
+        return .{ .graph = self.relocation.takeGraph(self.allocator), .stats = stats, .unit = unit, .requests = requests };
     }
 
     /// Close construction histories at semantic ownership transfer or accepted
@@ -1328,6 +1347,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         if (self.reachable) |*set| set.deinit();
+        self.requests.deinit(self.allocator);
         self.resolution.deinit(self.allocator);
         if (self.resolvers_initialized) self.resolvers.deinit();
         self.relocation.deinit(self.allocator);

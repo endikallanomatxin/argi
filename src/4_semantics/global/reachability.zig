@@ -73,6 +73,29 @@ pub const FunctionSet = struct {
     }
 };
 
+/// Entry policy is shared by body discovery and safety. Being needed to
+/// materialize a signature or a trace helper is not an execution request.
+pub const ProgramEntries = union(enum) {
+    generated,
+    named_test: []const u8,
+    main,
+
+    pub fn select(graph: *const graph_mod.GlobalSemanticGraph, test_name: ?[]const u8) ProgramEntries {
+        for (graph.functions.items) |function| if (function.flags.is_entry) return .generated;
+        return if (test_name) |name| .{ .named_test = name } else .main;
+    }
+
+    pub fn contains(self: ProgramEntries, graph: *const graph_mod.GlobalSemanticGraph, function: graph_mod.Function) bool {
+        if (function.flags.is_c_export) return true;
+        const name = graph.text(graph.declaration(function.declaration).name);
+        return switch (self) {
+            .generated => function.flags.is_entry,
+            .named_test => |wanted| function.flags.is_test and std.mem.eql(u8, name, wanted),
+            .main => !function.flags.is_test and std.mem.eql(u8, name, "main"),
+        };
+    }
+};
+
 /// Conservative runtime roots retain tracing and inferred-signature helpers,
 /// but exclude operations retained only to prove conformance.
 pub fn executionRoots(
@@ -82,20 +105,12 @@ pub fn executionRoots(
 ) !FunctionSet {
     var result = FunctionSet.init(allocator);
     errdefer result.deinit();
-    const has_entry = for (graph.functions.items) |function| {
-        if (function.flags.is_entry) break true;
-    } else false;
+    const entries = ProgramEntries.select(graph, selected_test_name);
     for (graph.functions.items, 0..) |function, raw| {
-        const declaration = graph.declaration(function.declaration);
-        const name = graph.text(declaration.name);
-        const entrypoint = if (has_entry) function.flags.is_entry else if (selected_test_name) |wanted|
-            function.flags.is_test and std.mem.eql(u8, name, wanted)
-        else
-            !function.flags.is_test and std.mem.eql(u8, name, "main");
         // Open Errable signatures are completed from their bodies and can be
         // inspected while resolving an otherwise reachable caller.
         const trace_runtime = function.flags.isTraceSupport();
-        if (entrypoint or trace_runtime or function.flags.is_c_export or function.flags.uses_inferred_error_reasons)
+        if (entries.contains(graph, function) or trace_runtime or function.flags.uses_inferred_error_reasons)
             _ = try result.include(@enumFromInt(@as(u32, @intCast(raw))));
     }
     return result;
