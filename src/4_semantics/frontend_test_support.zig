@@ -7068,6 +7068,53 @@ test "compositional cleanup preserves opposite entry requirements under one call
     });
 }
 
+test "compositional conditional owner transfer separates failing paths from cleanup" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Item := (.digit: Int32)
+        \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\choose := (.a: $&Item, .b: $&Item, .left: Bool) -> (.result: $&Item) {
+        \\    if left { result = a } else { result = b }
+        \\}
+        \\transfer := (.from: $&Item, .to: $&Item) -> () { relocate(from, to) }
+        \\run := (.flag: Bool) -> (.result: Int32) {
+        \\    a ::= Item(1)
+        \\    b ::= Item(2)
+        \\    c ::= Item(3)
+        \\    old ::= &b.digit
+        \\    deinit($&b)
+        \\    target ::= choose($&a, $&b, flag)
+        \\    transfer($&a, target)
+        \\
+    ;
+    const call =
+        \\}
+        \\main := () -> (.status_code: Int32) { status_code = run(false) }
+    ;
+    const read = "    result = target&.digit\n";
+    try std.testing.expectEqual(@as(i128, 1), try environment.execute(.{
+        .name = "selected_vacancy",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ read ++ call }},
+    }, .{}));
+    _ = try environment.check(.{
+        .name = "selected_collision",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ read ++ "}\nmain := () -> (.status_code: Int32) { status_code = run(true) }" }},
+        .diagnostic = .{ .message = "operands alias the same storage", .marker = "relocate(from, to)" },
+    });
+    _ = try environment.check(.{
+        .name = "selected_old_observation",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "    result = old&\n" ++ call }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "old&" },
+    });
+    _ = try environment.check(.{
+        .name = "selected_double_fill",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "    relocate($&c, target)\n" ++ read ++ call }},
+        .diagnostic = .{ .message = "relocate destination is initialized", .marker = "relocate($&c, target)" },
+    });
+}
+
 test "compositional cleanup follows executed transfers across conditional returns" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

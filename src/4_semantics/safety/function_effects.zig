@@ -1534,7 +1534,7 @@ pub const FunctionEffects = struct {
                             var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer reads.deinit(allocator);
                             const frame = try edge_arena.allocator().create(CallFrame);
-                            frame.* = .{ .graph = graph };
+                            frame.* = .{ .graph = graph, .layout = value_ports.items };
                             const owners = &frame.owners;
                             var close_borrows: std.ArrayList(effect_instruction.Instruction) = .empty;
                             defer close_borrows.deinit(allocator);

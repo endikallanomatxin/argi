@@ -568,6 +568,48 @@ domain unless it proves that no remaining member carries it. In particular,
 a live selection alone proves neither uniqueness nor that the extracted
 element was the last one.
 
+### Conditional ownership at a call
+
+Consider two saved arguments `s = choose(a, b, x)` and
+`d = choose(c, e, y)`. A checked move establishes that the source is
+occupied, the destination is vacant and their storage does not overlap.
+All access and lifetime checks keep their original order. Only on
+normal return may the two different writes be treated as independent.
+If `c` happens to be `a`, the overlap diagnostic must remain reachable
+for the matching choices.
+
+The graph substitutes both selections directly. For each caller
+position, install the new value under the guard selecting that
+position and preserve the old value otherwise. A reference field
+moves its origin and saved version along the same path as the token.
+Recompute detached backing from the reaching origin. Never refresh
+a second view just because it aliases the selected destination.
+
+The linear proof needs the identities at entry even if the final
+values have already folded. For each changed owner, collect the
+reachable positions of its saved selection from the caller DAG.
+The temporary list connects a formal owner to physical places. A
+typed owner layout establishes which components to check. A lexical
+coordinate alone could instead denote backing storage. Require the
+write grant, and check each changed component against the source
+layout under that same choice.
+
+Query each destination independently. Ignore unrelated selections
+before following a control. Both the selected place and any callee
+control use the caller's reaching Boolean value. An unconditional
+requirement on a normal return can prune a claim path only after
+the graph has recorded its failure. Check vacancy before leaving
+that path. On a path retaining the old token, count retention as
+a competing use.
+
+The temporary support costs one entry per reachable owner and
+selection pair. The graph carries no new alternatives for those
+pairs. The proof may still branch on several interacting controls,
+and writing a selected component still scans the output interface.
+Do not infer a linear time bound from compact publication. Keep the
+[transfer controls](safety_consolidation.md#one-place-seen-through-two-arguments)
+when changing either traversal.
+
 ## Cyclic boundaries with dynamic storage
 
 The worklist stores alternatives and uses equivalent roots plus limited

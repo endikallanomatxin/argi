@@ -2592,13 +2592,11 @@ pub const EffectSummary = struct {
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (ordinal < origins.len and origins[ordinal] != null) {
                 if (ordinal >= input_count or prefix == null) return error.InvalidInterface;
-                if (self.has_normal_exit and index == symbolic_storage and !self.supportsSelectedInput(ordinal))
-                    return error.UnsupportedBody;
                 if (origins[ordinal].?.snapshot) |snapshot| {
                     if (formal.kind != .generation or snapshot >= input_count or
                         self.ports[snapshot].kind != .generation_snapshot or self.ports[snapshot].region != formal.region) return error.InvalidInterface;
                     if (self.has_normal_exit and !self.exitPreservesEntry(snapshot) and
-                        !self.exitRenewsObservation(ordinal, snapshot)) return error.UnsupportedBody;
+                        !self.exitObservesGeneration(ordinal, snapshot)) return error.UnsupportedBody;
                 }
                 if (index == symbolic_storage) continue;
                 // The selected field has physical version and custody
@@ -2899,7 +2897,7 @@ pub const EffectSummary = struct {
                 try builder.write(allocator, port, ports[port].kind, exits[port].?);
             }
         }
-        const SelectedWrite = struct { property: Property, location: Id, value: Id };
+        const SelectedWrite = struct { property: Property, location: Id, member: ?*const Member, value: Id };
         var selected_writes: std.ArrayList(SelectedWrite) = .empty;
         defer selected_writes.deinit(allocator);
         if (views) {
@@ -2916,17 +2914,21 @@ pub const EffectSummary = struct {
                 const property = self.ports[formal];
                 // Equal post-values commute. Distinct writes that might
                 // collide need an order beyond these reduced exits.
+                // A separation check already composed above excludes a
+                // collision on every normal return, even after rebinding.
                 for (self.ports, 0..) |other, ordinal| {
                     if (other.sharesFrontier(property) and self.outputs.items[ordinal] != self.outputs.items[formal] and
-                        !self.exitPreservesEntry(ordinal) and !self.reflectsWrites(ordinal)) return error.UnsupportedBody;
+                        !self.exitPreservesEntry(ordinal) and !self.reflectsWrites(ordinal) and
+                        !self.distinctOnReturn(formal, ordinal)) return error.UnsupportedBody;
                 }
-                if (origin.member != null or origin.through != null) return error.UnsupportedProjection;
+                if (origin.through != null) return error.UnsupportedProjection;
                 const source = coordinates.get(origin.origin) orelse return error.InvalidInterface;
                 const location = prior.root(caller.outputs.items[source]);
                 const value = try builder.reduceDecisionRoot(allocator, imported.root(self.outputs.items[formal]));
                 try selected_writes.append(allocator, .{
                     .property = property,
                     .location = location,
+                    .member = origin.member,
                     .value = value,
                 });
             }
@@ -2949,9 +2951,10 @@ pub const EffectSummary = struct {
                 // can expose that same state under a different layout.
                 // A detached observation has a backing bit but no place.
                 if (write.property.kind == property.kind) {
-                    if (!coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
+                    if (write.member == null and !coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
                 } else if (!write.property.sharesFrontier(property)) continue;
                 output = try mapTerms(&builder, allocator, write.location, StorageSelection{
+                    .member = write.member,
                     .selection = .{ .write = .{ .kind = write.property.kind, .destination = @intCast(index), .value = write.value } },
                     .versions = .{ .exits = caller.outputs.items, .copy = &prior },
                     .coordinates = coordinates,
@@ -2965,10 +2968,11 @@ pub const EffectSummary = struct {
         // A stored observation has no independent backing bit. When
         // installed into a detached value, select that bit from the
         // reaching storage versions, never from the previous occupant.
-        if (call) |options| {
-            for (binding[0..options.input_count], 0..) |actual, formal| {
-                if (actual >= ports.len or self.ports[formal].kind != .reference_origin or
-                    self.exitPreservesEntry(formal) or ports[actual].kind != .reference_origin) continue;
+        if (call != null) {
+            for (ports, 0..) |property, actual| {
+                if (property.kind != .reference_origin) continue;
+                if (exits[actual] == null and (prefix == null or
+                    builder.effect.outputs.items[actual] == prior.root(prefix.?.outputs.items[actual]))) continue;
                 const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                 const region = ports[actual].region;
                 if (coordinates.contains(.{ .region = region, .kind = .generation })) continue;
@@ -3388,10 +3392,15 @@ pub const EffectSummary = struct {
                 const kind: Property.Kind = switch (selection) {
                     .read => |kind| kind,
                     .identity => .value_generation,
+                    .write => |write| write.kind,
                     else => return error.UnsupportedProjection,
                 };
                 const property = member.resolve(location, kind) orelse return error.UnsupportedProjection;
                 const port = coordinates.get(property) orelse return error.InvalidInterface;
+                if (selection == .write) {
+                    if (property.kind != kind) return error.UnsupportedProjection;
+                    return if (port == selection.write.destination) selection.write.value else missing.?;
+                }
                 if (selection == .identity or (kind == .reference_origin and property.kind == .generation))
                     return builder.intern(allocator, .{ .storage_identity = port });
                 return self.readPort(builder, allocator, port);
@@ -4609,7 +4618,6 @@ pub const EffectSummary = struct {
             var regions: std.AutoHashMapUnmanaged(Query, ?Target) = .empty;
             defer regions.deinit(allocator);
             var has_symbolic = false;
-            var has_selected_member = false;
             for (symbolic, mapping[0..symbolic.len], callee.ports[0..symbolic.len]) |*source, *slot, formal| {
                 const selection = if (source.*) |*selected| selected else continue;
                 // Resolve the slot before considering its target. A slot can
@@ -4662,19 +4670,11 @@ pub const EffectSummary = struct {
                     } else {
                         slot.* = symbolic_storage;
                         has_symbolic = true;
-                        has_selected_member = has_selected_member or selection.member != null or selection.through != null;
                     }
                 }
             }
-            // Mutating a structural token or its version must resolve all
-            // potential collisions before independent_slots can be checked.
-            // A conditional read can instead keep the caller's guard.
-            if (has_selected_member) for (callee.ports[0..call.input_count], 0..) |property, n| {
-                switch (property.kind) {
-                    .value_custody, .value_generation, .custody, .generation => if (!callee.exitPreservesEntry(n)) return error.UnsupportedProjection,
-                    else => {},
-                }
-            };
+            if (has_symbolic and callee.has_normal_exit)
+                try callee.validateSelections(symbolic, mapping[0..call.input_count], call.frame != null);
             // A replacement may still read the previous result at this site.
             // Keep both identities distinct until the call retires one.
             var displaced: ?u32 = null;
@@ -4709,7 +4709,7 @@ pub const EffectSummary = struct {
             // Argument evaluation and all reachable checks precede the
             // normal-return proof. Both use the same physical binding.
             if (!bound.has_normal_exit) return bound.share();
-            if (call.frame) |frame| try frame.checkReturn(allocator, callee, prefix.ports, mapping[0..call.input_count], call.origins);
+            if (call.frame) |frame| try frame.checkReturn(allocator, callee, prefix, &bound, mapping[0..call.input_count], call.origins);
             if (displaced) |previous| {
                 const temporary = call.staging.?;
                 const coordinates = &prefix.interface_owner.?.coordinates.?;
@@ -5744,6 +5744,13 @@ pub const EffectSummary = struct {
         };
     }
 
+    pub fn requiresWrite(self: *const EffectSummary, region: u32) bool {
+        for (self.ports, 0..) |property, i| {
+            if (property.region == region and property.kind == .authority) return self.entryRequires(i, true);
+        }
+        return false;
+    }
+
     fn entryRequires(self: *const EffectSummary, port: usize, value: bool) bool {
         for (self.checks.items) |check| {
             const operand = self.nodes.items[@intFromEnum(check.operand)];
@@ -5770,9 +5777,43 @@ pub const EffectSummary = struct {
         return empty and vacant and renewed;
     }
 
-    fn supportsSelectedInput(self: *const EffectSummary, port: usize) bool {
-        if (self.exitPreservesEntry(port) or self.reflectsWrites(port)) return true;
-        return self.has_normal_exit and self.acceptsSelectedExit(port, self.outputs.items[port], self.nodes.items);
+    // Stored observations are components of the moving value. Both the
+    // slot and its owner must use the same evaluated selection. The
+    // return proof checks every path against the source layout.
+    fn carriedObservation(self: *const EffectSummary, origins: []const ?Selection, port: usize) bool {
+        const kind = self.ports[port].kind;
+        if (kind != .reference_origin and kind != .generation_snapshot) return false;
+        const path = origins[port] orelse return false;
+        if (path.through != null or path.member == null or path.member.?.next != null) return false;
+        for (origins, 0..) |maybe, i| {
+            const owner = maybe orelse continue;
+            const input = self.ports[i];
+            if (input.kind != .custody or owner.member != null or owner.through != null or
+                !std.meta.eql(owner.origin, path.origin)) continue;
+            if (self.vacatesOwner(input.region) or self.receivesCustody(i)) return true;
+        }
+        return false;
+    }
+
+    fn validateSelections(self: *const EffectSummary, origins: []const ?Selection, mapping: []const u32, framed: bool) !void {
+        var unresolved_member = false;
+        for (origins, mapping, 0..) |maybe, coordinate, i| {
+            const path = maybe orelse continue;
+            if (coordinate != symbolic_storage) continue;
+            const unchanged = self.exitPreservesEntry(i) or self.reflectsWrites(i);
+            if (path.member != null or path.through != null) {
+                if (framed and self.carriedObservation(origins, i)) continue;
+                if (!unchanged) return error.UnsupportedProjection;
+                unresolved_member = true;
+            } else if (!unchanged and !self.acceptsSelectedExit(i, self.outputs.items[i], self.nodes.items))
+                return error.UnsupportedBody;
+        }
+        // Unresolved members can be read under their guards. Updating
+        // their carrier requires the complete transfer proof above.
+        if (unresolved_member) for (self.ports[0..mapping.len], 0..) |property, i| {
+            if ((property.kind.isCustody() or property.kind == .value_generation or property.kind == .generation) and
+                !self.exitPreservesEntry(i)) return error.UnsupportedProjection;
+        };
     }
 
     fn acceptsSelectedExit(self: *const EffectSummary, port: usize, output: Id, nodes: []const Node) bool {
@@ -5780,15 +5821,40 @@ pub const EffectSummary = struct {
             .occupancy => output == .yes or self.vacatesOwner(self.ports[port].region),
             .generation => nodes[@intFromEnum(output)] == .fresh,
             .backing_valid, .authority, .read_authority => output == .no,
-            .custody => nodes[@intFromEnum(output)] == .vacant_custody,
+            .custody => nodes[@intFromEnum(output)] == .vacant_custody or self.receivesCustody(port),
             else => false,
         };
     }
 
-    fn exitRenewsObservation(self: *const EffectSummary, generation: usize, snapshot: usize) bool {
-        if (!self.has_normal_exit) return false;
+    // A selected installation can forward an entry token only if the
+    // old place vacates it and the destination proved vacancy. Keep the
+    // separation obligation on the call, including non-returning paths.
+    fn receivesCustody(self: *const EffectSummary, port: usize) bool {
+        const source = self.exitEntryCoordinate(port) orelse return false;
+        if (self.ports[source].kind != .custody or !self.vacatesOwner(self.ports[source].region) or
+            !self.distinctOnReturn(source, port)) return false;
+        for (self.checks.items) |check| {
+            const other = check.other orelse continue;
+            const operand = self.nodes.items[@intFromEnum(check.operand)];
+            if (check.use == .predicate and check.expected and operand == .input and operand.input == port and
+                self.nodes.items[@intFromEnum(other)] == .vacant_custody) return true;
+        }
+        return false;
+    }
+
+    fn exitObservesGeneration(self: *const EffectSummary, generation: usize, snapshot: usize) bool {
         const output = self.outputs.items[generation];
-        return self.nodes.items[@intFromEnum(output)] == .fresh and output == self.outputs.items[snapshot];
+        if (output != self.outputs.items[snapshot]) return false;
+        const version = self.nodes.items[@intFromEnum(output)];
+        // Initializing a vacant position can use its existing generation.
+        // Refresh only the supplied view, never another saved observation.
+        if (version == .fresh) return true;
+        if (version != .input or version.input != generation) return false;
+        for (self.ports, 0..) |property, i| {
+            if (property.region == self.ports[generation].region and property.kind == .occupancy)
+                return self.entryRequires(i, false) and self.exitIsBooleanConstant(i, true);
+        }
+        return false;
     }
 
     pub fn exitPreservesEntryControl(self: *const EffectSummary, output: usize, input: usize) bool {
@@ -5882,6 +5948,8 @@ pub const EffectSummary = struct {
         origins: []const ?Selection = &.{},
 
         decisions: *Decisions,
+        caller: ?*const EffectSummary = null,
+        support: []const SelectionSupport = &.{},
 
         /// A projection asks only about terms it actually reads. Keep one
         /// path through those terms, keyed by caller coordinate so repeated
@@ -5896,6 +5964,9 @@ pub const EffectSummary = struct {
                 return false;
             }
 
+            // Only available after the obligations have been composed.
+            // A failing assignment owes no cleanup delta on return.
+            normal: ?*const EffectSummary = null,
             path: std.ArrayList(Choice) = .empty,
 
             pub fn deinit(self: *Decisions, allocator: std.mem.Allocator) void {
@@ -5913,6 +5984,10 @@ pub const EffectSummary = struct {
 
             fn resolve(self: *Decisions, port: u32, allocator: ?std.mem.Allocator) !?bool {
                 if (boundControl(port)) |literal| return literal == .yes;
+                if (self.normal) |effect| {
+                    if (effect.entryRequires(port, true)) return true;
+                    if (effect.entryRequires(port, false)) return false;
+                }
                 for (self.path.items) |choice| if (choice.port == port) return choice.yes;
                 // Checks can rule out a path, but must never force a split.
                 try self.path.append(allocator orelse return null, .{ .port = port, .yes = false });
@@ -5920,10 +5995,110 @@ pub const EffectSummary = struct {
             }
         };
 
+        // Only ports whose custody changes need incidence information.
+        // Store reachable places once per selection, never a set of paths
+        // or a product of the independent choices in the call.
+        pub const SelectionSupport = struct {
+            origin: Property,
+            formal_region: u32,
+            actual_region: u32,
+            root: ?Id,
+        };
+
+        pub fn collectOwners(self: BoundView, allocator: std.mem.Allocator, list: *std.ArrayList(SelectionSupport)) !void {
+            const caller = self.caller orelse return;
+            var queue: std.AutoArrayHashMapUnmanaged(Id, void) = .empty;
+            defer queue.deinit(allocator);
+            for (self.binding, 0..) |slot, i| {
+                const input = self.effect.ports[i];
+                if (input.kind != .custody or self.effect.exitPreservesEntry(i) or self.effect.reflectsWrites(i)) continue;
+                if (i >= self.origins.len) continue;
+                const origin = self.origins[i] orelse continue;
+                if (slot != symbolic_storage) {
+                    const actual_place = self.actual(i) orelse continue;
+                    if (actual_place.kind == .custody and Property.isLexicalRegion(actual_place.region))
+                        try list.append(allocator, .{ .origin = origin.origin, .formal_region = input.region, .actual_region = actual_place.region, .root = null });
+                    continue;
+                }
+                if (origin.through != null or origin.member != null) return error.UnsupportedProjection;
+                const coordinates = &caller.interface_owner.?.coordinates.?;
+                const root = caller.outputs.items[coordinates.get(origin.origin) orelse return error.InvalidInterface];
+                queue.clearRetainingCapacity();
+                try queue.put(allocator, root, {});
+                var n: usize = 0;
+                while (n < queue.count()) : (n += 1) {
+                    const node = caller.nodes.items[@intFromEnum(queue.keys()[n])];
+                    if (node == .select and node.select.control) {
+                        try queue.put(allocator, node.select.value, {});
+                        try queue.put(allocator, node.select.fallback, {});
+                        continue;
+                    }
+                    const region = selectedStorageRegion(caller.ports, coordinates, node) orelse return error.UnsupportedProjection;
+                    try list.append(allocator, .{ .origin = origin.origin, .formal_region = input.region, .actual_region = region, .root = root });
+                }
+            }
+        }
+
+        // The caller's decision nodes name entry controls. They govern
+        // both the chosen place and any Boolean argument derived from it.
+        fn reaching(self: BoundView, root: Id, allocator: ?std.mem.Allocator) !?Node {
+            const caller = self.caller.?;
+            var id = root;
+            while (true) {
+                const node = caller.nodes.items[@intFromEnum(id)];
+                if (node != .select) return node;
+                const edge = node.select;
+                if (!edge.control) return null;
+                const yes = try self.decisions.resolve(edge.read, allocator) orelse return null;
+                id = if (yes) edge.value else edge.fallback;
+            }
+        }
+
+        fn component(path: Selection, region: u32, kind: Property.Kind) !Property {
+            if (path.member) |member|
+                return member.resolve(.{ .region = region, .kind = .generation }, kind) orelse return error.UnsupportedProjection;
+            return .{ .region = region, .kind = kind };
+        }
+
+        // A query about one output must not branch on an unrelated
+        // selection. Filter by physical support before reading a guard.
+        fn resolve(self: BoundView, formal: usize, region: ?u32, allocator: ?std.mem.Allocator) !?Property {
+            if (self.actual(formal)) |property| return property;
+            if (formal >= self.binding.len or self.binding[formal] != symbolic_storage) return null;
+            const input = self.effect.ports[formal];
+            const caller = self.caller orelse return null;
+            const path = self.origins[formal] orelse return null;
+            for (self.support) |link| {
+                const root = link.root orelse continue;
+                if (!std.meta.eql(path.origin, link.origin)) continue;
+                if (path.member == null and input.region != link.formal_region) continue;
+                if (region) |desired| {
+                    if ((try component(path, link.actual_region, input.kind)).region != desired) continue;
+                }
+                const node = try self.reaching(root, allocator) orelse return null;
+                const selected = selectedStorageRegion(caller.ports, &caller.interface_owner.?.coordinates.?, node) orelse return error.InvalidInterface;
+                return try component(path, selected, input.kind);
+            }
+            return null;
+        }
+
         fn actual(self: BoundView, formal: usize) ?Property {
             if (formal >= self.binding.len) return null;
             const port = self.binding[formal];
             return if (port < self.ports.len) self.ports[port] else null;
+        }
+
+        // A callee control is the reaching value of the argument. Its
+        // slot may since have been assigned a different entry decision.
+        fn control(self: BoundView, port: u32, allocator: ?std.mem.Allocator) !?bool {
+            if (boundControl(port)) |literal| return literal == .yes;
+            const caller = self.caller orelse return self.decisions.resolve(port, allocator);
+            const node = try self.reaching(caller.outputs.items[port], allocator) orelse return null;
+            return switch (node) {
+                .constant => |value| value,
+                .input => |index| self.decisions.resolve(index, allocator),
+                else => null,
+            };
         }
 
         fn leaf(self: BoundView, root: Id, allocator: ?std.mem.Allocator) !?Node {
@@ -5936,12 +6111,12 @@ pub const EffectSummary = struct {
                     if (edge.read >= self.binding.len) return null;
                     const port = self.binding[edge.read];
                     if (port >= self.ports.len and boundControl(port) == null) return null;
-                    const choice = try self.decisions.resolve(port, allocator) orelse return null;
+                    const choice = try self.control(port, allocator) orelse return null;
                     id = if (choice) edge.value else edge.fallback;
                     continue;
                 }
-                const a = self.actual(edge.read) orelse return null;
-                const b = self.actual(edge.write) orelse return null;
+                const a = try self.resolve(edge.read, null, allocator) orelse return null;
+                const b = try self.resolve(edge.write, null, allocator) orelse return null;
                 const aliases: AliasFacts = .{};
                 const hit = aliases.relation(a.region, b.region, edge.relation) orelse return null;
                 id = if (hit) edge.value else edge.fallback;
@@ -5967,7 +6142,7 @@ pub const EffectSummary = struct {
             };
             return switch (try self.leaf(root, allocator) orelse return error.UnsupportedProjection) {
                 .input => |formal| blk: {
-                    const actual_port = self.actual(formal) orelse return error.UnsupportedProjection;
+                    const actual_port = try self.resolve(formal, null, allocator) orelse return error.UnsupportedProjection;
                     if (!actual_port.kind.isCustody()) return error.InvalidInterface;
                     break :blk actual_port;
                 },
@@ -5984,7 +6159,7 @@ pub const EffectSummary = struct {
                 if (self.effect.nodes.items[@intFromEnum(rhs)] != .vacant_custody) continue;
                 const term = try self.leaf(check.operand, null) orelse continue;
                 if (term != .input) continue;
-                const property = self.actual(term.input) orelse continue;
+                const property = try self.resolve(term.input, region, null) orelse continue;
                 if (property.kind == .custody and property.region == region) return true;
             }
             return false;
@@ -6025,11 +6200,11 @@ pub const EffectSummary = struct {
         pub fn post(self: BoundView, allocator: std.mem.Allocator, property: Property) !?ExitLeaf {
             var result: ?ExitLeaf = null;
             for (self.binding, 0..) |_, formal| {
-                const actual_property = self.actual(formal) orelse continue;
                 const input = self.effect.ports[formal];
-                if (!std.meta.eql(actual_property, property) or
-                    (input.kind != property.kind and !input.sharesFrontier(property))) continue;
+                if (input.kind != property.kind and !input.sharesFrontier(property)) continue;
                 if (self.effect.exitPreservesEntry(formal)) continue;
+                const actual_property = try self.resolve(formal, property.region, allocator) orelse continue;
+                if (!std.meta.eql(actual_property, property)) continue;
                 const value = try self.exit(allocator, formal) orelse return null;
                 if (self.retains(formal, property, value)) continue;
                 if (result) |previous| if (!std.meta.eql(previous, value)) return null;
@@ -6040,7 +6215,7 @@ pub const EffectSummary = struct {
 
         fn exit(self: BoundView, allocator: ?std.mem.Allocator, port: usize) !?ExitLeaf {
             return switch (try self.leaf(self.effect.outputs.items[port], allocator) orelse return null) {
-                .input => |index| .{ .entry = self.actual(index) orelse return null },
+                .input => |index| .{ .entry = try self.resolve(index, null, allocator) orelse return null },
                 // Identical to binding a storage name on the call edge.
                 // A captured selection denotes its entry origin, not the
                 // address of the temporary holding the reference.

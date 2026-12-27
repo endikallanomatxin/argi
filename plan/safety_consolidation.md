@@ -323,11 +323,35 @@ holder and any other fields available for their own cleanup.
   independent owners. The read inside the call succeeds. Using the saved
   observation afterwards must report an expired generation.
 
-The physical write needs an exact destination or a supported symbolic
-update. A selected field can lose custody only with a corresponding
-empty state and fresh version. This does not certify arbitrary
-conditional transfers between owners, or infer that two projected
-positions have independent grants.
+**Transfers through selected owners.** At `93958ce70`, branching around
+a transfer worked while passing the same choice of destination through
+a saved reference failed. The destination can already have a valid
+generation even though it has no occupant. Installing a value refreshes
+the selected observation. A saved copy from before destruction stays
+stale. The source loses its token and changes generation.
+
+* [434](../tests/feature_tests/ownership/434_conditional_owner_transfer/main.rg)
+  chooses the source and destination independently in a function with
+  two Boolean inputs. All four calls must destroy each item once. The
+  old destination captures expire before the transfer. The two new
+  captures must still update their own counters. Check the cleanup
+  order in native code and bytecode.
+* [435X](../tests/feature_tests/ownership/435X_conditional_owner_transfer_expired_capture/main.rg)
+  ends the generation of only the moved item's capture. The selected
+  destructor must reject the stale access.
+* The [frontend controls](../src/4_semantics/frontend_test_support.zig)
+  named `selected_vacancy` and `selected_collision` use the same function.
+  Its destination can alias the source on one path. Only that path must
+  report the overlap. Reusing an old view or filling the same destination
+  twice must fail at the offending operation.
+
+This [call proof](sparse_effect_graph.md#conditional-ownership-at-a-call)
+covers Boolean selections of typed local owners and the observations
+they carry. It does not show general transfers through opaque populations,
+conditionally selected owner subfields or arbitrary chains of indirect
+loads. Calling `deinit` directly on a conditionally returned pointer can
+still stop at unsupported projection. Keep that separate from automatic
+cleanup after a transfer.
 
 ### What to change next
 

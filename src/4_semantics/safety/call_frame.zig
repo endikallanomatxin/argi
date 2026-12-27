@@ -11,6 +11,7 @@ const OperandPort = @import("value_ports.zig").ValuePort(Graph.GlobalNodeId);
 
 pub const CallFrame = struct {
     graph: *const Graph.GlobalSemanticGraph,
+    layout: []const Port,
     owners: EntryOwners = .empty,
 
     const EntryOwners = std.AutoArrayHashMapUnmanaged(Property, EntryOwner);
@@ -24,7 +25,7 @@ pub const CallFrame = struct {
     const Claims = struct {
         uses: ?*const Use = null,
         outgoing: bool = false,
-        changed: bool = false,
+        needs_disposition: bool = false,
         renewed: bool = true,
         const Use = struct {
             when: []const EffectSummary.BoundView.Decisions.Choice,
@@ -74,15 +75,40 @@ pub const CallFrame = struct {
         }
     };
 
-    pub fn checkReturn(self: *const CallFrame, allocator: std.mem.Allocator, effect: *const EffectSummary, ports: []const Property, binding: []const u32, origins: []const ?@import("value_ports.zig").Selection) !void {
-        const owners = &self.owners;
-        var decisions: EffectSummary.BoundView.Decisions = .{};
+    pub fn checkReturn(self: *const CallFrame, allocator: std.mem.Allocator, effect: *const EffectSummary, caller: *const EffectSummary, normal: *const EffectSummary, binding: []const u32, origins: []const ?@import("value_ports.zig").Selection) !void {
+        var decisions: EffectSummary.BoundView.Decisions = .{ .normal = normal };
         defer decisions.deinit(allocator);
-        const view: EffectSummary.BoundView = .{ .effect = effect, .ports = ports, .binding = binding, .origins = origins, .decisions = &decisions };
-        try self.verifyBorrowedRecordEffects(view);
-        if (owners.count() == 0) return;
+        var view: EffectSummary.BoundView = .{ .effect = effect, .ports = caller.ports, .binding = binding, .origins = origins, .decisions = &decisions, .caller = caller };
         var paths = std.heap.ArenaAllocator.init(allocator);
         defer paths.deinit();
+        const arena = paths.allocator();
+        var support: std.ArrayList(EffectSummary.BoundView.SelectionSupport) = .empty;
+        defer support.deinit(allocator);
+        try view.collectOwners(allocator, &support);
+        view.support = support.items;
+        var extended: EntryOwners = .empty;
+        const owners = if (support.items.len == 0) &self.owners else blk: {
+            extended = try self.owners.clone(arena);
+            for (support.items) |link| {
+                if (!Property.isLexicalRegion(link.actual_region)) return error.UnsupportedProjection;
+                // Backing storage can also have a lexical coordinate.
+                // Only a value with a typed root is a lexical owner.
+                const root = Port.placeRoot(self.layout, link.actual_region) orelse {
+                    if (link.root != null) return error.UnsupportedProjection;
+                    continue;
+                };
+                const place = Port.view(self.layout, root.binding, &.{});
+                const token = Property{ .region = link.actual_region, .kind = .custody };
+                if (!std.meta.eql(try place.custody(), token)) return error.UnsupportedProjection;
+                if (!effect.requiresWrite(link.formal_region)) return error.UnsupportedBody;
+                const entry = try extended.getOrPut(arena, token);
+                if (!entry.found_existing) entry.value_ptr.* = .{ .source = .{ .place = place } };
+                entry.value_ptr.writable = true;
+            }
+            break :blk &extended;
+        };
+        try self.verifyBorrowedRecordEffects(view, owners);
+        if (owners.count() == 0) return;
         const claims = try paths.allocator().alloc(Claims, owners.count());
         @memset(claims, .{});
         var bits: std.ArrayList(bool) = .empty;
@@ -143,7 +169,7 @@ pub const CallFrame = struct {
                         place.renewed = false;
                     },
                 }
-                if (change != .preserved) place.changed = true;
+                if (change != .preserved and !try view.requiresVacantCustody(token.region)) place.needs_disposition = true;
                 if (!decisions.advance()) break;
             }
         }
@@ -157,11 +183,11 @@ pub const CallFrame = struct {
             };
             if (place.outgoing) {
                 if (!place.renewed or !try place.covered(allocator, &bits)) return error.UnsupportedBody;
-            } else if (place.changed and !try view.requiresVacantCustody(token.region)) return error.UnsupportedBody;
+            } else if (place.needs_disposition) return error.UnsupportedBody;
         }
     }
 
-    fn verifyBorrowedRecordEffects(self: *const CallFrame, view: EffectSummary.BoundView) !void {
+    fn verifyBorrowedRecordEffects(self: *const CallFrame, view: EffectSummary.BoundView, owners: *const EntryOwners) !void {
         const graph = self.graph;
         const effect = view.effect;
         for (view.binding, 0..) |coordinate, formal| {
@@ -184,7 +210,7 @@ pub const CallFrame = struct {
             const ty = graph.binding(local).ty;
             const transport = value_shape.transport(graph, ty);
             if (transport.movesOwner()) {
-                if (!self.owners.contains(.{ .region = actual.region, .kind = .custody })) return error.UnsupportedBody;
+                if (!owners.contains(.{ .region = actual.region, .kind = .custody })) return error.UnsupportedBody;
                 continue;
             }
             if (!transport.copiesObservations()) continue;
