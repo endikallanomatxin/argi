@@ -572,6 +572,25 @@ is guaranteed. A round trip move can restore custody while invalidating a
 saved observation. Keep [target coverage](reference_target_coverage.md)
 distinct from validity. Do not equate silent guards with safety checks.
 
+### Lifetime of a mutable graph
+
+Extend one exclusive builder over straight-line flow, including argument
+evaluation, ordinary calls and continuations. A call needs the reaching
+versions of the ports until all outputs and linear claims have been
+checked. Keep those roots in the same DAG. There is no need to publish
+and re-import the caller at each change of versions. Accumulate instructions
+against the ordered write frontier, committing simultaneous copies at the
+original instruction boundary. Keep shared headers immutable and reduce
+alternatives before the next demand or cyclic cut.
+
+Compare split and uninterrupted execution with aliased and independent
+bindings, intermediate failures, suspension and renewal. Measure prefix
+imports, exit materializations, seals and live memory separately from
+the number of paths. Use a single small call with a growing independent
+frame to distinguish reprocessing from physical incorporation. Keep the
+population closure gate independent of these costs. This change is
+confined to safety analysis after global semantizing.
+
 ### Linear transport
 
 Publication selects roots by property identity. The result order can

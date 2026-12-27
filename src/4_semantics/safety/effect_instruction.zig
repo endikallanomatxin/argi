@@ -177,10 +177,6 @@ pub const ObservationSource = struct {
     /// descendant needs their lifetimes but owns none of their tokens.
     projection: ?struct { member: ?*const Member, exact: bool = true } = null,
 
-    fn selectsContents(self: ObservationSource) bool {
-        return self.through != null or (self.originProperty() != null and self.projection != null and self.projection.?.member != null);
-    }
-
     pub fn originProperty(self: ObservationSource) ?Property {
         return .{ .region = self.bundle_region orelse return null, .kind = .reference_origin };
     }
@@ -492,19 +488,5 @@ pub const Instruction = struct {
             else => return false,
         };
         return true;
-    }
-
-    /// Snapshot copying alone is independent of the caller. A new
-    /// projection of a saved pointer needs its reaching memory version.
-    pub fn needsStorage(self: Instruction) bool {
-        return switch (self.operation) {
-            .access_observation => true,
-            .observe => |transfer| transfer.source.selectsContents() or switch (transfer.mode) {
-                .restrict, .select_slot => |bound| bound.selectsContents(),
-                .borrow => |loan| loan.bound.selectsContents(),
-                else => false,
-            },
-            else => false,
-        };
     }
 };

@@ -248,7 +248,10 @@ pub const EffectSummary = struct {
         effect: EffectSummary = .{},
         interned: std.AutoHashMapUnmanaged(Node, Id) = .empty,
         writes: std.AutoHashMapUnmanaged(u32, Write) = .empty,
-        entry: ?StorageVersions = null,
+        // The last committed roots stay addressable through the entire
+        // next transfer. Both vectors refer to this builder's local DAG.
+        previous: std.ArrayList(Id) = .empty,
+        streaming: bool = false,
         write_order: std.EnumArray(Property.Kind, WriteOrder) = .initFill(.{}),
         next_fresh: u32 = 0,
         scratch_index: ?Coordinates = null,
@@ -315,14 +318,95 @@ pub const EffectSummary = struct {
             self.checked_predicates.deinit(allocator);
             self.check_hashes.deinit(allocator);
             self.writes.deinit(allocator);
+            self.previous.deinit(allocator);
             if (self.scratch_index) |*index| index.deinit(allocator);
         }
 
         fn importPrefix(self: *Builder, allocator: std.mem.Allocator, prefix: *const EffectSummary) !struct { terms: TermCopy, passes: bool } {
-            var terms = try self.copyTerms(allocator, prefix, null, null, null, null, null);
+            var terms = try self.copyTerms(allocator, prefix, null, null, null, null);
             errdefer terms.deinit(allocator);
             _ = try terms.reduce(self, allocator);
             return .{ .terms = terms, .passes = try terms.recordChecks(self, allocator, prefix) };
+        }
+
+        // Import a frozen predecessor once, including its ordered facts.
+        // Subsequent instructions and calls advance roots in this DAG.
+        fn openPrefix(self: *Builder, allocator: std.mem.Allocator, prefix: *const EffectSummary) !void {
+            var imported = try self.importPrefix(allocator, prefix);
+            defer imported.terms.deinit(allocator);
+            if (!imported.passes or !prefix.has_normal_exit) return self.stop();
+            self.effect.checks_only = prefix.checks_only;
+            try self.effect.outputs.ensureTotalCapacityPrecise(allocator, prefix.outputs.items.len);
+            for (prefix.outputs.items) |root| {
+                const value = imported.terms.root(root);
+                self.addRoot(value);
+                self.effect.outputs.appendAssumeCapacity(value);
+            }
+        }
+
+        // Roots of the old version need no use counts during a transfer.
+        // Only seal can reclaim terms, after the last read of that version.
+        fn advance(self: *Builder) void {
+            std.debug.assert(!self.streaming and self.effect.has_normal_exit);
+            std.mem.swap(std.ArrayList(Id), &self.previous, &self.effect.outputs);
+            for (self.previous.items) |value| self.removeRoot(value);
+            self.effect.outputs.clearRetainingCapacity();
+            self.writes.clearRetainingCapacity();
+            self.write_order = .initFill(.{});
+        }
+
+        fn stop(self: *Builder) void {
+            self.effect.has_normal_exit = false;
+            self.streaming = false;
+        }
+
+        fn extend(self: *Builder, allocator: std.mem.Allocator, instructions: anytype) !void {
+            if (!self.effect.has_normal_exit) return;
+            if (!self.streaming) {
+                self.advance();
+                self.streaming = true;
+            }
+            const coordinates = try self.effect.portIndex(allocator, &self.scratch_index);
+            if (!try applyStream(self, allocator, coordinates, instructions)) self.stop();
+        }
+
+        fn instructionsFrom(self: *Builder, allocator: std.mem.Allocator, ops: []const elementary.Instruction) !void {
+            if (ops.len == 0) return;
+            var stream: elementary.Instruction.Cursor = .{ .remaining = ops };
+            try self.extend(allocator, &stream);
+        }
+
+        // Calls observe all argument versions simultaneously. Completing
+        // that vector does not discard the use index or replay checks.
+        fn flush(self: *Builder, allocator: std.mem.Allocator) !void {
+            if (!self.streaming) return;
+            self.streaming = false;
+            const ports = self.effect.ports;
+            try self.effect.outputs.ensureTotalCapacityPrecise(allocator, ports.len);
+            for (ports, 0..) |_, port|
+                try self.appendOutput(allocator, try self.read(allocator, @intCast(port), ports));
+            self.effect.checks_only = self.effect.checks_only and self.writes.count() == 0;
+        }
+
+        fn open(allocator: std.mem.Allocator, effect: *const EffectSummary) !Builder {
+            var builder = try init(allocator, effect.ports, effect);
+            errdefer builder.deinit(allocator);
+            try builder.openPrefix(allocator, effect);
+            return builder;
+        }
+
+        fn deinit(self: *Builder, allocator: std.mem.Allocator) void {
+            self.deinitScratch(allocator);
+            self.effect.deinit(allocator);
+        }
+
+        // A shared cut or a change of coordinate system needs an independent
+        // graph. Never retain a view into mutable arrays across this boundary.
+        fn freeze(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            const result = try self.seal(allocator);
+            self.deinitScratch(allocator);
+            self.* = .{};
+            return result;
         }
 
         fn enqueueUnreferenced(self: *Builder, id: Id) void {
@@ -829,7 +913,10 @@ pub const EffectSummary = struct {
         }
 
         fn appendOutput(self: *Builder, allocator: std.mem.Allocator, original: Id) !void {
-            const root = self.followKnownDecision(original);
+            // Both a local write and a call can expose an earlier occurrence
+            // of the same decision below an unrelated selection. Eliminate
+            // impossible arms before testing the root for a surviving duty.
+            const root = self.followKnownDecision(try self.reduceDecisionRoot(allocator, original));
             const port = self.effect.outputs.items.len;
             // Raw term graphs can publish roots before assigning ports.
             const grant = port < self.effect.ports.len and self.effect.ports[port].kind.isGrant();
@@ -1156,12 +1243,12 @@ pub const EffectSummary = struct {
                 try self.redirect(builder, allocator, local, producer);
             }
 
-            fn connectEntries(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, caller: ?*const EffectSummary, prior: ?*const TermCopy) !void {
+            fn connectEntries(self: *TermCopy, builder: *Builder, allocator: std.mem.Allocator, entry: ?[]const Id) !void {
                 for (self.inputs.items) |input| {
                     const node = builder.effect.nodes.items[@intFromEnum(input)];
                     const port = node.input;
-                    const producer = boundControl(port) orelse if (caller) |summary|
-                        prior.?.root(summary.outputs.items[port])
+                    const producer = boundControl(port) orelse if (entry) |versions|
+                        versions[port]
                     else
                         continue;
                     try self.redirect(builder, allocator, input, producer);
@@ -1251,7 +1338,7 @@ pub const EffectSummary = struct {
 
         // Substitute a Boolean producer into a control decision. Share the
         // arms and rebuild only decisions in the substituted predicate.
-        fn graftControl(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, caller: *const EffectSummary, condition: Id, arms: @FieldType(Node, "select")) !Id {
+        fn graftControl(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, condition: Id, arms: @FieldType(Node, "select")) !Id {
             var results: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer results.deinit(allocator);
             var pending: std.ArrayList(Id) = .empty;
@@ -1259,7 +1346,7 @@ pub const EffectSummary = struct {
             try pending.append(allocator, condition);
             while (pending.items.len != 0) {
                 const id = pending.items[pending.items.len - 1];
-                var node = caller.nodes.items[@intFromEnum(id)];
+                var node = self.effect.nodes.items[@intFromEnum(id)];
                 const value = switch (node) {
                     .constant => |value| if (value) arms.value else arms.fallback,
                     .input => |port| value: {
@@ -1287,10 +1374,9 @@ pub const EffectSummary = struct {
             return results.get(condition).?;
         }
 
-        fn readSelectedEntry(self: *Builder, allocator: std.mem.Allocator, caller: *const EffectSummary, prior: *const TermCopy, source: Selection, selection: StorageSelection.Operation) !Id {
-            const coordinates = &caller.interface_owner.?.coordinates.?;
-            const versions: StorageVersions = .{ .exits = caller.outputs.items, .copy = prior };
-            return StorageSelection.readPath(self, allocator, coordinates, versions, source, selection);
+        fn readSelectedEntry(self: *Builder, allocator: std.mem.Allocator, source: Selection, selection: StorageSelection.Operation) !Id {
+            const coordinates = &self.effect.interface_owner.?.coordinates.?;
+            return StorageSelection.readPath(self, allocator, coordinates, self.previous.items, source, selection);
         }
 
         // An occupied loan names the selected element, with an additional
@@ -1395,7 +1481,7 @@ pub const EffectSummary = struct {
             return self.recordCheck(allocator, .{ .operand = condition, .expected = true, .origin = origin });
         }
 
-        fn requireSeparateBacking(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, caller: *const EffectSummary, prior: *const TermCopy, origins: []const ?Selection, destination: u32, diagnostic: DiagnosticId) !bool {
+        fn requireSeparateBacking(self: *Builder, allocator: std.mem.Allocator, copy: *TermCopy, origins: []const ?Selection, destination: u32, diagnostic: DiagnosticId) !bool {
             var visited: std.AutoHashMapUnmanaged(Property, void) = .empty;
             defer visited.deinit(allocator);
             const backing = try self.intern(allocator, .{ .storage_identity = destination });
@@ -1403,7 +1489,7 @@ pub const EffectSummary = struct {
                 const source = maybe_origin orelse continue;
                 var path = source;
                 if (path.nextLoad() == null and (try visited.getOrPut(allocator, source.origin)).found_existing) continue;
-                const selected = try self.readSelectedEntry(allocator, caller, prior, source, .containing_storage);
+                const selected = try self.readSelectedEntry(allocator, source, .containing_storage);
                 const collision = try self.graftStoragePredicate(allocator, copy, selected, backing, .{
                     .read = destination,
                     .write = destination,
@@ -1420,13 +1506,13 @@ pub const EffectSummary = struct {
             return true;
         }
 
-        fn boundStorageIdentity(self: *Builder, allocator: std.mem.Allocator, call: CallBinding, caller: *const EffectSummary, prior: *const TermCopy, binding: []const u32, formal: u32) !Id {
+        fn boundStorageIdentity(self: *Builder, allocator: std.mem.Allocator, call: CallBinding, binding: []const u32, formal: u32) !Id {
             const port = binding[formal];
             // Authority predicates compare grant holders. A derived
             // observation still has its own identity in every other use.
             if (call.origin(formal)) |origin| {
                 if (port >= self.effect.ports.len or !self.effect.ports[port].kind.isGrant())
-                    return self.readSelectedEntry(allocator, caller, prior, origin, .identity);
+                    return self.readSelectedEntry(allocator, origin, .identity);
             }
             if (port >= self.effect.ports.len) return error.InvalidInterface;
             return self.intern(allocator, .{ .storage_identity = port });
@@ -1440,7 +1526,7 @@ pub const EffectSummary = struct {
 
         // Copy the reduced data dependencies with local identities and
         // enqueue predicates affected by the new interface.
-        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, prefix: ?*const EffectSummary, projection: ?Import, call: ?CallBinding, prior: ?*const TermCopy) !TermCopy {
+        fn copyTerms(self: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, binding: ?[]const u32, entry: ?[]const Id, projection: ?Import, call: ?CallBinding) !TermCopy {
             const live = if (projection != null and projection.? == .live) projection.?.live else null;
             const aligned = if (projection != null and projection.? == .sibling) projection.?.sibling else null;
             const start = self.effect.nodes.items.len;
@@ -1501,10 +1587,10 @@ pub const EffectSummary = struct {
                             .input => if (source.ports[formal].kind == .authority and
                                 binding.?[formal] < self.effect.ports.len and
                                 try source.onlySuspendsWrite(allocator, formal))
-                                try self.callEntry(allocator, prefix, prior.?, binding.?[formal])
+                                try self.callEntry(allocator, binding.?[formal])
                             else
-                                try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .{ .read = source.ports[formal].kind }),
-                            .storage_identity => try self.readSelectedEntry(allocator, prefix.?, prior.?, origin, .identity),
+                                try self.readSelectedEntry(allocator, origin, .{ .read = source.ports[formal].kind }),
+                            .storage_identity => try self.readSelectedEntry(allocator, origin, .identity),
                             else => return error.UnsupportedBody,
                         };
                         copy.translation.appendAssumeCapacity(value);
@@ -1514,8 +1600,8 @@ pub const EffectSummary = struct {
                         (options.origin(node.select.read) != null or options.origin(node.select.write) != null))
                     {
                         const select = node.select;
-                        const left = try self.boundStorageIdentity(allocator, options, prefix.?, prior.?, binding.?, select.read);
-                        const right = try self.boundStorageIdentity(allocator, options, prefix.?, prior.?, binding.?, select.write);
+                        const left = try self.boundStorageIdentity(allocator, options, binding.?, select.read);
+                        const right = try self.boundStorageIdentity(allocator, options, binding.?, select.write);
                         copy.translation.appendAssumeCapacity(try self.graftStoragePredicate(allocator, &copy, left, right, select));
                         continue;
                     }
@@ -1544,14 +1630,14 @@ pub const EffectSummary = struct {
                             select.write = coordinates[select.write];
                         }
                         if (select.control and boundControl(select.read) == null) {
-                            if (prefix) |caller| {
-                                const condition = caller.outputs.items[select.read];
-                                const control = caller.nodes.items[@intFromEnum(condition)];
+                            if (entry) |versions| {
+                                const condition = versions[select.read];
+                                const control = self.effect.nodes.items[@intFromEnum(condition)];
                                 select.read = switch (control) {
                                     .input => |port| port,
                                     .constant => |value| literalControlBinding(value),
                                     .select => {
-                                        const id = try self.graftControl(allocator, &copy, caller, condition, select.*);
+                                        const id = try self.graftControl(allocator, &copy, condition, select.*);
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
@@ -1572,7 +1658,7 @@ pub const EffectSummary = struct {
                     const next = std.math.add(u32, name.*, 1) catch return error.GraphTooLarge;
                     self.next_fresh = @max(self.next_fresh, next);
                 }
-                const connects = node == .input and (prefix != null or boundControl(node.input) != null);
+                const connects = node == .input and (entry != null or boundControl(node.input) != null);
                 const id = try self.stageCopiedTerm(allocator, &copy, node, connects, changed, source.owner == null);
                 copy.translation.appendAssumeCapacity(id);
             }
@@ -1720,6 +1806,7 @@ pub const EffectSummary = struct {
         }
 
         fn seal(self: *Builder, allocator: std.mem.Allocator) !EffectSummary {
+            try self.flush(allocator);
             if (self.returns_grants) self.projectReturns();
             // A terminal path can still invalidate a hidden observation.
             // Silent guards after the last observable effect are irrelevant.
@@ -1829,8 +1916,8 @@ pub const EffectSummary = struct {
             try self.effect.nodes.shrinkAndFreePrecise(allocator, live_len);
         }
 
-        fn callEntry(self: *Builder, allocator: std.mem.Allocator, prefix: ?*const EffectSummary, prior: *const TermCopy, port: u32) !Id {
-            if (prefix) |effect| return prior.root(effect.outputs.items[port]);
+        fn callEntry(self: *Builder, allocator: std.mem.Allocator, port: u32) !Id {
+            if (self.previous.items.len != 0) return self.previous.items[port];
             return self.intern(allocator, .{ .input = port });
         }
 
@@ -1923,7 +2010,7 @@ pub const EffectSummary = struct {
         }
 
         fn read(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property) !Id {
-            return self.readFrom(allocator, port, ports, if (self.entry) |entry| entry.at(port) else null);
+            return self.readFrom(allocator, port, ports, if (self.previous.items.len != 0) self.previous.items[port] else null);
         }
 
         fn readFrom(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property, base: ?Id) !Id {
@@ -2197,19 +2284,9 @@ pub const EffectSummary = struct {
         var builder = try Builder.init(allocator, ports, interface);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
-        // An open stream reads its interface. A connected stream instead
-        // reads the arriving definitions beneath its own pending writes.
-        var imported = if (prefix) |prior| try builder.importPrefix(allocator, prior) else null;
-        defer if (imported) |*entry| entry.terms.deinit(allocator);
-        if (imported) |*entry| {
-            if (!entry.passes) return builder.sealTerminal(allocator);
-            builder.entry = .{ .exits = prefix.?.outputs.items, .copy = &entry.terms };
-        }
-        const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
-        if (!try applyStream(&builder, allocator, coordinates, instructions)) return builder.sealTerminal(allocator);
-        for (ports, 0..) |_, port|
-            try builder.appendOutput(allocator, try builder.read(allocator, @intCast(port), ports));
-        builder.effect.checks_only = builder.writes.count() == 0 and (prefix == null or prefix.?.checks_only);
+        builder.effect.checks_only = true;
+        if (prefix) |prior| try builder.openPrefix(allocator, prior);
+        try builder.extend(allocator, instructions);
         return builder.seal(allocator);
     }
 
@@ -2677,6 +2754,30 @@ pub const EffectSummary = struct {
     }
 
     fn composeBoundPorts(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, call: CallBinding) !EffectSummary {
+        var plan = try self.planBinding(allocator, ports, binding, prefix, call);
+        defer plan.deinit(allocator);
+        if (plan.positional) {
+            if (prefix) |prior| return prior.thenCompatible(allocator, self, diagnostics);
+            if (diagnostics) |remap| return self.bindDiagnostics(allocator, remap);
+            return self.share();
+        }
+        if (prefix) |prior| {
+            if (prior.owner != null and (!prior.has_normal_exit or plan.unchanged)) return prior.share();
+        }
+        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, null, plan.live, call);
+    }
+
+    const BindingPlan = struct {
+        positional: bool = false,
+        unchanged: bool = false,
+        live: ?std.DynamicBitSetUnmanaged = null,
+
+        fn deinit(self: *BindingPlan, allocator: std.mem.Allocator) void {
+            if (self.live) |*roots| roots.deinit(allocator);
+        }
+    };
+
+    fn planBinding(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, call: CallBinding) !BindingPlan {
         const input_count = call.input_count;
         const origins = call.origins;
         if (prefix) |effect| {
@@ -2690,13 +2791,11 @@ pub const EffectSummary = struct {
         if (origins.len == 0 and !has_linear_results and self.owner != null and self.ports.len == ports.len) positional: {
             for (binding, self.ports, ports, 0..) |index, formal, actual, position|
                 if (index != position or !std.meta.eql(formal, actual)) break :positional;
-            if (prefix) |prior| return prior.thenCompatible(allocator, self, diagnostics);
-            if (diagnostics) |remap| return self.bindDiagnostics(allocator, remap);
-            return self.share();
+            return .{ .positional = true };
         }
         // A published prefix already certifies an identical interface.
         // Only a new interface needs a uniqueness index.
-        if (prefix == null or prefix.?.owner == null) {
+        if (prefix == null or prefix.?.interface_owner == null) {
             var coordinates: std.AutoHashMapUnmanaged(Property, void) = .empty;
             defer coordinates.deinit(allocator);
             for (ports) |port| {
@@ -2803,7 +2902,6 @@ pub const EffectSummary = struct {
         }
 
         var live: ?std.DynamicBitSetUnmanaged = null;
-        defer if (live) |*roots| roots.deinit(allocator);
         // An unchanged selected exit is supplied by the caller's frame.
         // Importing it as a read would demand a concrete referent even for
         // pure forwarding. Checks and changed exits still root their inputs.
@@ -2815,14 +2913,7 @@ pub const EffectSummary = struct {
             live = try self.checkLocalProjection(allocator, if (partial) input_count else self.ports.len, binding, .{ .origins = origins });
         }
 
-        // A terminal prefix or an identity suffix leaves the prefix intact.
-        // Validate the substitution above before reusing its publication.
-        if (prefix) |prior| {
-            if (prior.owner != null and (!prior.has_normal_exit or (self.identity and !has_linear_results)))
-                return prior.share();
-        }
-
-        return self.composeTerms(allocator, ports, binding, prefix, diagnostics, null, live, call);
+        return .{ .unchanged = self.identity and !has_linear_results, .live = live };
     }
 
     const CallBinding = struct {
@@ -2872,36 +2963,37 @@ pub const EffectSummary = struct {
         var builder = try Builder.init(allocator, ports, prefix);
         errdefer builder.effect.deinit(allocator);
         defer builder.deinitScratch(allocator);
-        var prior: Builder.TermCopy = undefined;
-        var has_prior = false;
-        defer if (has_prior) prior.deinit(allocator);
-        if (prefix) |effect| {
-            const imported_prefix = try builder.importPrefix(allocator, effect);
-            prior = imported_prefix.terms;
-            has_prior = true;
-            if (!imported_prefix.passes) return builder.sealTerminal(allocator);
-            if (!effect.has_normal_exit) {
-                builder.effect.has_normal_exit = false;
-                return builder.seal(allocator);
-            }
-        }
-        var imported = try builder.copyTerms(allocator, self, substitution, prefix, if (live) |mask| .{ .live = mask } else null, call, if (has_prior) &prior else null);
+        builder.effect.checks_only = true;
+        if (prefix) |effect| try builder.openPrefix(allocator, effect);
+        try self.extendTerms(allocator, &builder, substitution, diagnostics, projection, live, call);
+        return builder.seal(allocator);
+    }
+
+    // The callee is immutable. Its inputs are bound to one version of
+    // the active caller, even when two result ports alias input storage.
+    fn extendTerms(self: *const EffectSummary, allocator: std.mem.Allocator, builder: *Builder, substitution: ?[]const u32, diagnostics: ?DiagnosticBinding, projection: ?BoundaryProjection, live: ?std.DynamicBitSetUnmanaged, call: ?CallBinding) !void {
+        try builder.flush(allocator);
+        if (!builder.effect.has_normal_exit) return;
+        builder.advance();
+        const ports = builder.effect.ports;
+        const entry = if (builder.previous.items.len == 0) null else builder.previous.items;
+        var imported = try builder.copyTerms(allocator, self, substitution, entry, if (live) |mask| .{ .live = mask } else null, call);
         defer imported.deinit(allocator);
-        try imported.connectEntries(&builder, allocator, prefix, if (prefix != null) &prior else null);
-        _ = try imported.reduce(&builder, allocator);
+        try imported.connectEntries(builder, allocator, entry);
+        _ = try imported.reduce(builder, allocator);
         builder.diagnostic_binding = diagnostics;
-        if (!try imported.recordChecks(&builder, allocator, self))
-            return builder.sealTerminal(allocator);
+        defer builder.diagnostic_binding = null;
+        if (!try imported.recordChecks(builder, allocator, self))
+            return builder.stop();
         if (!self.has_normal_exit) {
             if (call) |options| if (options.origins.len != 0) {
-                if (!try self.bindLifetimes(allocator, prefix.?, substitution.?, options, &builder, &prior, &imported))
-                    return builder.sealTerminal(allocator);
+                if (!try self.bindLifetimes(allocator, substitution.?, options, builder, &imported))
+                    return builder.stop();
             };
-            builder.effect.has_normal_exit = false;
-            return builder.seal(allocator);
+            return builder.stop();
         }
         builder.diagnostic_binding = null;
-        builder.effect.checks_only = self.checks_only and (if (prefix) |prior_effect| prior_effect.checks_only else true);
+        builder.effect.checks_only = self.checks_only and builder.effect.checks_only;
         if (substitution == null or projection != null) {
             // A projection is injective. Unlike an arbitrary call binding it
             // cannot introduce new aliases or merge two formal updates.
@@ -2927,16 +3019,16 @@ pub const EffectSummary = struct {
                         if (other >= ports.len) return error.ObservableInput;
                         const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                         if (!try builder.requireSeparate(allocator, coordinates, .{ ports[to], ports[other] }, .identity, frame.preserve))
-                            return builder.sealTerminal(allocator);
+                            return builder.stop();
                     }
                 }
                 const value = if (frame != .publish)
                     try builder.intern(allocator, .{ .input = @intCast(to) })
                 else
-                    try builder.reduceDecisionRoot(allocator, imported.root(self.outputs.items[from]));
+                    imported.root(self.outputs.items[from]);
                 try builder.appendOutput(allocator, value);
             }
-            return builder.seal(allocator);
+            return;
         }
         const binding = substitution.?;
         if (call) |results| {
@@ -2948,13 +3040,13 @@ pub const EffectSummary = struct {
                 const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                 for (kinds, &terms) |kind, *term| {
                     const port = coordinates.get(.{ .region = ports[actual].region, .kind = kind }) orelse return error.InvalidInterface;
-                    term.* = try builder.callEntry(allocator, prefix, &prior, port);
+                    term.* = try builder.callEntry(allocator, port);
                 }
                 if (!try builder.requireVacantStorage(allocator, terms[0], terms[1], terms[2], origin))
-                    return builder.sealTerminal(allocator);
+                    return builder.stop();
                 if (results.origins.len != 0 and
-                    !try builder.requireSeparateBacking(allocator, &imported, prefix.?, &prior, results.origins, actual, origin))
-                    return builder.sealTerminal(allocator);
+                    !try builder.requireSeparateBacking(allocator, &imported, results.origins, actual, origin))
+                    return builder.stop();
             }
         }
         const exits = try allocator.alloc(?Id, ports.len);
@@ -2973,10 +3065,10 @@ pub const EffectSummary = struct {
             const kind = self.ports[formal].kind;
             if (call) |results| {
                 if (formal >= results.input_count and (kind == .value_custody or kind.isReceipt())) {
-                    const previous = exits[port] orelse try builder.callEntry(allocator, prefix, &prior, port);
+                    const previous = exits[port] orelse try builder.callEntry(allocator, port);
                     const diagnostic = results.diagnostic orelse return error.MissingResultVacancyDiagnostic;
                     if (!try builder.checkAvailability(allocator, previous, kind, false, diagnostic))
-                        return builder.sealTerminal(allocator);
+                        return builder.stop();
                 }
             }
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
@@ -3024,12 +3116,11 @@ pub const EffectSummary = struct {
         defer selected_writes.deinit(allocator);
         if (views) {
             const options = call.?;
-            const caller = prefix.?;
             builder.diagnostic_binding = diagnostics;
-            if (!try self.bindLifetimes(allocator, caller, binding, options, &builder, &prior, &imported))
-                return builder.sealTerminal(allocator);
+            if (!try self.bindLifetimes(allocator, binding, options, builder, &imported))
+                return builder.stop();
             builder.diagnostic_binding = null;
-            const coordinates = &caller.interface_owner.?.coordinates.?;
+            const coordinates = &builder.effect.interface_owner.?.coordinates.?;
             for (options.origins, 0..) |maybe_origin, formal| {
                 const origin = maybe_origin orelse continue;
                 if (binding[formal] != symbolic_storage or self.exitPreservesEntry(formal) or self.reflectsWrites(formal)) continue;
@@ -3045,7 +3136,7 @@ pub const EffectSummary = struct {
                 }
                 if (origin.through != null) return error.UnsupportedProjection;
                 const source = coordinates.get(origin.origin) orelse return error.InvalidInterface;
-                const location = prior.root(caller.outputs.items[source]);
+                const location = builder.previous.items[source];
                 const value = try builder.reduceDecisionRoot(allocator, imported.root(self.outputs.items[formal]));
                 try selected_writes.append(allocator, .{
                     .property = property,
@@ -3063,22 +3154,21 @@ pub const EffectSummary = struct {
             const staged = views and property.kind == .authority and builder.write_order.get(.authority).first != null;
             var output = (if (staged) null else exits[index]) orelse build: {
                 const port = std.math.cast(u32, index) orelse return error.GraphTooLarge;
-                const base = if (prefix) |effect| prior.root(effect.outputs.items[index]) else null;
+                const base = if (entry) |versions| versions[index] else null;
                 break :build try builder.readFrom(allocator, port, ports, base);
             };
             for (selected_writes.items) |write| {
-                const caller = prefix.?;
-                const coordinates = &caller.interface_owner.?.coordinates.?;
+                const coordinates = &builder.effect.interface_owner.?.coordinates.?;
                 // Resolve the write at its source place. A destination
                 // can expose that same state under a different layout.
                 // A detached observation has a backing bit but no place.
                 if (write.property.kind == property.kind) {
                     if (write.member == null and !coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
                 } else if (!write.property.sharesFrontier(property)) continue;
-                output = try mapTerms(&builder, allocator, write.location, StorageSelection{
+                output = try mapTerms(builder, allocator, write.location, StorageSelection{
                     .member = write.member,
                     .selection = .{ .write = .{ .kind = write.property.kind, .destination = @intCast(index), .value = write.value } },
-                    .versions = .{ .exits = caller.outputs.items, .copy = &prior },
+                    .versions = builder.previous.items,
                     .coordinates = coordinates,
                     .missing = output,
                     .require_storage = true,
@@ -3093,17 +3183,17 @@ pub const EffectSummary = struct {
         if (call != null) {
             for (ports, 0..) |property, actual| {
                 if (property.kind != .reference_origin) continue;
-                if (exits[actual] == null and (prefix == null or
-                    builder.effect.outputs.items[actual] == prior.root(prefix.?.outputs.items[actual]))) continue;
+                if (exits[actual] == null and (entry == null or
+                    builder.effect.outputs.items[actual] == entry.?[actual])) continue;
                 const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
                 const region = ports[actual].region;
                 if (coordinates.contains(.{ .region = region, .kind = .generation })) continue;
                 const backing = coordinates.get(.{ .region = region, .kind = .backing_valid }) orelse continue;
                 if (exits[backing] != null) continue;
                 const outputs = builder.effect.outputs.items;
-                const validity = try mapTerms(&builder, allocator, outputs[actual], StorageSelection{
+                const validity = try mapTerms(builder, allocator, outputs[actual], StorageSelection{
                     .selection = .{ .read = .backing_valid },
-                    .versions = .{ .exits = outputs },
+                    .versions = outputs,
                     .coordinates = coordinates,
                     .missing = .no,
                 }, &selection_cache);
@@ -3112,14 +3202,14 @@ pub const EffectSummary = struct {
                 try builder.reduceBounds(allocator, backing);
             }
         }
-        return builder.seal(allocator);
+        return;
     }
 
     // The caller can supply a restriction unknown to the lender. Check
     // the frame even on terminal paths. A returned suspension protects
     // each bound with the same receipt, without lending its contents.
-    fn bindLifetimes(self: *const EffectSummary, allocator: std.mem.Allocator, caller: *const EffectSummary, binding: []const u32, call: CallBinding, builder: *Builder, prefix_terms: *const Builder.TermCopy, imported: *const Builder.TermCopy) !bool {
-        const coordinates = &caller.interface_owner.?.coordinates.?;
+    fn bindLifetimes(self: *const EffectSummary, allocator: std.mem.Allocator, binding: []const u32, call: CallBinding, builder: *Builder, imported: *const Builder.TermCopy) !bool {
+        const coordinates = &builder.effect.interface_owner.?.coordinates.?;
         var scratch: ?Coordinates = null;
         defer if (scratch) |*index| index.deinit(allocator);
         for (call.origins, 0..) |maybe_source, formal| {
@@ -3134,24 +3224,24 @@ pub const EffectSummary = struct {
                     break check;
             } else null;
             if (lending == null and !pending) continue;
-            if (binding[formal] >= caller.ports.len) return error.UnsupportedInheritedAccess;
+            if (binding[formal] >= builder.effect.ports.len) return error.UnsupportedInheritedAccess;
             const port = coordinates.get(source.origin) orelse return error.InvalidInterface;
-            const target = caller.ports[binding[formal]].region;
+            const target = builder.effect.ports[binding[formal]].region;
             // Each reaching view has this same grant holder. Only the
             // other leaves can add lifetime duties. A join protects their
             // union, without enumerating paths or duplicating a shared DAG.
             var support: std.AutoArrayHashMapUnmanaged(Id, void) = .empty;
             defer support.deinit(allocator);
-            try support.put(allocator, caller.outputs.items[port], {});
+            try support.put(allocator, builder.previous.items[port], {});
             var i: usize = 0;
             while (i < support.count()) : (i += 1) {
-                const node = caller.nodes.items[@intFromEnum(support.keys()[i])];
+                const node = builder.effect.nodes.items[@intFromEnum(support.keys()[i])];
                 switch (node) {
                     .interior, .lifetime_root => |base| try support.put(allocator, base, {}),
                     .projected => |parts| try support.put(allocator, parts[1], {}),
                     .restricted, .borrowed, .dependent, .select => for (node.operands()) |part| try support.put(allocator, part.?, {}),
                     else => {
-                        const anchor = selectedStorageRegion(caller.ports, coordinates, node) orelse return error.UnsupportedInheritedAccess;
+                        const anchor = selectedStorageRegion(builder.effect.ports, coordinates, node) orelse return error.UnsupportedInheritedAccess;
                         if (anchor == target) continue;
                         const holder = coordinates.get(.{ .region = anchor, .kind = .authority }) orelse return error.UnsupportedInheritedAccess;
                         // A hidden dependency must stay in the frame. An
@@ -3160,14 +3250,14 @@ pub const EffectSummary = struct {
                         for (binding[0..call.input_count], 0..) |actual, input| {
                             if (input == formal or self.ports[input].kind != .authority or actual == absent_input or
                                 try self.preservesGrant(allocator, input, .lifetime)) continue;
-                            if (actual >= caller.ports.len) return error.UnsupportedInheritedAccess;
-                            if (builder.known_alias.relation(anchor, caller.ports[actual].region, .overlap) == false) continue;
+                            if (actual >= builder.effect.ports.len) return error.UnsupportedInheritedAccess;
+                            if (builder.known_alias.relation(anchor, builder.effect.ports[actual].region, .overlap) == false) continue;
                             const requirement = lending orelse return error.UnsupportedInheritedAccess;
                             const site = requirement.origin orelse return error.InvalidInterface;
-                            if (!try builder.requireSeparate(allocator, coordinates, .{ caller.ports[holder], caller.ports[actual] }, .overlap, site)) return false;
+                            if (!try builder.requireSeparate(allocator, coordinates, .{ builder.effect.ports[holder], builder.effect.ports[actual] }, .overlap, site)) return false;
                         }
                         if (!pending) continue;
-                        var previous = try builder.readFrom(allocator, holder, caller.ports, prefix_terms.root(caller.outputs.items[holder]));
+                        var previous = try builder.readFrom(allocator, holder, builder.effect.ports, builder.previous.items[holder]);
                         var grant = self.outputs.items[formal];
                         while (self.nodes.items[@intFromEnum(grant)] == .suspended) {
                             const loan = self.nodes.items[@intFromEnum(grant)].suspended;
@@ -3228,18 +3318,6 @@ pub const EffectSummary = struct {
 
     const EffectKey = struct { hash: u64, collision: usize = 0 };
     const EffectIndex = std.AutoHashMapUnmanaged(EffectKey, usize);
-
-    /// Compute the selected property's reaching value by substituting the
-    /// leaves of the location term. Only origins in that term are visited.
-    /// A location with no storage version yields the supplied missing value.
-    const StorageVersions = struct {
-        exits: []const Id,
-        copy: ?*const Builder.TermCopy = null,
-
-        fn at(self: StorageVersions, port: usize) Id {
-            return if (self.copy) |copy| copy.root(self.exits[port]) else self.exits[port];
-        }
-    };
 
     // Project the same saved term for three different questions. A
     // restricted view still names the target. An owned field has its
@@ -3409,13 +3487,13 @@ pub const EffectSummary = struct {
 
         selection: Operation,
         member: ?*const Member = null,
-        versions: ?StorageVersions = null,
+        versions: ?[]const Id = null,
         coordinates: *const Coordinates,
         missing: ?Id,
         require_storage: bool = false,
         checked_inputs: ?[]const u32 = null,
 
-        fn readPath(builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, versions: ?StorageVersions, source: Selection, operation: Operation) !Id {
+        fn readPath(builder: *Builder, allocator: std.mem.Allocator, coordinates: *const Coordinates, versions: ?[]const Id, source: Selection, operation: Operation) !Id {
             var path = source;
             var query: StorageSelection = .{
                 .selection = .{ .read = .reference_origin },
@@ -3488,7 +3566,7 @@ pub const EffectSummary = struct {
         }
 
         fn readPort(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, port: u32) !Id {
-            if (self.versions) |versions| return versions.at(port);
+            if (self.versions) |versions| return versions[port];
             return builder.read(allocator, port, builder.effect.ports);
         }
 
@@ -4344,10 +4422,10 @@ pub const EffectSummary = struct {
             var builder = try Builder.init(allocator, first.ports, first);
             errdefer builder.effect.deinit(allocator);
             defer builder.deinitScratch(allocator);
-            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null, null);
+            var yes = try builder.copyTerms(allocator, yes_effect, null, null, null, null);
             defer yes.deinit(allocator);
             _ = try yes.reduce(&builder, allocator);
-            var no = try builder.copyTerms(allocator, no_effect, null, null, null, null, null);
+            var no = try builder.copyTerms(allocator, no_effect, null, null, null, null);
             defer no.deinit(allocator);
             _ = try no.reduce(&builder, allocator);
             for (yes_effect.checks.items[0..common]) |check| {
@@ -4770,12 +4848,19 @@ pub const EffectSummary = struct {
         }
 
         fn apply(call: CallTransition, allocator: std.mem.Allocator, incoming: *const EffectSummary, callee: *const EffectSummary) !EffectSummary {
+            var builder = try Builder.open(allocator, incoming);
+            defer builder.deinit(allocator);
+            try call.extend(allocator, &builder, callee);
+            return builder.freeze(allocator);
+        }
+
+        fn extend(call: CallTransition, allocator: std.mem.Allocator, builder: *Builder, callee: *const EffectSummary) !void {
             if (call.input_count > callee.ports.len or (call.origins.len != 0 and call.origins.len != call.input_count) or call.coordinates.len != callee.ports.len)
                 return error.InvalidInterface;
-            var evaluated = if (call.arguments.len == 0) incoming.share() else try incoming.thenInstructions(allocator, call.arguments);
-            defer evaluated.deinit(allocator);
-            if (!evaluated.has_normal_exit) return evaluated.share();
-            const prefix = &evaluated;
+            try builder.instructionsFrom(allocator, call.arguments);
+            try builder.flush(allocator);
+            if (!builder.effect.has_normal_exit) return;
+            const prefix = &builder.effect;
             const mapping = try allocator.dupe(u32, call.coordinates);
             defer allocator.free(mapping);
             const symbolic = try allocator.dupe(?Selection, call.origins);
@@ -4865,29 +4950,40 @@ pub const EffectSummary = struct {
                         slot.* = coordinates.get(.{ .region = temporary, .kind = output.kind }) orelse return error.InvalidInterface;
                 }
             }
-            var bound = try callee.composeBoundPorts(allocator, prefix.ports, mapping, prefix, null, .{
+            const binding: CallBinding = .{
                 .input_count = call.input_count,
                 .diagnostic = call.result_vacancy,
                 .origins = if (has_symbolic) symbolic else &.{},
                 .worker = call.worker,
-            });
-            defer bound.deinit(allocator);
-            // Argument evaluation and all reachable checks precede the
-            // normal-return proof. Both use the same physical binding.
-            if (!bound.has_normal_exit) return bound.share();
-            if (call.frame) |frame| try frame.checkReturn(allocator, callee, prefix, &bound, mapping[0..call.input_count], call.origins);
+            };
+            var plan = try callee.planBinding(allocator, prefix.ports, mapping, prefix, binding);
+            defer plan.deinit(allocator);
+            const changed = !plan.unchanged and !(plan.positional and callee.identity);
+            if (changed) {
+                try callee.extendTerms(allocator, builder, if (plan.positional) null else mapping, null, null, plan.live, if (plan.positional) null else binding);
+            }
+            const bound = &builder.effect;
+            if (!bound.has_normal_exit) return;
+            // Both views refer to the same DAG. Take the view after grafting
+            // so that no node slice can dangle when the arrays grow.
+            if (call.frame) |frame| {
+                var before = bound.*;
+                if (changed) before.outputs = builder.previous;
+                try frame.checkReturn(allocator, callee, &before, bound, mapping[0..call.input_count], call.origins);
+            }
             if (displaced) |previous| {
                 const temporary = call.staging.?;
-                const coordinates = &prefix.interface_owner.?.coordinates.?;
-                if (!try retired(allocator, &bound, coordinates, temporary)) {
-                    if (!try retired(allocator, &bound, coordinates, previous)) return error.UnsupportedStorageEstablishment;
-                    const renamed = try bound.projectFrame(allocator, coordinates, &.{.{ .a = previous, .b = temporary }}, null);
-                    bound.deinit(allocator);
-                    bound = renamed;
+                const coordinates = &bound.interface_owner.?.coordinates.?;
+                if (!try retired(allocator, bound, coordinates, temporary)) {
+                    if (!try retired(allocator, bound, coordinates, previous)) return error.UnsupportedStorageEstablishment;
+                    var frozen = try builder.freeze(allocator);
+                    defer frozen.deinit(allocator);
+                    var renamed = try frozen.projectFrame(allocator, coordinates, &.{.{ .a = previous, .b = temporary }}, null);
+                    defer renamed.deinit(allocator);
+                    builder.* = try Builder.open(allocator, &renamed);
                 }
             }
-            if (call.continuation.len == 0) return bound.share();
-            return bound.thenInstructions(allocator, call.continuation);
+            try builder.instructionsFrom(allocator, call.continuation);
         }
     };
 
@@ -4898,11 +4994,29 @@ pub const EffectSummary = struct {
         return true;
     }
 
+    // A snapshot can change without invalidating its referent. A
+    // detached backing bit belongs to that snapshot, whereas a storage
+    // backing bit is part of the lifetime of the region itself.
+    fn framesSlot(self: *const EffectSummary, allocator: std.mem.Allocator, property: Property) !bool {
+        if (FlowEdge.privateDestination(self, property)) return true;
+        switch (property.kind) {
+            .reference_origin, .generation_snapshot => return true,
+            .backing_valid => {
+                var scratch: ?Coordinates = null;
+                defer if (scratch) |*index| index.deinit(allocator);
+                const coordinates = try self.portIndex(allocator, &scratch);
+                return !coordinates.contains(.{ .region = property.region, .kind = .generation });
+            },
+            else => return false,
+        }
+    }
+
     pub const FlowEdge = struct {
         target: usize,
         effect: ?*const EffectSummary = null,
         call_transition: ?CallTransition = null,
-        /// Reaching-state operations run before a published effect.
+        /// An empty instruction stream with no callee is identity.
+        /// Pre-call activation checks precede any storage guard.
         accesses: []const elementary.Instruction = &.{},
 
         /// Requirements for effects that can disturb a retained value.
@@ -4927,16 +5041,22 @@ pub const EffectSummary = struct {
         /// still interferes even if the operation never returns.
         fn preservesStorage(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !bool {
             for (self.accesses) |*op| {
-                // Initializing a private carrier can share a stream with
-                // the reads that form its observation fields.
-                if (op.operation == .property) {
-                    const write = op.operation.property;
-                    switch (write.action) {
-                        .set, .acquire_custody => if (privateDestination(incoming, write.target)) continue,
-                        else => {},
-                    }
+                if (elementary.Instruction.preserves(op[0..1], .storage)) continue;
+                // A transfer writes both endpoints. A private destination
+                // alone says nothing about a source reached through a loan.
+                switch (op.operation) {
+                    .property => |write| switch (write.action) {
+                        .move_linear => if (!privateDestination(incoming, write.target) or
+                            !privateDestination(incoming, write.operand())) return false,
+                        .set, .copy, .fresh, .acquire_custody, .clear_custody, .clear_observation, .name_lexical_storage => if (!try incoming.framesSlot(allocator, write.target)) return false,
+                        else => return false,
+                    },
+                    .open_lexical_storage => |storage| if (!privateDestination(incoming, .{ .region = storage.region, .kind = .generation })) return false,
+                    // Moving a snapshot clears the origin and saved
+                    // generation of its slot, never the observed storage.
+                    .observe => {},
+                    else => return false,
                 }
-                if (!elementary.Instruction.preserves(op[0..1], .storage)) return false;
             }
             const effect = self.effect orelse return true;
             for (effect.checks.items) |check| if (check.use == .invalidate) return false;
@@ -4952,52 +5072,59 @@ pub const EffectSummary = struct {
                 break :blk call.input_count;
             } else 0;
             if (effect.identity) return true;
-            var scratch: ?Coordinates = null;
-            defer if (scratch) |*index| index.deinit(allocator);
             for (effect.ports[inputs..], inputs..) |property, i| {
                 if (property.kind.isControl() or effect.exitForwardsEntry(i)) continue;
-                // A by-value result may be installed directly into caller
-                // storage. Only the actual place can establish privacy.
                 const actual = if (self.call_transition) |call| call.coordinates[i] else i;
-                if (actual < incoming.ports.len and privateDestination(incoming, incoming.ports[actual])) continue;
-                switch (property.kind) {
-                    .generation_snapshot, .reference_origin => {},
-                    // A detached view's result bit does not retire storage.
-                    .backing_valid => {
-                        const coordinates = try effect.portIndex(allocator, &scratch);
-                        if (coordinates.contains(.{ .region = property.region, .kind = .generation })) return false;
-                    },
-                    else => return false,
-                }
+                if (actual >= incoming.ports.len or !try incoming.framesSlot(allocator, incoming.ports[actual])) return false;
             }
             return true;
         }
 
-        fn apply(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary) !?EffectSummary {
-            // The only pre-call accesses are activation guards. An inactive
-            // cleanup has no footprint. For a direct edge, check the frame
-            // before executing even the first transient access.
-            const guard = if (self.storage_guard.len != 0 and !try self.preservesStorage(allocator, incoming))
+        fn extend(self: FlowEdge, allocator: std.mem.Allocator, builder: *Builder) !bool {
+            // An inactive cleanup has no footprint. For a direct edge, check
+            // the frame before executing even the first transient access.
+            const guard = if (self.storage_guard.len != 0 and !try self.preservesStorage(allocator, &builder.effect))
                 self.storage_guard
             else
                 &.{};
-            const call_first = self.call_transition != null;
-            var prefix = incoming.share();
-            defer prefix.deinit(allocator);
-            for ([_][]const elementary.Instruction{
-                if (call_first) self.accesses else guard,
-                if (call_first) guard else self.accesses,
-            }) |part| {
-                if (part.len == 0) continue;
-                const next = try prefix.thenInstructions(allocator, part);
-                prefix.deinit(allocator);
-                prefix = next;
-                if (!prefix.has_normal_exit) return prefix.share();
+            if (self.call_transition == null) try builder.instructionsFrom(allocator, guard);
+            try builder.instructionsFrom(allocator, self.accesses);
+            if (self.call_transition) |call| {
+                try builder.instructionsFrom(allocator, guard);
+                if (builder.effect.has_normal_exit) try call.extend(allocator, builder, self.effect.?);
+                return true;
             }
-            const effect = self.effect orelse return prefix.share();
-            if (self.call_transition) |call| return try call.apply(allocator, &prefix, effect);
-            if (prefix.excludesSuccessor(effect)) return null;
-            return try prefix.thenCompatible(allocator, effect, null);
+            const effect = self.effect orelse return true;
+            if (effect.identity or !builder.effect.has_normal_exit) return true;
+            try builder.flush(allocator);
+            if (builder.effect.excludesSuccessor(effect)) return false;
+            if (!builder.effect.provesChecks(effect))
+                try effect.extendTerms(allocator, builder, null, null, null, null, null);
+            return true;
+        }
+
+        const Path = struct { target: usize, effect: EffectSummary };
+
+        fn applyPath(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary, linear: []const ?*const FlowEdge) !?Path {
+            var builder = try Builder.open(allocator, incoming);
+            defer builder.deinit(allocator);
+            var edge = self;
+            // Bound temporary history even on long straight-line paths.
+            // Charge a rebuild to at least one previous graph of new nodes.
+            var budget = builder.effect.nodes.items.len *| 2;
+            while (builder.effect.has_normal_exit) {
+                if (!try edge.extend(allocator, &builder)) return null;
+                if (!builder.effect.has_normal_exit or builder.effect.has_choices or linear.len == 0) break;
+                const next = linear[edge.target] orelse break;
+                if (builder.effect.nodes.items.len >= budget) {
+                    var cut = try builder.freeze(allocator);
+                    defer cut.deinit(allocator);
+                    builder = try Builder.open(allocator, &cut);
+                    budget = builder.effect.nodes.items.len *| 2;
+                }
+                edge = next.*;
+            }
+            return .{ .target = edge.target, .effect = try builder.freeze(allocator) };
         }
     };
 
@@ -5255,7 +5382,7 @@ pub const EffectSummary = struct {
             var prior = try builder.importPrefix(allocator, left);
             defer prior.terms.deinit(allocator);
             if (!prior.passes) return error.InvalidInterface;
-            var sibling = try builder.copyTerms(allocator, right, null, null, .{ .sibling = &names }, null, null);
+            var sibling = try builder.copyTerms(allocator, right, null, null, .{ .sibling = &names }, null);
             defer sibling.deinit(allocator);
             _ = try sibling.reduce(&builder, allocator);
             var decision: ?u32 = null;
@@ -5370,7 +5497,7 @@ pub const EffectSummary = struct {
             if (edge.effect) |effect| {
                 if (edge.call_transition == null and !sameInterface(ports, effect.ports))
                     return error.InvalidInterface;
-            } else if (edge.accesses.len == 0 or edge.call_transition != null) return error.InvalidInterface;
+            } else if (edge.call_transition != null) return error.InvalidInterface;
         };
         // A block whose predecessors have all been processed can reduce
         // its incoming alternatives before any successor sees them.
@@ -5380,6 +5507,14 @@ pub const EffectSummary = struct {
         for (edges) |outgoing| for (outgoing) |edge| {
             incoming[edge.target] += 1;
         };
+        // The intermediate header may be skipped only with a unique
+        // predecessor and one outgoing edge. Keep storage guards on a
+        // compact graph, since their privacy proof inspects live names.
+        const linear = try allocator.alloc(?*const FlowEdge, edges.len);
+        defer allocator.free(linear);
+        for (edges, incoming, linear) |outgoing, count, *next| {
+            next.* = if (count == 1 and outgoing.len == 1 and outgoing[0].storage_guard.len == 0) &outgoing[0] else null;
+        }
         var order: std.ArrayList(usize) = .empty;
         defer order.deinit(allocator);
         for (incoming, 0..) |count, block|
@@ -5392,6 +5527,10 @@ pub const EffectSummary = struct {
             }
         }
 
+        linear[entry] = null;
+        for (incoming, linear) |count, *next| {
+            if (count != 0) next.* = null;
+        }
         // Numbered blocks form a topological prefix. A mention anywhere
         // in the residual cyclic graph keeps the value across every cut.
         // This is a conservative last use, with one number per port.
@@ -5484,7 +5623,9 @@ pub const EffectSummary = struct {
                 }
                 break :schedule null;
             } orelse break;
-            var prefix = headers[visit.block].effects.effects.items[visit.alternative].share();
+            const paths = headers[visit.block].effects.effects.items;
+            const unique = !solving_cycles and paths.len == 1 and !paths[0].has_choices;
+            var prefix = paths[visit.alternative].share();
             defer prefix.deinit(allocator);
             // The acyclic scheduler pops alternatives in reverse order.
             // No later incoming edge can enter a completed header.
@@ -5503,18 +5644,19 @@ pub const EffectSummary = struct {
                 continue;
             }
             for (edges[visit.block]) |edge| {
-                var next = try edge.apply(allocator, &prefix) orelse continue;
+                const path = try edge.applyPath(allocator, &prefix, if (unique) linear else &.{}) orelse continue;
+                var next = path.effect;
                 defer next.deinit(allocator);
                 if (!next.has_normal_exit) {
                     try result.appendDistinct(allocator, &results, next.share());
                     continue;
                 }
-                const target = &headers[edge.target];
+                const target = &headers[path.target];
                 const index = target.effects.effects.items.len;
                 try target.effects.appendDistinct(allocator, &target.index, next.share());
                 if (!solving_cycles) continue;
                 if (target.effects.effects.items.len != index) {
-                    try work.append(allocator, .{ .block = edge.target, .alternative = index });
+                    try work.append(allocator, .{ .block = path.target, .alternative = index });
                 } else {
                     // This path stops expanding at a covered state. Even if
                     // the cycle never exits, the full prefix can fail. The
@@ -10052,7 +10194,7 @@ test "sparse compositional graph connects a copied input to every consumer" {
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
     const prior_generation = try target.fresh(allocator);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, source.effect.outputs.items, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, prior_generation);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -10083,7 +10225,7 @@ test "sparse compositional graph reduces a cascade from its copied boundary" {
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, source.effect.outputs.items, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
@@ -10111,9 +10253,9 @@ test "sparse compositional graph reduces copied alias and control predicates aft
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, &.{ .{ .constant = false }, .{ .constant = true } });
-    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, &.{ 0, 0, EffectSummary.literalControlBinding(false) }, null, null, null);
     defer copy.deinit(allocator);
-    try copy.connectEntries(&target, allocator, null, null);
+    try copy.connectEntries(&target, allocator, null);
     try std.testing.expectEqual(@as(usize, 2), try copy.reduce(&target, allocator));
     try std.testing.expectEqual(EffectSummary.Id.yes, copy.root(control));
     try std.testing.expectEqual(EffectSummary.Id.no, copy.root(guard));
@@ -10151,7 +10293,7 @@ test "sparse compositional graph checks a copied caller control before publishin
     defer target.interned.deinit(allocator);
     defer target.passed.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, caller.nodes.items);
-    var copy = try target.copyTerms(allocator, &callee.effect, null, &caller, null, null, null);
+    var copy = try target.copyTerms(allocator, &callee.effect, null, caller.outputs.items, null, null);
     defer copy.deinit(allocator);
     _ = try copy.reduce(&target, allocator);
     try std.testing.expect(!try copy.recordChecks(&target, allocator, &callee.effect));
@@ -10177,14 +10319,13 @@ test "sparse compositional graph reduces repeated predicates across intervening 
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var first = try target.copyTerms(allocator, &source.effect, null, null, null, null, null);
+    var first = try target.copyTerms(allocator, &source.effect, null, null, null, null);
     defer first.deinit(allocator);
-    var second = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
+    var second = try target.copyTerms(allocator, &source.effect, null, source.effect.outputs.items, null, null);
     defer second.deinit(allocator);
     try second.connectInput(&target, allocator, input, first.root(output));
     _ = try second.reduce(&target, allocator);
-    const reduced = try target.reduceDecisionRoot(allocator, second.root(output));
-    try target.appendOutput(allocator, reduced);
+    try target.appendOutput(allocator, second.root(output));
     const publication = try target.seal(allocator);
     try std.testing.expectEqualSlices(EffectSummary.Node, source.effect.nodes.items, publication.nodes.items);
 }
@@ -10250,7 +10391,7 @@ test "sparse compositional graph keeps producers before consumers after binding"
     defer target.uses.deinit(allocator);
     defer target.interned.deinit(allocator);
     try target.effect.nodes.appendSlice(allocator, source.effect.nodes.items[0..2]);
-    var copy = try target.copyTerms(allocator, &source.effect, null, &source.effect, null, null, null);
+    var copy = try target.copyTerms(allocator, &source.effect, null, source.effect.outputs.items, null, null);
     defer copy.deinit(allocator);
     try copy.connectInput(&target, allocator, input, .yes);
     try std.testing.expectEqual(@as(usize, 3), try copy.reduce(&target, allocator));
@@ -13314,14 +13455,14 @@ test "compositional indirect loads select the slot and the target under the same
     var check_backing = try EffectSummary.Builder.init(a, &ports, &caller);
     defer check_backing.deinitScratch(a);
     errdefer check_backing.effect.deinit(a);
-    var prefix = try check_backing.importPrefix(a, &caller);
-    defer prefix.terms.deinit(a);
+    try check_backing.openPrefix(a, &caller);
+    check_backing.advance();
     var copy: EffectSummary.Builder.TermCopy = .{ .offset = @intCast(check_backing.effect.nodes.items.len) };
     defer copy.deinit(a);
-    try std.testing.expect(try check_backing.requireSeparateBacking(a, &copy, &caller, &prefix.terms, &.{
+    try std.testing.expect(try check_backing.requireSeparateBacking(a, &copy, &.{
         .{ .origin = ports[13] }, .{ .origin = ports[13], .member = &chain },
     }, 9, denied));
-    for (caller.outputs.items) |root| try check_backing.appendOutput(a, prefix.terms.root(root));
+    for (check_backing.previous.items) |root| try check_backing.appendOutput(a, root);
     var separate = try check_backing.seal(a);
     check_backing.effect = .{};
     defer separate.deinit(a);
@@ -14615,6 +14756,147 @@ test "compositional stream applies a return before the next use in any grouping"
                     try std.testing.expectEqualDeep(expected, try effect.executeChecked(a, &mapping, &input, &output, 1));
                     if (expected == .normal) try std.testing.expectEqualDeep(input, output);
                 }
+            }
+        }
+    }
+}
+
+test "compositional active path observes argument versions and retains failures across a later alias" {
+    const a = std.testing.allocator;
+    const S = EffectSummary;
+    const I = elementary.Instruction;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 1, .kind = .generation },
+        .{ .region = 2, .kind = .generation_snapshot },
+    };
+    const renew: I = .{ .operation = .{ .property = .{ .target = ports[0], .action = .fresh } } };
+    var cursor: I.Cursor = .{ .remaining = &.{renew} };
+    var callee = try S.publishInstructions(a, ports[0..1], &cursor);
+    defer callee.deinit(a);
+    const stale: DiagnosticId = @enumFromInt(31);
+    const save: I = .{ .operation = .{ .property = .{ .target = ports[2], .source = ports[0], .action = .copy } } };
+    const read: I = .{ .operation = .{ .property = .{
+        .target = ports[2],
+        .other = ports[0],
+        .action = .{ .require_identity = true },
+    } }, .diagnostic = stale };
+    const call: S.CallTransition = .{
+        .arguments = &.{save},
+        .coordinates = &.{1},
+        .origins = &.{},
+        .input_count = 1,
+        .continuation = &.{read},
+    };
+    var idle = try S.publishIdentity(a, &ports);
+    defer idle.deinit(a);
+    var first = try idle.thenInstructions(a, &.{renew});
+    defer first.deinit(a);
+    var checked = try call.apply(a, &first, &callee);
+    defer checked.deinit(a);
+    const old: S.Value = .{ .generation = .{ .invocation = 0, .name = 7 } };
+    const other: S.Value = .{ .generation = .{ .invocation = 0, .name = 8 } };
+    for ([_]bool{ false, true }) |terminal| {
+        const last = [_]I{ renew, save, .{ .operation = .stop } };
+        const suffix = last[0 .. last.len - @intFromBool(!terminal)];
+        const flow = [_][]const S.FlowEdge{
+            &.{.{ .target = 1, .accesses = &.{renew} }},
+            &.{.{ .target = 2, .call_transition = call, .effect = &callee }},
+            &.{.{ .target = 3, .accesses = suffix }},
+            &.{},
+        };
+        var closed = try S.closeFlow(a, &ports, &flow, 0, 3);
+        defer closed.deinit(a);
+        try std.testing.expectEqual(1, closed.effects.items.len);
+        const active = &closed.effects.items[0];
+        var separate = try checked.thenInstructions(a, suffix);
+        defer separate.deinit(a);
+        try std.testing.expect(try separate.sameEffect(a, active));
+        for ([_]bool{ false, true }) |alias| {
+            const mapping = [_]u32{ 0, @intFromBool(!alias), 2 };
+            const input = [_]S.Value{ old, if (alias) old else other, old };
+            var output: [3]S.Value = undefined;
+            const expected: S.Outcome = if (alias) .{ .failure = stale } else if (terminal) .disabled else .normal;
+            try std.testing.expectEqualDeep(expected, try active.executeChecked(a, &mapping, &input, &output, 1));
+            if (expected == .normal) {
+                try std.testing.expectEqualDeep(output[0], output[2]);
+                try std.testing.expect(!std.meta.eql(output[0], output[1]));
+                try std.testing.expect(!std.meta.eql(output[1], other));
+            }
+        }
+    }
+}
+
+test "compositional active path keeps the producer index across instruction groups and calls" {
+    const a = std.testing.allocator;
+    const S = EffectSummary;
+    const I = elementary.Instruction;
+    var ports: [256]Property = undefined;
+    for (&ports, 0..) |*p, i| p.* = .{ .region = @intCast(i), .kind = .local_control };
+    var incoming = try S.publishIdentity(a, &ports);
+    defer incoming.deinit(a);
+    var builder = try S.Builder.open(a, &incoming);
+    defer builder.deinit(a);
+    const before = builder.effect.nodes.items.len;
+    for (0..64) |i| {
+        try builder.instructionsFrom(a, &.{.{ .operation = .{ .property = .{
+            .target = ports[i],
+            .action = .{ .set = i % 2 == 0 },
+        } } }});
+    }
+    try std.testing.expectEqual(before, builder.effect.nodes.items.len);
+    try std.testing.expectEqual(0, builder.effect.outputs.items.len);
+    const untouched = builder.previous.items[200];
+    const copy: I = .{ .operation = .{ .property = .{ .target = ports[1], .source = ports[0], .action = .copy } } };
+    var cursor: I.Cursor = .{ .remaining = &.{copy} };
+    var callee = try S.publishInstructions(a, ports[0..2], &cursor);
+    defer callee.deinit(a);
+    const call: S.CallTransition = .{ .input_count = 2, .origins = &.{}, .coordinates = &.{ 2, 65 } };
+    try call.extend(a, &builder, &callee);
+    try std.testing.expectEqual(untouched, builder.effect.outputs.items[200]);
+    try std.testing.expectEqual(S.Id.yes, builder.effect.outputs.items[65]);
+    try std.testing.expect(builder.effect.nodes.items.len <= before + callee.nodes.items.len);
+    var result = try builder.freeze(a);
+    defer result.deinit(a);
+    try std.testing.expectEqual(ports.len - 65 + 2, result.nodes.items.len);
+    try std.testing.expect(incoming.identity and incoming.outputs.items[65] != .yes);
+}
+
+test "compositional active path protects both endpoints of a move from a retained population" {
+    const a = std.testing.allocator;
+    const S = EffectSummary;
+    const ports = [_]Property{
+        .{ .region = 1, .kind = .value_custody },
+        .{ .region = 2, .kind = .value_custody },
+        .{ .region = Property.fieldRegion(0, true), .kind = .value_custody },
+        .{ .region = 3, .kind = .local_control },
+    };
+    var incoming = try S.publishIdentity(a, &ports);
+    defer incoming.deinit(a);
+    const retained: DiagnosticId = @enumFromInt(17);
+    const guard = [_]elementary.Instruction{.{
+        .operation = .{ .property = .{ .target = ports[3], .action = .{ .require = false } } },
+        .diagnostic = retained,
+    }};
+    for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 2, 0 } }) |pair| {
+        const move = [_]elementary.Instruction{.{
+            .operation = .{ .property = .{ .target = ports[pair[1]], .source = ports[pair[0]], .action = .move_linear } },
+            .diagnostic = @enumFromInt(18),
+        }};
+        const edge: S.FlowEdge = .{ .target = 1, .accesses = &move, .storage_guard = &guard };
+        var path = (try edge.applyPath(a, &incoming, &.{})).?;
+        defer path.effect.deinit(a);
+        const private = pair[0] != 2 and pair[1] != 2;
+        for ([_]bool{ false, true }) |hidden| {
+            const vacant: S.Value = .{ .custody = null };
+            var input = [_]S.Value{ vacant, vacant, vacant, .{ .boolean = hidden } };
+            input[pair[0]] = .{ .custody = 42 };
+            var output: [4]S.Value = undefined;
+            const expected: S.Outcome = if (hidden and !private) .{ .failure = retained } else .normal;
+            try std.testing.expectEqualDeep(expected, try path.effect.executeChecked(a, &.{ 0, 1, 2, 3 }, &input, &output, 1));
+            if (expected == .normal) {
+                try std.testing.expectEqualDeep(vacant, output[pair[0]]);
+                try std.testing.expectEqualDeep(input[pair[0]], output[pair[1]]);
             }
         }
     }

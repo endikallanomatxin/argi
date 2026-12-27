@@ -1395,9 +1395,6 @@ pub const FunctionEffects = struct {
             try edges.appendNTimes(allocator, &.{}, flow.blocks.len + 1);
             var sites: Sites = .empty;
             defer sites.deinit(allocator);
-            var identity = try EffectSummary.publishIdentity(allocator, ports.items);
-            defer identity.deinit(allocator);
-            defer identity.releaseInstructionIndex();
             const evaluate: Evaluation = .{
                 .allocator = allocator,
                 .graph = graph,
@@ -1421,7 +1418,7 @@ pub const FunctionEffects = struct {
                 const row = &rows[index];
                 if (index == flow.return_exit) {
                     const edge = try edge_arena.allocator().create(EffectSummary.FlowEdge);
-                    edge.* = .{ .target = flow.normal_exit, .effect = &identity };
+                    edge.* = .{ .target = flow.normal_exit };
                     edges.items[index] = (&edge.*)[0..1];
                     continue;
                 }
@@ -1470,7 +1467,7 @@ pub const FunctionEffects = struct {
                                     try operations.append(allocator, try placeGrant(allocator, &sites, access.write, region, .write));
                                 },
                             }
-                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                            try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                             continue;
                         }
                     }
@@ -1530,7 +1527,7 @@ pub const FunctionEffects = struct {
                             try vacate(allocator, &operations, source[1]);
                             if (self.annotations) |annotations| try annotations.recordInitialization(allocator, write_site, true);
                         }
-                        try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                        try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                         continue;
                     }
                     const write: ?ValueWrite = switch (block.action) {
@@ -1568,7 +1565,7 @@ pub const FunctionEffects = struct {
                                     operations.shrinkRetainingCapacity(prefix_len);
                                     try operations.appendSlice(allocator, &try effect_instruction.Instruction.acquisition(acquisition.outcome, acquisition.receipt, diagnostic, success));
                                     try operations.append(allocator, booleanWrite(ports.items[update.target], true));
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                 }
                                 continue;
                             }
@@ -1697,7 +1694,7 @@ pub const FunctionEffects = struct {
                                                 } else {
                                                     try evaluate.construct(Port.view(value_ports.items, update.binding orelse return error.UnsupportedVirtual, &.{}), shape, @intCast(tag), capture.contract, call_site, &reads);
                                                 }
-                                                try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                                try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                             }
                                             continue;
                                         },
@@ -1707,7 +1704,7 @@ pub const FunctionEffects = struct {
                                         try reads.append(allocator, booleanWrite(target, true));
                                     }
                                 } else if (capture.contract.transfers.len != 0 or (capture.rule != null and capture.rule.? == .construct)) return error.UnsupportedVirtual;
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                 continue;
                             };
                             const selected_result = if (write != null) blk: {
@@ -2065,11 +2062,7 @@ pub const FunctionEffects = struct {
                                 if (block.cleanup == .variant) {
                                     const tag = findValuePort(value_ports.items, binding, path.items, .variant_tag) orelse
                                         findValuePort(boundary.items, binding, path.items, .variant_tag) orelse return error.UnsupportedCleanup;
-                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                    row.transitions.appendAssumeCapacity(.{
-                                        .effect = try publishGuard(allocator, &identity, tag.property, edge.outcome == .matched),
-                                        .target = edge.destination,
-                                    });
+                                    try appendInstructions(allocator, edge_arena.allocator(), &.{guardInstruction(tag.property, edge.outcome == .matched)}, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 const field = graph.auto_deinit_fields.items[flow.cleanup_steps[step].field];
@@ -2128,7 +2121,7 @@ pub const FunctionEffects = struct {
                                 try operations.appendSlice(allocator, activation_ops.items);
                                 try operations.appendSlice(allocator, retirement.items);
                                 if (whole) try operations.append(allocator, .{ .operation = .{ .property = .{ .target = custody, .action = .clear_custody } } });
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                 continue;
                             }
                             if (publication) |callee| {
@@ -2160,12 +2153,7 @@ pub const FunctionEffects = struct {
                                     } } };
                                     var vacant = available;
                                     vacant.operation.property.action = .{ .require_available = false };
-                                    var skip: effect_instruction.Instruction.Cursor = .{ .remaining = &.{ guardInstruction(owner[1], true), vacant } };
-                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                    row.transitions.appendAssumeCapacity(.{
-                                        .effect = try identity.publishOnInterface(allocator, &skip),
-                                        .target = edge.destination,
-                                    });
+                                    try appendInstructions(allocator, arena, &.{ guardInstruction(owner[1], true), vacant }, edge.destination, &row.transitions);
                                     try arguments_ops.append(arena, available);
                                 }
                                 const activation_end = if (explicit) 0 else arguments_ops.items.len;
@@ -2216,8 +2204,7 @@ pub const FunctionEffects = struct {
                                     });
                                 }
                                 if (explicit) continue;
-                                const vacant = try publishGuard(allocator, &identity, owner[1], false);
-                                row.transitions.appendAssumeCapacity(.{ .effect = vacant, .target = edge.destination });
+                                try appendInstructions(allocator, arena, &.{guardInstruction(owner[1], false)}, edge.destination, &row.transitions);
                             } else {
                                 const variants = if (cleanup.deinit_fn == null)
                                     @import("../global/types.zig").variants(graph, graph.binding(binding).ty)
@@ -2227,12 +2214,7 @@ pub const FunctionEffects = struct {
                                 defer operations.deinit(allocator);
                                 const diagnostic = try internSite(allocator, &sites, cleanup_site);
                                 if (variants) |range| {
-                                    var vacant_stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(owner[1], false)} };
-                                    try row.transitions.ensureUnusedCapacity(allocator, 1);
-                                    row.transitions.appendAssumeCapacity(.{
-                                        .effect = try identity.publishOnInterface(allocator, &vacant_stream),
-                                        .target = edge.destination,
-                                    });
+                                    try appendInstructions(allocator, edge_arena.allocator(), &.{guardInstruction(owner[1], false)}, edge.destination, &row.transitions);
                                     try operations.append(allocator, guardInstruction(owner[1], true));
                                     for (graph.variants.items[range.start..][0..range.len], 0..) |variant, ordinal| {
                                         const payload = variant.payload_type orelse continue;
@@ -2252,26 +2234,25 @@ pub const FunctionEffects = struct {
                                     check.diagnostic = diagnostic;
                                     try operations.append(allocator, check);
                                 }
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                             }
                             continue;
                         }
                     }
                     try row.transitions.ensureUnusedCapacity(allocator, 1);
-                    const effect = switch (block.action) {
+                    const accesses: []const effect_instruction.Instruction = switch (block.action) {
                         .destination => unreachable,
                         .initialize_once => |statement| blk: {
                             const grant = try initializationGrant(graph.node(statement).content.assignment.binding);
-                            var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{
+                            break :blk try edge_arena.allocator().dupe(effect_instruction.Instruction, &.{
                                 .{
                                     .operation = .{ .property = .{ .target = grant, .action = .{ .require = true } } },
                                     .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.initialization_step),
                                 },
                                 booleanWrite(grant, false),
-                            } };
-                            break :blk try identity.publishOnInterface(allocator, &stream);
+                            });
                         },
-                        .none => identity.share(),
+                        .none => &.{},
                         .leave_scope => |scope| blk: {
                             const block_nodes = graph.blocks.items[@intFromEnum(scope)].nodes;
                             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
@@ -2291,8 +2272,8 @@ pub const FunctionEffects = struct {
                                     .diagnostic = try recordDiagnostic(allocator, &sites, site, DiagnosticSite.execution_expiry_step),
                                 });
                             }
-                            if (operations.items.len == 0) break :blk identity.share();
-                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                            if (operations.items.len == 0) break :blk &.{};
+                            try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                             continue;
                         },
                         .statement, .produce => blk: {
@@ -2316,7 +2297,7 @@ pub const FunctionEffects = struct {
                                     var ops: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer ops.deinit(allocator);
                                     try transitionSharing(allocator, region, statement, false, &sites, &ops);
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, ops.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), ops.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 if (transfer.value == .execution_input or primitive == .execution_output) {
@@ -2356,7 +2337,7 @@ pub const FunctionEffects = struct {
                                             } },
                                         } } });
                                     }
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 if (transfer.value == .depend_on or transfer.value == .restrict_reference) {
@@ -2389,7 +2370,7 @@ pub const FunctionEffects = struct {
                                         } },
                                         .diagnostic = try recordDiagnostic(allocator, &sites, statement, DiagnosticSite.read_backing_step),
                                     });
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, ops.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), ops.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 const receipt_check = transfer.value == .empty and function_info.output.len == 0 and transfer.requires_storage_input != null;
@@ -2550,7 +2531,7 @@ pub const FunctionEffects = struct {
                                             if (write) |out| if (out.binding) |binding|
                                                 try commitPlaces(allocator, graph, write_places, binding, out.field orelse &.{}, statement, &sites, &reads);
                                         }
-                                        try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                        try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                         row.transitions.items[row.transitions.items.len - 1].member_transfer = .{
                                             .puts = insert_operand != null,
                                             .takes = !empty_domain and insert_operand == null,
@@ -2560,12 +2541,12 @@ pub const FunctionEffects = struct {
                                     if (payload_result) |result| {
                                         const target = ports.items[result.target];
                                         if (result.kind != .initialization) {
-                                            try appendDecision(allocator, edge_arena.allocator(), &identity, &reads, target, edge.destination, &row.transitions);
+                                            try appendDecision(allocator, edge_arena.allocator(), &reads, target, edge.destination, &row.transitions);
                                             continue;
                                         }
                                         try reads.append(allocator, booleanWrite(target, true));
                                     }
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                             }
@@ -2588,7 +2569,7 @@ pub const FunctionEffects = struct {
                                         const place = Place.indirect(graph, &snapshots, node.pointer_assignment.pointer) orelse return error.UnsupportedReplacement;
                                         if (place.via) |via| try transportObservation(allocator, via.observation.region, .current(target.region), statement, &sites, &operations);
                                     }
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 if (update.kind == .reference) {
@@ -2639,7 +2620,7 @@ pub const FunctionEffects = struct {
                                             try operations.append(allocator, booleanWrite(.{ .region = region, .kind = .occupancy }, true));
                                         }
                                     };
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 const value = graph.node(update.operand).content;
@@ -2647,7 +2628,7 @@ pub const FunctionEffects = struct {
                                     var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                     defer reads.deinit(allocator);
                                     try evaluate.readPlain(update.operand, &reads);
-                                    try appendDecision(allocator, edge_arena.allocator(), &identity, &reads, target, edge.destination, &row.transitions);
+                                    try appendDecision(allocator, edge_arena.allocator(), &reads, target, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 if (update.kind == .initialization or (update.kind == .choice_tag and value == .choice_literal)) {
@@ -2671,7 +2652,7 @@ pub const FunctionEffects = struct {
                                         .action = .{ .set = bit },
                                     } } });
                                     if (update.binding) |binding| try commitPlaces(allocator, graph, write_places, binding, update.field orelse &.{}, statement, &sites, &operations);
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 const operation: effect_instruction.Instruction.PropertyOperation =
@@ -2690,7 +2671,7 @@ pub const FunctionEffects = struct {
                                 try accessValue(allocator, graph, boundary.items, &snapshots, update.operand, .read, &sites, &operations);
                                 try operations.append(allocator, .{ .operation = .{ .property = operation } });
                                 if (update.binding) |binding| try commitPlaces(allocator, graph, write_places, binding, update.field orelse &.{}, statement, &sites, &operations);
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                 continue;
                             }
                             if (staticStore(graph, node)) |store| {
@@ -2698,7 +2679,7 @@ pub const FunctionEffects = struct {
                                 defer operations.deinit(allocator);
                                 try evaluate.readPlain(store.value, &operations);
                                 try requireModuleAccess(allocator, &operations, &sites, statement, store.binding, true);
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                 continue;
                             }
                             if (storeOperand(graph, statement)) |store| {
@@ -2736,7 +2717,7 @@ pub const FunctionEffects = struct {
                                             }
                                             if (!value_shape.isPlainValue(graph, container)) return error.UnsupportedBody;
                                             if (partitioned) try commitPlaces(allocator, graph, local_places, binding, path.items, statement, &sites, &operations);
-                                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                            try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                             continue;
                                         }
                                         std.mem.reverse(Projection, path.items);
@@ -2819,7 +2800,7 @@ pub const FunctionEffects = struct {
                                         }
                                     }
                                 }
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                 continue;
                             }
                             if (node == .binding_declaration) {
@@ -2855,7 +2836,7 @@ pub const FunctionEffects = struct {
                                         }
                                         try operations.append(allocator, booleanWrite(ports.items[coordinate], false));
                                     }
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                                 const ty = graph.semanticType(declaration.ty);
@@ -2863,7 +2844,7 @@ pub const FunctionEffects = struct {
                                     if (declaration.mutability != .constant or declaration.deferred_initialization)
                                         return error.UnsupportedBody;
                                     _ = try resolveControl(graph, input, declaration.initialization orelse return error.UnsupportedBody);
-                                    break :blk identity.share();
+                                    break :blk &.{};
                                 }
                             }
                             if (node == .abort_statement) {
@@ -2886,7 +2867,7 @@ pub const FunctionEffects = struct {
                                     defer operations.deinit(allocator);
                                     try accessValue(allocator, graph, boundary.items, &snapshots, test_info.choice_value, .read, &sites, &operations);
                                     try operations.append(allocator, guardInstruction(ports.items[coordinate], matches == tag));
-                                    try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                                    try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                                     continue;
                                 }
                             }
@@ -2899,30 +2880,29 @@ pub const FunctionEffects = struct {
                                 try evaluate.readPlain(condition.expression, &checks);
                                 if (acquisitionGuard(graph, condition.expression, &acquisitions)) |guard|
                                     try checks.append(allocator, guardInstruction(guard.outcome, guard.success == expected));
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, checks.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), checks.items, edge.destination, &row.transitions);
                                 continue;
                             }
                             const local = if (value == .binding_use) locals.get(value.binding_use) else null;
                             const property = if (local) |coordinate| ports.items[coordinate] else control: {
                                 switch (try resolveControl(graph, input, condition.expression)) {
-                                    .literal => |boolean| if (boolean == expected) break :blk identity.share() else continue,
+                                    .literal => |boolean| if (boolean == expected) break :blk &.{} else continue,
                                     .input => |ordinal| break :control Property{ .region = @intCast(ordinal), .kind = .control },
                                 }
                             };
-                            break :blk try publishGuard(allocator, &identity, property, expected);
+                            break :blk try edge_arena.allocator().dupe(effect_instruction.Instruction, &.{guardInstruction(property, expected)});
                         },
                         .choice_value => |expression| blk: {
                             if (choiceOccupancy(graph, boundary.items, &snapshots, expression)) |occupied| {
                                 const diagnostic = try recordDiagnostic(allocator, &sites, expression, DiagnosticSite.read_occupancy_step);
-                                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = &.{.{
+                                break :blk try edge_arena.allocator().dupe(effect_instruction.Instruction, &.{.{
                                     .operation = .{ .property = .{ .target = occupied, .action = .{ .require = true } } },
                                     .diagnostic = diagnostic,
-                                }} };
-                                break :blk try identity.publishOnInterface(allocator, &stream);
+                                }});
                             }
                             const selected = graph.node(expression).content;
                             if (selected == .binding_use and variantTag(boundary.items, value_ports.items, selected.binding_use, 0) != null)
-                                break :blk identity.share();
+                                break :blk &.{};
                             if (plainProjectedChoice(graph, expression)) {
                                 // The runtime reads the discriminant from the
                                 // current storage. Retain the read obligations
@@ -2930,11 +2910,11 @@ pub const FunctionEffects = struct {
                                 var reads: std.ArrayList(effect_instruction.Instruction) = .empty;
                                 defer reads.deinit(allocator);
                                 try evaluate.readPlain(expression, &reads);
-                                try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                 continue;
                             }
                             _ = try switchCoordinate(graph, expression, &locals, boundary.items);
-                            break :blk identity.share();
+                            break :blk &.{};
                         },
                         .select_variant => |arm| {
                             const ty = graph.node(arm.expression).ty orelse return error.UnsupportedBody;
@@ -3021,11 +3001,11 @@ pub const FunctionEffects = struct {
                             // custody and receipts must still be vacant on exit.
                             if (matched and capture != null and owner != null and arm.payload_mode != .move)
                                 try vacate(allocator, &operations, ownerPorts(owner.?)[1]);
-                            try appendInstructions(allocator, edge_arena.allocator(), &identity, operations.items, edge.destination, &row.transitions);
+                            try appendInstructions(allocator, edge_arena.allocator(), operations.items, edge.destination, &row.transitions);
                             continue;
                         },
                     };
-                    row.transitions.appendAssumeCapacity(.{ .effect = effect, .target = edge.destination });
+                    row.transitions.appendAssumeCapacity(.{ .accesses = accesses, .target = edge.destination });
                 }
                 const lowered_edges = try edge_arena.allocator().alloc(EffectSummary.FlowEdge, row.transitions.items.len);
                 edges.items[index] = lowered_edges;
@@ -3146,10 +3126,7 @@ pub const FunctionEffects = struct {
                 edges.items[flow.normal_exit] = &exit_edge;
                 break :blk terminal;
             } else flow.normal_exit;
-            var entry_stream: effect_instruction.Instruction.Cursor = .{ .remaining = entry_operations.items };
-            var entry_effect = try identity.publishOnInterface(allocator, &entry_stream);
-            defer entry_effect.deinit(allocator);
-            const entry = [_]EffectSummary.FlowEdge{.{ .effect = &entry_effect, .target = flow.entry }};
+            const entry = [_]EffectSummary.FlowEdge{.{ .accesses = entry_operations.items, .target = flow.entry }};
             edges.items[flow.blocks.len] = &entry;
             var effects = try EffectSummary.closeFrame(allocator, ports.items, result_start + result_count, edges.items, flow.blocks.len, exit);
             errdefer effects.deinit(allocator);
@@ -5201,11 +5178,6 @@ pub const FunctionEffects = struct {
             return .initialization;
         }
 
-        fn publishGuard(allocator: std.mem.Allocator, identity: *const EffectSummary, property: Property, expected: bool) !EffectSummary {
-            var guard: effect_instruction.Instruction.Cursor = .{ .remaining = &.{guardInstruction(property, expected)} };
-            return identity.publishOnInterface(allocator, &guard);
-        }
-
         fn guardInstruction(property: Property, expected: bool) effect_instruction.Instruction {
             return .{ .operation = .{ .property = .{ .target = property, .action = .{ .require = expected } } } };
         }
@@ -5729,37 +5701,26 @@ pub const FunctionEffects = struct {
             };
         }
 
-        // The instruction stream determines whether a transition needs
-        // reaching storage. Producers never decide this from the syntax.
         // A successful evaluation proves initialization. Bind its unknown
         // discriminant once so all consumers follow the same decision.
-        fn appendDecision(allocator: std.mem.Allocator, arena: std.mem.Allocator, identity: *const EffectSummary, prefix: *std.ArrayList(effect_instruction.Instruction), target: Property, destination: usize, transitions: *std.ArrayList(Transition)) !void {
+        fn appendDecision(allocator: std.mem.Allocator, arena: std.mem.Allocator, prefix: *std.ArrayList(effect_instruction.Instruction), target: Property, destination: usize, transitions: *std.ArrayList(Transition)) !void {
             for ([_]bool{ false, true }) |bit| {
                 try prefix.append(allocator, booleanWrite(target, bit));
                 defer _ = prefix.pop();
-                try appendInstructions(allocator, arena, identity, prefix.items, destination, transitions);
+                try appendInstructions(allocator, arena, prefix.items, destination, transitions);
             }
         }
 
+        // Keep elementary effects as instructions until they reach the
+        // active graph. Only calls cross a published function interface.
         fn appendInstructions(
             allocator: std.mem.Allocator,
             arena: std.mem.Allocator,
-            identity: *const EffectSummary,
             operations: []const effect_instruction.Instruction,
             destination: usize,
             transitions: *std.ArrayList(Transition),
         ) !void {
             try transitions.ensureUnusedCapacity(allocator, 1);
-            for (operations) |instruction| {
-                if (instruction.needsStorage()) break;
-            } else {
-                var stream: effect_instruction.Instruction.Cursor = .{ .remaining = operations };
-                transitions.appendAssumeCapacity(.{
-                    .target = destination,
-                    .effect = try identity.publishOnInterface(allocator, &stream),
-                });
-                return;
-            }
             const accesses = try arena.dupe(effect_instruction.Instruction, operations);
             for (accesses) |*instruction| {
                 if (instruction.operation == .access_observation and instruction.operation.access_observation.use == .write) {

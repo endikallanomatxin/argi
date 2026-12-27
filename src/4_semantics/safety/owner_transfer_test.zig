@@ -68,21 +68,20 @@ fn op(property: Instruction.PropertyOperation) Instruction {
     return .{ .operation = .{ .property = property }, .diagnostic = @enumFromInt(0) };
 }
 
-fn publish(allocator: std.mem.Allocator, operation: Operation) !Effect {
+const instructions = blk: {
     const write = op(.{ .target = grant, .action = .{ .require = true } });
     const occupied = op(.{ .target = first, .action = .{ .require_available = true } });
     const renew = op(.{ .target = current, .action = .fresh });
-    var cursor: Instruction.Cursor = .{ .remaining = switch (operation) {
-        .insert => &.{ write, op(.{ .target = second, .source = first, .action = .move_linear }), op(.{ .target = first, .action = .acquire_custody }), renew },
-        .grow => &.{ write, renew },
-        .save => &.{ occupied, op(.{ .target = saved, .source = current, .action = .copy }) },
-        .read => &.{ occupied, op(.{ .target = saved, .other = current, .action = .{ .require_identity = true } }) },
-        .extract => &.{ write, occupied, op(.{ .target = extracted, .source = first, .action = .move_linear }), op(.{ .target = first, .source = second, .action = .move_linear }), renew },
-        .dispose => &.{op(.{ .target = extracted, .action = .destroy_custody })},
-        .stop => &.{.{ .operation = .stop }},
-    } };
-    return Effect.publishInstructions(allocator, &ports, &cursor);
-}
+    break :blk std.EnumArray(Operation, []const Instruction).init(.{
+        .insert = &.{ write, op(.{ .target = second, .source = first, .action = .move_linear }), op(.{ .target = first, .action = .acquire_custody }), renew },
+        .grow = &.{ write, renew },
+        .save = &.{ occupied, op(.{ .target = saved, .source = current, .action = .copy }) },
+        .read = &.{ occupied, op(.{ .target = saved, .other = current, .action = .{ .require_identity = true } }) },
+        .extract = &.{ write, occupied, op(.{ .target = extracted, .source = first, .action = .move_linear }), op(.{ .target = first, .source = second, .action = .move_linear }), renew },
+        .dispose = &.{op(.{ .target = extracted, .action = .destroy_custody })},
+        .stop = &.{.{ .operation = .stop }},
+    });
+};
 
 fn compare(effect: *const Effect, operations: []const Operation, initial: State) !void {
     var values: [ports.len]Effect.Value = undefined;
@@ -122,7 +121,8 @@ test "compositional owner transfer matches every three-step continuation in both
     var count: usize = 0;
     defer for (effects[0..count]) |*effect| effect.deinit(a);
     for (operations, &effects) |operation, *effect| {
-        effect.* = try publish(a, operation);
+        var cursor: Instruction.Cursor = .{ .remaining = instructions.get(operation) };
+        effect.* = try Effect.publishInstructions(a, &ports, &cursor);
         count += 1;
     }
     for (operations, &effects) |x, *first_effect| for (operations, &effects) |y, *middle| {
@@ -135,10 +135,29 @@ test "compositional owner transfer matches every three-step continuation in both
             defer left.deinit(a);
             var right = try first_effect.then(a, &suffix);
             defer right.deinit(a);
+            // Exercise the same algebra without publishing either side
+            // of the middle call. The entry and exit are ordinary streams.
+            const flow = [_][]const Effect.FlowEdge{
+                &.{.{ .target = 1, .effect = middle, .call_transition = .{
+                    .input_count = ports.len,
+                    .coordinates = &.{ 0, 1, 2, 3, 4, 5 },
+                    .origins = &.{},
+                    .arguments = instructions.get(x),
+                    .continuation = instructions.get(z),
+                } }},
+                &.{},
+            };
+            var active = try Effect.closeFlow(a, &ports, &flow, 0, 1);
+            defer active.deinit(a);
+            try std.testing.expect(active.effects.items.len <= 1);
             for (0..32) |entry| {
                 errdefer std.debug.print("entry {d}, {t}, {t}, {t}\n", .{ entry, x, y, z });
                 try compare(&left, &.{ x, y, z }, .initial(entry));
                 try compare(&right, &.{ x, y, z }, .initial(entry));
+                if (active.effects.items.len == 0) {
+                    var state = State.initial(entry);
+                    try std.testing.expect(state.run(&.{ x, y, z }) == .disabled);
+                } else try compare(&active.effects.items[0], &.{ x, y, z }, .initial(entry));
             }
         }
     };
