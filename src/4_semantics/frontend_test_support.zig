@@ -6205,11 +6205,18 @@ test "compositional array growth returns replacement backing through a borrowed 
         .name = "array_grow_through_parameter_refresh",
         .files = &.{.{ .path = "main.rg", .code = save ++ growth ++ fresh }},
     }, .{}));
-    _ = try environment.check(.{
-        .name = "array_grow_through_parameter_stale",
-        .files = &.{.{ .path = "main.rg", .code = save ++ growth ++ saved }},
-        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "saved& != 1", .exact = true },
-    });
+    // Distinct growth paths can retire the allocation or renew the
+    // observed version. Both failures belong to the same saved read.
+    for ([_][]const u8{
+        "reference observes an expired storage generation",
+        "reference requires live backing storage",
+    }) |message| {
+        _ = try environment.check(.{
+            .name = "array_grow_through_parameter_stale",
+            .files = &.{.{ .path = "main.rg", .code = save ++ growth ++ saved }},
+            .diagnostic = .{ .message = message, .marker = "saved& != 1", .exact = true },
+        });
+    }
 }
 
 test "compositional array growth transfers backing through repeated calls and preserves all elements" {

@@ -269,6 +269,15 @@ pub const Checker = struct {
         return args[1].value;
     }
 
+    // The CLI normally prints one message per file. Use source order,
+    // with a stable tie break for distinct failures at the same access.
+    const Diagnostic = @import("../../1_base/diagnostic.zig").Diagnostic;
+    fn before(_: void, a: Diagnostic, b: Diagnostic) bool {
+        if (a.loc.file != b.loc.file) return @intFromEnum(a.loc.file) < @intFromEnum(b.loc.file);
+        if (a.loc.offset != b.loc.offset) return a.loc.offset < b.loc.offset;
+        return std.mem.lessThan(u8, a.msg, b.msg);
+    }
+
     fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry, unit: *const reachability.FunctionSet) !void {
         for (roots) |id| {
             try self.cancellation.check();
@@ -307,6 +316,13 @@ pub const Checker = struct {
             // Instantiation removes impossible checks before examining
             // grants, including checks before a path without a normal exit.
             // Only a sequential entry has ambient module authority.
+            // Alternatives have no semantic order. Report the first failure
+            // on each path, deduplicated at the operation that failed.
+            // A different grouping of outcomes must not hide a violation.
+            const start = self.diagnostics.list.items.len;
+            const Failure = struct { operation: ?Graph.GlobalNodeId, step: u32, worker: bool };
+            var reported: std.AutoHashMapUnmanaged(Failure, void) = .empty;
+            defer reported.deinit(self.allocator);
             for (publication.effects.effects.items) |*published| {
                 var bound = if (substitution) |slots| try published.rebind(self.allocator, published.ports, slots) else null;
                 defer if (bound) |*owned| owned.deinit(self.allocator);
@@ -341,6 +357,12 @@ pub const Checker = struct {
                     if (check.origin) |diagnostic| {
                         const site = publication.diagnostic_sites[@intFromEnum(diagnostic)];
                         const failure = site.operation orelse site.call;
+                        const worker = effect.deniedByWorker(check);
+                        if ((try reported.getOrPut(self.allocator, .{
+                            .operation = failure,
+                            .step = site.step,
+                            .worker = worker,
+                        })).found_existing) break;
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, if (failure) |node| self.graph.node(node).source else source);
                         switch (site.step) {
                             FunctionEffects.DiagnosticSite.initialization_step => {
@@ -370,11 +392,11 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.read_backing_step, FunctionEffects.DiagnosticSite.write_backing_step => try self.diagnostics.add(location, .semantic, "reference requires live backing storage", .{}),
                             FunctionEffects.DiagnosticSite.shared_access_step => try self.diagnostics.add(location, .semantic, "ordinary access overlaps concurrently shared storage", .{}),
                             FunctionEffects.DiagnosticSite.recovery_step => try self.diagnostics.add(location, .semantic, "recovery requires concurrently shared storage", .{}),
-                            FunctionEffects.DiagnosticSite.read_authority_step => if (effect.deniedByWorker(check))
+                            FunctionEffects.DiagnosticSite.read_authority_step => if (worker)
                                 try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage because the read access overlaps an active write loan to a pending execution", .{})
                             else
                                 try self.diagnostics.add(location, .semantic, "reference does not have authority to read this storage", .{}),
-                            FunctionEffects.DiagnosticSite.write_authority_step => if (effect.deniedByWorker(check))
+                            FunctionEffects.DiagnosticSite.write_authority_step => if (worker)
                                 try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage during a pending execution", .{})
                             else
                                 try self.diagnostics.add(location, .semantic, "reference does not have authority to write this storage", .{}),
@@ -382,11 +404,15 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.write_occupancy_step => try self.diagnostics.add(location, .semantic, "cannot write a field or element of an uninitialized value", .{}),
                             else => try self.diagnostics.add(location, .semantic, "compositional safety could not discharge obligation {d}", .{site.step}),
                         }
-                        return error.Reported;
+                        break;
                     }
                     if (execution != .frozen and effect.isEntryDecision(check, publication.inputs.len)) continue;
                     return self.reject(source, "unresolved control conditions at this entry");
                 }
+            }
+            if (reported.count() != 0) {
+                std.mem.sortUnstable(Diagnostic, self.diagnostics.list.items[start..], {}, before);
+                return error.Reported;
             }
             self.stats.functions += 1;
             self.stats.alternatives += publication.effects.effects.items.len;
