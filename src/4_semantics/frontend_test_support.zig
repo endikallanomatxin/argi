@@ -245,7 +245,9 @@ test "compositional safety preserves argument reads at ordinary range checks" {
         original,
         \\
         \\effect_test_range_guard := (.address: &UIntNative) -> () {
-        \\    _require_disjoint_byte_ranges(.first = address&, .first_size = 1, .second = 2, .second_size = 1)
+        \\    _require_disjoint_byte_ranges(.first = address&, .first_size = 0, .second = 1, .second_size = 8)
+        \\    _require_disjoint_byte_ranges(.first = 1, .first_size = 8, .second = address&, .second_size = 0)
+        \\    _require_disjoint_byte_ranges(.first = address&, .first_size = 2, .second = 4, .second_size = 2)
         \\}
         \\
         ,
@@ -253,14 +255,15 @@ test "compositional safety preserves argument reads at ordinary range checks" {
     defer a.free(source);
     file.code = source;
     defer file.code = original;
-    // The guard remains executable Argi. Check both orders, touching
-    // endpoints and overlap independently of the inferred access summary.
-    inline for (.{ "1", "2", "3" }) |address| {
+    // Empty ranges may lie inside another range. The last call checks
+    // adjacency, partial overlap in both orders and coincident starts.
+    inline for (2..7) |start| {
+        const address = std.fmt.comptimePrint("{d}", .{start});
         const result = environment.execute(.{
             .name = "range_guard_" ++ address,
             .files = &.{.{ .path = "main.rg", .code = "main := () -> (.status_code: Int32 = 0) {\n    address: UIntNative = " ++ address ++ "\n    effect_test_range_guard(&address)\n}" }},
         }, .{});
-        if (comptime std.mem.eql(u8, address, "2")) {
+        if (start > 2 and start < 6) {
             try std.testing.expectError(error.ExecutionAborted, result);
         } else try std.testing.expectEqual(@as(i128, 0), try result);
     }

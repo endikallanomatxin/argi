@@ -971,6 +971,17 @@ to any payload with custody or retained dependencies.
 
 ### Trust and invalidation
 
+The [separation decision](resource_authority.md#when-separation-matters)
+changes where to spend inference effort.
+
+| Existing path | Decision |
+| --- | --- |
+| [Offset and reinterpretation](../src/4_semantics/primitives/registry.zig) | Keep the cheap distinction between the whole referent, its footprint and unknown storage. Offset arithmetic, even by a constant, is not a partition operation. Do not recover adjacent element ownership by tracing the arithmetic |
+| [Reservation](../core/memory/heap_allocation/Allocator.rg) and [relocation](../core/memory/MaybeUninit.rg) | Use the same explicit byte-range guard. Include both the authenticated storage and cleanup extents. Keep the reservation check before writing metadata. The element check is later and covers fewer bytes |
+| [Collection growth](../core/lists/DynamicArray.rg) | The implementation supplies live source, vacant destination, membership and exhaustion. Do not infer a prefix invariant from length assignments. Retain the old backing on failure. Remove the explicit preserved-reservation argument only when every admitted provider, including an external one, supplies the same exclusion **before the first write** |
+| [Acquisition](../src/4_semantics/safety/function_effects.zig) | Looking backwards through calls on a bare `UIntNative` transports a requirement to spend an existing receipt. It cannot prove a new acquisition. Prefer moving [typed storage](../core/memory/heap_allocation/AcquiredStorage.rg) in library APIs. Retire this search when the low-level forwarding boundary explicitly takes a receipt and both forwarding and double-spend controls can use it. Never replace the search with permission to spend an arbitrary integer |
+| [Execution](../core/memory/execution_access.rg) | Let a provider certify the external event. The checker still binds the worker, captured grants, lifetime restrictions and their return to the same receipt. A trusted range claim cannot certify completion |
+
 * Keep byte containment and disjointness in ordinary Argi. The checks
   abort on failure and export no proof about future accesses.
   `_require_live_storage` checks only the temporal observation of its

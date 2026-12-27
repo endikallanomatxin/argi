@@ -36,26 +36,17 @@ allocate_bytes := #(.SelfType: Type: Allocator#(SelfType)) (
     }
 }
 
--- Check both authenticated storage extents and the extents passed to
--- cleanup. A provider still owns any effects beyond those bounds.
+-- Storage and cleanup start at the same address. Cover their union even
+-- when the caller can use only a prefix of the reservation.
 _require_disjoint_allocations := (.first: &Allocation, .second: &Allocation) -> () {
-    if [
-        [first&._storage_size != 0 or first&._release_size != 0]
-        and [second&._storage_size != 0 or second&._release_size != 0]
-    ] {
-        -- Compare both extents against the distance between the ordered starts.
-        if first&._storage.address <= second&._storage.address {
-            if [
-                first&._storage_size > second&._storage.address - first&._storage.address
-                or first&._release_size > second&._storage.address - first&._storage.address
-            ] { abort }
-        } else {
-            if [
-                second&._storage_size > first&._storage.address - second&._storage.address
-                or second&._release_size > first&._storage.address - second&._storage.address
-            ] { abort }
-        }
-    }
+    first_size ::= first&._storage_size
+    second_size ::= second&._storage_size
+    if first&._release_size > first_size { first_size = first&._release_size }
+    if second&._release_size > second_size { second_size = second&._release_size }
+    _require_disjoint_byte_ranges(
+        .first = first&._storage.address, .first_size = first_size,
+        .second = second&._storage.address, .second_size = second_size
+    )
 }
 
 -- Validate the complete typed reservation before calling the provider, including
