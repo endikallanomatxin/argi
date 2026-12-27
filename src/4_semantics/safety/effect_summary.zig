@@ -2955,14 +2955,16 @@ pub const EffectSummary = struct {
                 break :build try builder.readFrom(allocator, port, ports, base);
             };
             for (selected_writes.items) |write| {
-                if (write.property.kind != property.kind) continue;
                 const caller = prefix.?;
                 const coordinates = &caller.interface_owner.?.coordinates.?;
-                // Observation bundles also have a backing field. Only a
-                // storage coordinate has a current generation to write to.
-                if (!coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
+                // Resolve the write at its source place. A destination
+                // can expose that same state under a different layout.
+                // A detached observation has a backing bit but no place.
+                if (write.property.kind == property.kind) {
+                    if (!coordinates.contains(.{ .region = property.region, .kind = .generation })) continue;
+                } else if (!write.property.sharesFrontier(property)) continue;
                 output = try mapTerms(&builder, allocator, write.location, StorageSelection{
-                    .selection = .{ .write = .{ .destination = @intCast(index), .value = write.value } },
+                    .selection = .{ .write = .{ .kind = write.property.kind, .destination = @intCast(index), .value = write.value } },
                     .versions = .{ .exits = caller.outputs.items, .copy = &prior },
                     .coordinates = coordinates,
                     .missing = output,
@@ -3272,7 +3274,7 @@ pub const EffectSummary = struct {
     };
 
     const StorageSelection = struct {
-        const Operation = union(enum) { read: Property.Kind, identity, containing_storage, write: struct { destination: u32, value: Id } };
+        const Operation = union(enum) { read: Property.Kind, identity, containing_storage, write: struct { kind: Property.Kind, destination: u32, value: Id } };
 
         selection: Operation,
         member: ?*const Member = null,
@@ -3399,7 +3401,7 @@ pub const EffectSummary = struct {
                 // Its postcondition cannot initialize the backing or
                 // any other position. Access is checked before commit.
                 if (selection == .write and node == .borrowed and node.borrowed.writable and
-                    builder.effect.ports[selection.write.destination].kind == .occupancy and selection.write.value == .yes)
+                    selection.write.kind == .occupancy and selection.write.value == .yes)
                     return missing.?;
                 if (self.checked_inputs != null or self.require_storage or selection != .read) return error.UnsupportedInheritedAccess;
                 return self.readBound(builder, allocator, node, false);
@@ -3443,7 +3445,7 @@ pub const EffectSummary = struct {
             const kind = switch (selection) {
                 .read => |property| property,
                 .identity, .containing_storage => .generation,
-                .write => |write| builder.effect.ports[write.destination].kind,
+                .write => |write| write.kind,
             };
             // A shared observation selects the same region and generation
             // as its owner but carries a different read grant. Preserve that
@@ -3856,7 +3858,7 @@ pub const EffectSummary = struct {
             } else if (kind == .occupancy) .yes else continue;
             const value = try builder.read(allocator, port, ports);
             const next = try mapTerms(builder, allocator, location, StorageSelection{
-                .selection = .{ .write = .{ .destination = port, .value = replacement } },
+                .selection = .{ .write = .{ .kind = kind, .destination = port, .value = replacement } },
                 .coordinates = coordinates,
                 .missing = value,
             }, &resolved);
@@ -11304,6 +11306,71 @@ test "compositional repeated acquisition requires disposal even after ending val
         try std.testing.expectEqual(@as(usize, 0), effect.checks.items.len);
         var live = try effect.checkLocalProjection(allocator, 0, &hidden, .{});
         live.deinit(allocator);
+    }
+}
+
+test "compositional conditional storage writes reach a projected alias after substitution" {
+    const allocator = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 1, .kind = .generation },
+        .{ .region = Property.fieldRegion(4, true), .kind = .value_generation },
+        .{ .region = 0, .kind = .custody },
+        .{ .region = 1, .kind = .custody },
+        .{ .region = Property.fieldRegion(4, true), .kind = .value_custody },
+        .{ .region = 2, .kind = .reference_origin },
+        .{ .region = 3, .kind = .control },
+    };
+    var builder = try EffectSummary.Builder.init(allocator, &ports, null);
+    errdefer builder.effect.deinit(allocator);
+    defer builder.deinitScratch(allocator);
+    const select = try builder.intern(allocator, .{ .select = .{
+        .read = 7,
+        .write = 7,
+        .control = true,
+        .value = try builder.intern(allocator, .{ .storage_identity = 0 }),
+        .fallback = try builder.intern(allocator, .{ .storage_identity = 1 }),
+    } });
+    for (0..ports.len) |i| try builder.appendOutput(allocator, if (i == 6) select else try builder.intern(allocator, .{ .input = @intCast(i) }));
+    var caller = try builder.seal(allocator);
+    builder.effect = .{};
+    defer caller.deinit(allocator);
+
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .fresh } } },
+        .{ .operation = .{ .property = .{ .target = ports[3], .action = .clear_custody } } },
+    } };
+    var renew = try EffectSummary.publishInstructions(allocator, &.{ ports[0], ports[3] }, &stream);
+    defer renew.deinit(allocator);
+    const call: EffectSummary.CallTransition = .{
+        .coordinates = &.{ EffectSummary.discarded_result, EffectSummary.discarded_result },
+        .origins = &.{ .{ .origin = ports[6] }, .{ .origin = ports[6] } },
+        .input_count = 2,
+    };
+    var result = try call.apply(allocator, &caller, &renew);
+    defer result.deinit(allocator);
+    for ([_][3]u32{ .{ 0, 1, 2 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 0, 2 }, .{ 0, 0, 0 } }) |names| {
+        for ([_]bool{ false, true }) |left| {
+            const map = names ++ names ++ [_]u32{ 3, 4 };
+            var input: [ports.len]EffectSummary.Value = undefined;
+            for (0..3) |i| input[i] = .{ .generation = .{ .invocation = 0, .name = map[i] } };
+            for (3..6) |i| input[i] = .{ .custody = map[i] };
+            input[6] = .absent_observation;
+            input[7] = .{ .boolean = left };
+            var output: [ports.len]EffectSummary.Value = undefined;
+            try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try result.executeChecked(allocator, &map, &input, &output, 1));
+            const chosen = if (left) names[0] else names[1];
+            for (0..3) |i| {
+                if (map[i] == chosen) {
+                    try std.testing.expectEqual(1, output[i].generation.invocation);
+                    try std.testing.expectEqualDeep(output[@intFromBool(!left)], output[i]);
+                    try std.testing.expect(output[3 + i].custody == null);
+                } else {
+                    try std.testing.expectEqualDeep(input[i], output[i]);
+                    try std.testing.expectEqualDeep(input[3 + i], output[3 + i]);
+                }
+            }
+        }
     }
 }
 

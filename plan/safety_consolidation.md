@@ -282,6 +282,37 @@ variants of the execution control reject at the read and their five
 independent counterparts execute in bytecode. These include returned
 references and forming the address of an indexed call result.
 
+A conditional destination also has to reach aliases *outside* a
+callee's interface. In the graph control `compositional conditional storage
+writes reach a projected alias after substitution`, select one of two
+places, renew it and clear its custody. The caller has a third place
+in a projected owner field. At `6e152d63d` this field could keep the old
+generation even when it named the selected place. The write now resolves
+its source property independently of the layout of each destination.
+The control checks both choices against all five alias partitions,
+including preservation of every independent version and token. This
+is evidence about the graph operation. It does not establish support
+for arbitrary conditional field paths in the frontend.
+
+**Remaining call boundary.** Reverse the original example by taking
+`.other: $&Resource`, calling `deinit(.self = other)` and reading
+`self&.item.value`. Passing a separate lexical `Resource` compiles.
+Both `$&holder.item` and `$&independent.item` from a second `Holder`
+stop at unsupported projected access. Count neither as evidence of a
+successful check. [`bindPlaces`](../src/4_semantics/safety/function_effects.zig)
+asks `BoundView.custodyOrigin` for the destruction target during edge
+construction. The actual at that point is a saved selection whose
+reaching term is resolved later by `CallTransition.apply`.
+
+Move the proof of the cleanup delta to the same resolved call boundary.
+A normal exit must account for each caller token exactly once under
+the actual guards. Earlier obligations must survive even when no
+normal exit is possible. Remove the earlier demand for a fixed origin
+once this proof covers moved, retained and returned tokens. Acceptance
+requires rejecting the aliased read at its use and executing the
+independent-owner variant with correct field cleanup. Treating an
+unresolved token as absent would lose a destruction obligation.
+
 ### What to change next
 
 * **Intermediate histories.** The [repeated calls](../docs/compiler-performance.md#safety-work-before-publication)
