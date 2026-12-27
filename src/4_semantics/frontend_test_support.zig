@@ -5367,19 +5367,22 @@ test "production compositional safety verifies outcome-dependent Virtual custody
         \\Maker#(.T: Type): Contract = (
         \\    .create: (.self: &T, .success: Bool) -> (.result: Outcome) where {
     ;
-    const implementation =
+    const factory =
         \\    }
         \\)
         \\implement Maker#(Factory) (
         \\    .create = (.self: &Factory, .success: Bool) -> (.result: Outcome) {
         \\        if success {
-        \\            value: Owner = (.number = 7)
+        \\            value: Owner = (.number = self&.number)
         \\            result = ..some ~value
         \\        } else {
         \\            result = ..none
         \\        }
         \\    }
         \\)
+    ;
+    const implementation = factory ++
+        \\
         \\main := () -> () {
         \\    factory: Factory = (.number = 0)
         \\    handle := Virtual#(Maker)(&factory)
@@ -5399,6 +5402,40 @@ test "production compositional safety verifies outcome-dependent Virtual custody
         .name = "virtual_choice_lacks_declared_custody_on_failure",
         .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        on result ..none { owns(result) }\n" ++ implementation }},
         .diagnostic = .{ .message = "Virtual implementation does not prove the declared output ownership" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_choice_closed_custody",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        reads(self) on result ..some { owns(result) }\n" ++ implementation }},
+    });
+    _ = try environment.check(.{
+        .name = "virtual_choice_closed_missing_custody",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        reads(self) on result ..none {}\n" ++ implementation }},
+        .diagnostic = .{ .message = "Virtual implementation does not prove the declared output ownership" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_choice_closed_hidden_read",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        no_access() on result ..some { owns(result) }\n" ++ implementation }},
+        .diagnostic = .{ .message = "Virtual implementation cannot prove its declared access bounds" },
+    });
+    _ = try environment.check(.{
+        .name = "virtual_choice_closed_expired_observation",
+        .files = &.{.{ .path = "main.rg", .code = interface ++ "\n        reads(self) on result ..some { owns(result) }\n" ++ factory ++
+            \\
+            \\main := () -> () {
+            \\    factory: Factory = (.number = 7)
+            \\    handle := Virtual#(Maker)(&factory)
+            \\    first ::= create(&handle, true)
+            \\    match first {
+            \\        ..some ~payload {
+            \\            saved ::= &payload.number
+            \\            moved ::= ~payload
+            \\            if saved& == 0 { abort }
+            \\        }
+            \\        ..none {}
+            \\    }
+            \\}
+        }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
 }
 

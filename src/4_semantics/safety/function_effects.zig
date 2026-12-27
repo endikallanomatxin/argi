@@ -1544,7 +1544,7 @@ pub const FunctionEffects = struct {
                                 const dispatch = capture.call;
                                 // A closed equation is proved at construction. Other
                                 // erased calls still require unit-wide candidate checks.
-                                if (implementation == null and forwardedInput(capture.contract) == null) try reads.append(allocator, .{
+                                if (implementation == null and capture.rule == null) try reads.append(allocator, .{
                                     .operation = .{ .require_entry = .{ .erased_dispatch = call_node.virtual_call } },
                                     .diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.erased_dispatch_step),
                                 });
@@ -1635,19 +1635,31 @@ pub const FunctionEffects = struct {
                                 try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, capture.call, capture.contract, capture.domains, arguments, capture.reference, call_site, &sites, &reads);
 
                             const callee = implementation orelse {
-                                const contract = invocation.capture.?.contract;
+                                const capture = invocation.capture.?;
                                 if (write) |update| {
                                     if (result_index != 0 or update.field != null) return error.UnsupportedVirtual;
-                                    if (forwardedInput(contract)) |ordinal| {
-                                        // Bind the equation to the evaluated value. The ordinary
-                                        // transport distinguishes a copy from a linear transfer.
-                                        try evaluate.route(update, arguments[ordinal].value, &reads, &reads);
+                                    if (capture.rule) |rule| switch (rule) {
+                                        .forward => |ordinal| try evaluate.route(update, arguments[ordinal].value, &reads, &reads),
+                                        .construct => |shape| {
+                                            if (update.kind != .owner) return error.UnsupportedVirtual;
+                                            const prefix = reads.items.len;
+                                            for (0..shape.alternatives) |tag| {
+                                                reads.shrinkRetainingCapacity(prefix);
+                                                if (update.layout) |layout| {
+                                                    try evaluate.construct(OperandPort.view(layout, update.operand, &.{}), shape, @intCast(tag), call_site, &reads);
+                                                } else {
+                                                    try evaluate.construct(Port.view(value_ports.items, update.binding orelse return error.UnsupportedVirtual, &.{}), shape, @intCast(tag), call_site, &reads);
+                                                }
+                                                try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
+                                            }
+                                            continue;
+                                        },
                                     } else {
                                         const target = ports.items[update.target];
                                         if (update.kind != .initialization or target.kind != .local_control) return error.UnsupportedVirtual;
                                         try reads.append(allocator, booleanWrite(target, true));
                                     }
-                                } else if (contract.transfers.len != 0) return error.UnsupportedVirtual;
+                                } else if (capture.contract.transfers.len != 0 or (capture.rule != null and capture.rule.? == .construct)) return error.UnsupportedVirtual;
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                 continue;
                             };
@@ -4227,6 +4239,23 @@ pub const FunctionEffects = struct {
                 }
             }
 
+            // Use the ordinary discriminant and vacancy operations. A
+            // verified, self-contained result introduces only the tokens
+            // belonging to the selected variant.
+            fn construct(ev: *const Evaluation, destination: anytype, shape: value_shape.Construction, tag: u32, site: Site, operations: *Instructions) !void {
+                try ev.selectVariant(destination, tag, site, operations);
+                for (destination.layout) |leaf| {
+                    const path = destination.member(leaf) orelse continue;
+                    switch (leaf.property.kind) {
+                        .variant_tag => if (path.len != 1) return error.UnsupportedVirtual,
+                        .occupancy, .value_occupied => try operations.append(ev.allocator, booleanWrite(leaf.property, true)),
+                        .custody, .value_custody => if (shape.hasToken(ev.graph, tag, path))
+                            try ev.claim(leaf.property, site, operations),
+                        else => return error.UnsupportedVirtual,
+                    }
+                }
+            }
+
             // A fresh owner is assembled directly into vacant storage.
             fn route(ev: *const Evaluation, update: ValueWrite, value: Site, reads: *Instructions, writes: *Instructions) !void {
                 if (update.layout) |layout| {
@@ -4268,7 +4297,7 @@ pub const FunctionEffects = struct {
                         try ev.assemble(target.child(.{ .variant = tag }) orelse return error.InvalidInterface, payload, reads, writes);
                         if (value_shape.containsCustody(graph, graph.node(payload).ty orelse return error.UnsupportedBody)) return;
                     }
-                    if (types.hasDestructor(graph, ty)) try ev.claim(target, value, writes);
+                    if (types.hasDestructor(graph, ty)) try ev.claim(try target.custody(), value, writes);
                 } else if (node.content == .struct_value_literal and !shape.carries_address) {
                     const literal = node.content.struct_value_literal;
                     const fields = shape.shape.literalFields() orelse return error.UnsupportedBody;
@@ -4288,7 +4317,7 @@ pub const FunctionEffects = struct {
                             try ev.readArgument(field.value, reads);
                         }
                     }
-                    if (owns) try ev.claim(target, value, writes);
+                    if (owns) try ev.claim(try target.custody(), value, writes);
                 } else {
                     if (owns) return error.UnsupportedBody;
                     try ev.readArgument(value, reads);
@@ -4308,9 +4337,9 @@ pub const FunctionEffects = struct {
                 }
             }
 
-            fn claim(ev: *const Evaluation, target: anytype, value: Site, writes: *Instructions) !void {
+            fn claim(ev: *const Evaluation, target: Property, value: Site, writes: *Instructions) !void {
                 try appendAccessCheck(ev.allocator, ev.sites, writes, value, DiagnosticSite.result_vacancy_step, .{
-                    .target = try target.custody(),
+                    .target = target,
                     .action = .acquire_custody,
                 });
             }
@@ -5748,6 +5777,7 @@ pub const FunctionEffects = struct {
                 call: Graph.VirtualCall,
                 reference: ReferenceOperand,
                 contract: MethodContract,
+                rule: ?ResultRule,
                 domains: []const Domain,
             } = null,
         };
@@ -5803,8 +5833,8 @@ pub const FunctionEffects = struct {
             }
         }
 
-        // Only access bounds and a single unconditional result equation
-        // can be discharged without composing further protocol effects.
+        // A method without outcomes may forward one value or expose
+        // only its accesses and the initialization of a plain result.
         fn accessAndResult(contract: MethodContract) bool {
             return contract.output_count <= 1 and contract.outcomes.len == 0 and
                 contract.completed_executions.len == 0 and contract.execution_transfers.len == 0 and
@@ -5814,19 +5844,48 @@ pub const FunctionEffects = struct {
                 (contract.referents.len == 0 or std.meta.eql(contract.referents[0], contract.dependencies[0]));
         }
 
-        // Both equations forward a complete value. Only a transfer
-        // changes its holder. A dependency permission is not an equation.
-        fn forwardedInput(contract: MethodContract) ?u32 {
-            if (!accessAndResult(contract)) return null;
-            if (contract.transfers.len == 1) return contract.transfers[0].input_index;
-            if (contract.referents.len == 1) return contract.referents[0].input_index;
-            return null;
-        }
+        // A closed result is determined by the public method signature.
+        // No implementation identity is needed in its caller. A forwarded
+        // value has an exact source. A new value needs a construction
+        // proof for every outcome, including the absence of other rights.
+        const ResultRule = union(enum) {
+            forward: u32,
+            construct: value_shape.Construction,
+
+            fn forCall(graph: *const Graph.GlobalSemanticGraph, call: Graph.VirtualCall) !?ResultRule {
+                const contract = graph.virtual_registries.items[@intFromEnum(call.safety_methods)].safety_contract orelse return error.UnsupportedVirtual;
+                const outputs = @import("../global/types.zig").fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
+                return resolve(graph, contract, outputs);
+            }
+
+            fn resolve(graph: *const Graph.GlobalSemanticGraph, contract: MethodContract, outputs: Graph.FieldRange) ?ResultRule {
+                if (outputs.len != 1 or contract.output_count != 1) return null;
+                if (accessAndResult(contract)) {
+                    if (contract.transfers.len == 1) return .{ .forward = contract.transfers[0].input_index };
+                    if (contract.referents.len == 1) return .{ .forward = contract.referents[0].input_index };
+                    return null;
+                }
+                // A fresh result with no captures can close the interface
+                // only when the method has an explicit access bound.
+                if (!contract.bounded_access or contract.general_conditions or contract.isolated or
+                    contract.transfers.len != 0 or contract.referents.len != 0 or contract.invalidates.len != 0 or
+                    contract.relocations.len != 0 or contract.execution_transfers.len != 0 or contract.completed_executions.len != 0)
+                    return null;
+                const shape = value_shape.Construction.describeResult(graph, graph.fields.items[outputs.start].ty) orelse return null;
+                if (shape.alternatives == 0) return null;
+                for (contract.outcomes) |outcome| {
+                    if (outcome.output_index != 0 or outcome.input_index != null or outcome.variant_index == null or
+                        outcome.variant_index.? >= shape.alternatives or outcome.execution_transfers.len != 0 or outcome.completed_executions.len != 0)
+                        return null;
+                }
+                return .{ .construct = shape };
+            }
+        };
 
         // A transfer is a relation between full values, independent of
         // access to the observations they carry. A hidden implementation
         // must prove the same relation as a statically selected one.
-        fn erasedInterface(self: *Publisher, call: Graph.VirtualCall) !struct { Graph.FieldRange, MethodContract } {
+        fn erasedInterface(self: *Publisher, call: Graph.VirtualCall, rule: ?ResultRule) !struct { Graph.FieldRange, MethodContract } {
             const graph = self.graph;
             const types = @import("../global/types.zig");
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
@@ -5835,7 +5894,7 @@ pub const FunctionEffects = struct {
             const outputs = types.fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
             if ((call.self_permission == .concurrent and !contract.bounded_access) or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
-                outputs.len != contract.output_count or !accessAndResult(contract))
+                outputs.len != contract.output_count or (!accessAndResult(contract) and rule == null))
                 return error.UnsupportedVirtual;
             if (contract.referents.len != 0) {
                 const ref = contract.referents[0];
@@ -5851,13 +5910,13 @@ pub const FunctionEffects = struct {
                     const source = graph.fields.items[inputs.start + transfer.input_index].ty;
                     if (!value_shape.transport(graph, result).movesOwner() or !types.equal(graph, source, result)) return error.UnsupportedVirtual;
                     transferred = transfer.input_index;
-                } else if (contract.referents.len == 0 and valueFact(graph, result) != .initialization) return error.UnsupportedVirtual;
+                } else if (rule == null and valueFact(graph, result) != .initialization) return error.UnsupportedVirtual;
             }
             for (graph.fields.items[inputs.start..][0..inputs.len], 0..) |field, ordinal| {
                 const shape = value_shape.describe(graph, field.ty);
                 if (ordinal == call.self_input_index) {
                     if (shape != .reference or shape.reference.mutability != call.self_permission) return error.UnsupportedVirtual;
-                } else if (ordinal != transferred and shape != .reference and valueFact(graph, field.ty) != .initialization) {
+                } else if (ordinal != transferred and shape != .reference and valueFact(graph, field.ty) != .initialization and valueFact(graph, field.ty) != .boolean) {
                     if (outputs.len != 0 or !value_shape.Value.fromType(graph, field.ty).carries_address) return error.UnsupportedVirtual;
                 }
             }
@@ -5870,7 +5929,7 @@ pub const FunctionEffects = struct {
             const graph = self.graph;
             const call = graph.virtual_calls.items[@intFromEnum(call_id)];
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
-            const parameters, const contract = try self.erasedInterface(call);
+            const parameters, const contract = try self.erasedInterface(call, null);
             const index = operation.index;
             var found = false;
             var descriptors = unit.virtualizes.keyIterator();
@@ -5994,9 +6053,6 @@ pub const FunctionEffects = struct {
             for (publication.effects.effects.items) |*effect| {
                 if (!effect.requiresOnlyAccess(.{ .readable = &readable, .writable = &writable, .linear = &transferred, .retains_checks = !erased }))
                     return if (contract.bounded_access) error.VirtualAccessNotProven else error.UnsupportedVirtual;
-                if (!erased or !effect.has_normal_exit or contract.transfers.len != 0 or contract.referents.len != 0) continue;
-                if (publication.outputs.len != signature.output.len or (publication.outputs.len != 0 and
-                    !effect.exitIsBooleanConstant(publication.inputs.len, true))) return error.UnsupportedVirtual;
             }
         }
 
@@ -6032,16 +6088,17 @@ pub const FunctionEffects = struct {
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
                 const publication = try self.inferFlow(implementation);
-                // A forwarding interface has no hidden preconditions or
+                // A closed interface has no hidden preconditions or
                 // private updates. Prove this even with just one provider.
-                const closed = forwardedInput(contract) != null;
-                if (closed and descriptor.domains.len != 0) return error.UnsupportedVirtual;
-                try self.verifyMethod(publication, graph.function(implementation), contract, descriptor.domains, closed);
+                try self.verifyMethod(publication, graph.function(implementation), contract, descriptor.domains, false);
             }
         }
 
-        fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, erased: bool) !void {
+        fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, at_dispatch: bool) !void {
             const graph = self.graph;
+            const rule = ResultRule.resolve(graph, contract, signature.output);
+            const erased = at_dispatch or rule != null;
+            if (erased and domains.len != 0) return error.UnsupportedVirtual;
             if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
             inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                 if (comptime @typeInfo(field.type) == .pointer and
@@ -6092,6 +6149,8 @@ pub const FunctionEffects = struct {
             defer if (expected) |*summary| summary.deinit(allocator);
             for (publication.effects.effects.items) |*effect| {
                 if (!effect.has_normal_exit) continue;
+                if (erased and rule == null and (publication.outputs.len != signature.output.len or
+                    (publication.outputs.len != 0 and !effect.exitIsBooleanConstant(publication.inputs.len, true)))) return error.UnsupportedVirtual;
                 if (operations.items.len != 0) {
                     if (expected == null) {
                         var cursor: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
@@ -6169,10 +6228,19 @@ pub const FunctionEffects = struct {
                 }
                 try self.proveVirtualOwnership(publication, outcome.owned_outputs, active);
             }
-            try self.proveVirtualResults(publication, inputs, contract);
+            try self.proveVirtualResults(publication, inputs, contract, if (rule != null and rule.? == .construct) rule.?.construct else null);
         }
 
-        fn proveVirtualResults(self: *Publisher, publication: *const FunctionEffects, inputs: []const Graph.GlobalBindingId, contract: MethodContract) !void {
+        fn permitsOwnership(contract: MethodContract, ordinal: u32, tag: ?u32) bool {
+            if (std.mem.indexOfScalar(u32, contract.owned_outputs, ordinal) != null) return true;
+            if (tag) |variant| for (contract.outcomes) |outcome| {
+                if (outcome.output_index == ordinal and outcome.variant_index == variant and
+                    std.mem.indexOfScalar(u32, outcome.owned_outputs, ordinal) != null) return true;
+            };
+            return false;
+        }
+
+        fn proveVirtualResults(self: *Publisher, publication: *const FunctionEffects, inputs: []const Graph.GlobalBindingId, contract: MethodContract, construction: ?value_shape.Construction) !void {
             const allocator = self.allocator;
             const allowed = try allocator.alloc(bool, publication.inputs.len + publication.outputs.len);
             defer allocator.free(allowed);
@@ -6199,11 +6267,8 @@ pub const FunctionEffects = struct {
                         if (port.property.kind == .generation and Property.isLexicalRegion(port.property.region))
                             allowed[coordinate] = true;
                     }
-                    var owns = std.mem.indexOfScalar(u32, contract.owned_outputs, @intCast(ordinal)) != null;
-                    for (contract.outcomes) |outcome| {
-                        if (outcome.output_index != ordinal or outcome.variant_index.? != variant or active == null) continue;
-                        if (std.mem.indexOfScalar(u32, outcome.owned_outputs, @intCast(ordinal)) != null) owns = true;
-                    }
+                    if (construction != null and variants != 0 and active == null) return error.UnsupportedVirtual;
+                    const owns = permitsOwnership(contract, @intCast(ordinal), if (active == null) null else @intCast(variant));
                     for (publication.inputs, 0..) |port, coordinate| {
                         for (contract.dependencies) |dep| {
                             if (dep.output_index == ordinal and inputs[dep.input_index] == port.binding) allowed[coordinate] = true;
@@ -6217,12 +6282,30 @@ pub const FunctionEffects = struct {
                     }
                     for (publication.outputs, publication.inputs.len..) |port, coordinate| {
                         if (port.binding != result) continue;
+                        // A closed result must account for every leaf. In particular,
+                        // permission to own cannot supply a missing grant or receipt.
+                        if (construction != null) switch (port.property.kind) {
+                            .variant_tag => if (port.projections.len != 1) return error.UnsupportedVirtual,
+                            .value_occupied, .value_custody => {},
+                            else => return error.UnsupportedVirtual,
+                        };
                         for (publication.effects.effects.items) |*effect| {
                             switch (port.property.kind) {
+                                .value_occupied => if (construction != null and effect.has_normal_exit and !effect.exitIsBooleanConstant(coordinate, true))
+                                    return error.UnsupportedVirtual,
                                 .reference_origin, .generation_snapshot => if (!try effect.exitUsesOnly(allocator, coordinate, active, allowed))
                                     return error.VirtualDependencyNotProven,
-                                .value_custody, .custody => if (!owns and !try effect.exitProvesVacantCustody(allocator, coordinate, active))
-                                    return error.VirtualOwnershipNotProven,
+                                .value_custody, .custody => {
+                                    if (construction) |shape| {
+                                        if (shape.hasToken(self.graph, @intCast(variant), port.projections)) {
+                                            if (!owns or !try effect.exitProvesFreshCustody(allocator, coordinate, active))
+                                                return error.VirtualOwnershipNotProven;
+                                            continue;
+                                        }
+                                    } else if (owns) continue;
+                                    if (!try effect.exitProvesVacantCustody(allocator, coordinate, active))
+                                        return error.VirtualOwnershipNotProven;
+                                },
                                 else => {},
                             }
                         }
@@ -6349,7 +6432,9 @@ pub const FunctionEffects = struct {
             const node = graph.node(site).content;
             if (node == .function_call and node.function_call.callee_value == null) return node.function_call.callee;
             if (node != .virtual_call) return null;
-            const dispatch = selectDispatch(graph, graph.virtual_calls.items[@intFromEnum(node.virtual_call)]) catch |err| {
+            const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
+            if (try ResultRule.forCall(graph, call) != null) return null;
+            const dispatch = selectDispatch(graph, call) catch |err| {
                 if (unsupportedFlow(err) != null) return null;
                 return err;
             };
@@ -6385,8 +6470,6 @@ pub const FunctionEffects = struct {
         // Specialize only when the program fixes one implementation for
         // this handle type. Equal observations never prove equal methods.
         fn selectDispatch(graph: *const Graph.GlobalSemanticGraph, call: Graph.VirtualCall) !?Dispatch {
-            const interface = graph.virtual_registries.items[@intFromEnum(call.safety_methods)].safety_contract orelse return error.UnsupportedVirtual;
-            if (forwardedInput(interface) != null) return null;
             const ty = graph.node(call.handle).ty orelse return error.UnsupportedVirtual;
             const pointer = value_shape.describe(graph, ty);
             if (pointer != .reference) return error.UnsupportedVirtual;
@@ -6426,11 +6509,12 @@ pub const FunctionEffects = struct {
             }
             if (node != .virtual_call) return null;
             const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
-            const target = try selectDispatch(graph, call);
+            const rule = try ResultRule.forCall(graph, call);
+            const target = if (rule == null) try selectDispatch(graph, call) else null;
             const parameters, const contract = if (target) |dispatch| .{
                 graph.function(dispatch.callee).input,
                 graph.virtual_registries.items[@intFromEnum(call.safety_methods)].safety_contract orelse return error.UnsupportedVirtual,
-            } else try self.erasedInterface(call);
+            } else try self.erasedInterface(call, rule);
             return .{
                 .callee = if (target) |dispatch| dispatch.callee else null,
                 .input = call.input,
@@ -6439,6 +6523,7 @@ pub const FunctionEffects = struct {
                     .call = call,
                     .reference = try resolveReference(graph, self.allocator, boundary, snapshots, call.handle, &.{.dereference}),
                     .contract = contract,
+                    .rule = rule,
                     .domains = if (target) |dispatch| dispatch.domains else &.{},
                 },
             };

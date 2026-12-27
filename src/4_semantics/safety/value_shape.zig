@@ -359,6 +359,31 @@ pub fn transport(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTyp
     return result;
 }
 
+/// A complete fresh value can be reconstructed from its active tag
+/// and its type only if every responsibility belongs to the value.
+/// A permission to own never supplies an address, a grant or a receipt.
+pub const Construction = struct {
+    ty: graph.GlobalTypeId,
+    alternatives: u32,
+
+    pub fn describeResult(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?Construction {
+        const shape = describe(semantic, ty);
+        const value = transport(semantic, ty);
+        if (!value.movesOwner() or value.observations) return null;
+        return .{ .ty = ty, .alternatives = if (shape == .choice) shape.choice.len else 1 };
+    }
+
+    /// The envelope shares its token with the active payload. A
+    /// field owns a separate token exactly while its variant is active.
+    pub fn hasToken(self: Construction, semantic: *const graph.GlobalSemanticGraph, tag: u32, path: []const Projection) bool {
+        if (path.len != 0) return path[0] != .variant or path[0].variant == tag;
+        const shape = describe(semantic, self.ty);
+        if (shape != .choice or types.hasDestructor(semantic, self.ty)) return true;
+        const payload = semantic.variants.items[shape.choice.start + tag].payload_type orelse return false;
+        return containsCustody(semantic, payload);
+    }
+};
+
 /// A binary choice can keep only its tag when payloads carry no
 /// safety state. Consumers still have to evaluate payload expressions.
 pub fn plainBinaryChoice(semantic: *const graph.GlobalSemanticGraph, ty: graph.GlobalTypeId) ?graph.VariantRange {

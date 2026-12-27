@@ -62,6 +62,22 @@ covers those other construction and import paths. Neither a unique
 descriptor nor proof about one receiver can authorize a different
 receiver's hidden references.
 
+A [factory with distinct implementations](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
+also closes its result when access is bounded and the entire value is
+described by initialization, one outer discriminant and fresh custody.
+At construction, check the frame and access obligations even for one
+implementation. Prove each required token fresh and each inactive token
+absent under the corresponding outcome. At dispatch, use the same type
+paths and ordinary vacancy checks. The alternatives belong to the public
+result, so adding an implementation adds no alternative to the client.
+The client must allow either outcome even if one implementation always
+fails. No runtime witness or test is added.
+
+This rule cannot create a captured observation, an acquisition, a
+transfer of execution authority or a release operation. An ownership
+clause alone gives no such evidence. Check exact forwarding separately
+because the identity of the input must survive.
+
 ## Checking a result role
 
 The [adopted rule](resource_authority.md#adopted-interface-rules) adds
