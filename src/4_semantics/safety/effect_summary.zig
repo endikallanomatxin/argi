@@ -160,6 +160,7 @@ pub const EffectSummary = struct {
             const a = self.classes.representative(left);
             const b = self.classes.representative(right);
             if (a == b) return true;
+            if (kind == .identity and (Property.isFramePlace(a) or Property.isFramePlace(b))) return false;
             if (Property.isLexicalRegion(a) or Property.isLexicalRegion(b)) return false;
             const known = self.separated.get(aliasKey(a, b)) orelse return null;
             if (kind == .overlap and known != .overlap) return null;
@@ -491,8 +492,7 @@ pub const EffectSummary = struct {
                 return if (equal) .yes else .no;
             }
             if (left_node == .input and right_node == .input and
-                self.effect.ports[left_node.input].kind.followsStorageAlias() and
-                self.effect.ports[left_node.input].kind == self.effect.ports[right_node.input].kind and
+                self.effect.ports[left_node.input].sharesFrontier(self.effect.ports[right_node.input]) and
                 self.known_alias.get(aliasRegion(self.effect.ports, left_node.input), aliasRegion(self.effect.ports, right_node.input)) == true) return .yes;
             return null;
         }
@@ -610,6 +610,15 @@ pub const EffectSummary = struct {
                 },
                 else => {},
             }
+            // A whole-place renewal cannot equal a saved composite
+            // observation. Resolve disjoint constructors before trying
+            // to project the two operands in lockstep.
+            if (original.other) |other| {
+                const lhs = self.effect.nodes.items[@intFromEnum(operand)];
+                const rhs = self.effect.nodes.items[@intFromEnum(self.followKnownDecision(other))];
+                if ((lhs == .fresh and rhs == .projected) or (rhs == .fresh and lhs == .projected))
+                    return self.recordAtomicCheck(allocator, .{ .operand = .no, .expected = original.expected, .origin = original.origin });
+            }
             if (!self.unresolved(operand)) return self.recordAtomicCheck(allocator, original);
             const kind = Projection.shape(self, operand);
             if (kind == .dependent or kind == .borrowed or kind == .restricted) {
@@ -684,6 +693,23 @@ pub const EffectSummary = struct {
                         _ = try self.identity_equality.merge(allocator, @intFromEnum(check.operand), @intFromEnum(other));
                     return true;
                 }
+            }
+            // A failed hit followed by another condition is a conjunction
+            // on the returning path. Expose both obligations in order so
+            // the next memory read sees every proved separation.
+            while (check.use == .predicate) {
+                const node = self.effect.nodes.items[@intFromEnum(check.operand)];
+                if (node != .select or node.select.control) break;
+                var edge = node.select;
+                if (edge.value != (if (check.expected) Id.no else Id.yes) or @intFromEnum(edge.fallback) < 2) break;
+                check.operand = edge.fallback;
+                edge.fallback = if (check.expected) .yes else .no;
+                if (!try self.recordAtomicCheck(allocator, .{
+                    .operand = try self.intern(allocator, .{ .select = edge }),
+                    .expected = check.expected,
+                    .origin = check.origin,
+                })) return false;
+                check.operand = self.followKnownDecision(check.operand);
             }
             // A boolean selection with known arms constrains its decision
             // on this path. All correlated outputs use that same input.
@@ -952,8 +978,7 @@ pub const EffectSummary = struct {
                 // values on equal places, never mere range overlap.
                 const edge = node.select;
                 if (!edge.control and edge.relation == .identity and edge.read < self.effect.ports.len and edge.write < self.effect.ports.len) {
-                    const kind = self.effect.ports[edge.read].kind;
-                    if (kind.followsStorageAlias() and self.effect.ports[edge.write].kind == kind) {
+                    if (self.effect.ports[edge.read].sharesFrontier(self.effect.ports[edge.write])) {
                         var hit = self.effect.nodes.items[@intFromEnum(edge.value)];
                         var miss = self.effect.nodes.items[@intFromEnum(edge.fallback)];
                         // The same restriction applied to equal grants is
@@ -1240,7 +1265,7 @@ pub const EffectSummary = struct {
                 const pair = pending.items[pending.items.len - 1];
                 // Separation obligations concern the protected footprint.
                 // A shared holder forbids a split but cannot identify two slots.
-                const role: TargetRole = if (arms.relation == .overlap) .grant else .identity;
+                const role: TargetRole = if (arms.relation == .overlap) .grant else .contents;
                 const left_target = self.effect.storageTarget(pair.left, role);
                 const right_target = self.effect.storageTarget(pair.right, role);
                 const lhs = self.effect.nodes.items[@intFromEnum(left_target)];
@@ -1288,7 +1313,7 @@ pub const EffectSummary = struct {
             // predicate through the place whenever the interface names it.
             var locations: [2]u32 = undefined;
             for (operands, &locations) |property, *location| {
-                if (!property.kind.followsStorageAlias()) return error.InvalidProperty;
+                if (property.storageKind() == null) return error.InvalidProperty;
                 const actual = coordinates.get(property) orelse return error.InvalidInterface;
                 location.* = coordinates.get(.{ .region = property.region, .kind = .generation }) orelse actual;
             }
@@ -1751,7 +1776,8 @@ pub const EffectSummary = struct {
         }
 
         fn write(self: *Builder, allocator: std.mem.Allocator, port: u32, kind: Property.Kind, value: Id) !void {
-            const order = self.write_order.getPtr(kind);
+            const storage = if (kind.followsStorageAlias()) kind else self.effect.ports[port].storageKind();
+            const order = self.write_order.getPtr(storage orelse kind);
             const entry = try self.writes.getOrPut(allocator, port);
             if (entry.found_existing) {
                 const old = entry.value_ptr.*;
@@ -1763,7 +1789,7 @@ pub const EffectSummary = struct {
             // already capture their own versions. An unknown alias is a barrier.
             var previous = order.last;
             var next: ?u32 = null;
-            if (kind.followsStorageAlias() and self.known_alias.separated.count() != 0) {
+            if (storage != null and self.known_alias.separated.count() != 0) {
                 const ports = self.effect.ports;
                 while (previous) |prior| {
                     if (prior < port or self.known_alias.get(aliasRegion(ports, prior), aliasRegion(ports, port)) != false) break;
@@ -1782,9 +1808,9 @@ pub const EffectSummary = struct {
 
         fn readFrom(self: *Builder, allocator: std.mem.Allocator, port: u32, ports: []const Property, base: ?Id) !Id {
             const property = ports[port];
-            if (!property.kind.followsStorageAlias())
+            const storage = property.storageKind() orelse
                 return if (self.writes.get(port)) |entry| entry.value else base orelse try self.intern(allocator, .{ .input = port });
-            const order = self.write_order.get(property.kind);
+            const order = self.write_order.get(storage);
             var direct = self.writes.get(port);
             // An established alias can hide the entire earlier write prefix.
             if (self.known_alias.classes.parents.count() != 0) {
@@ -2566,8 +2592,8 @@ pub const EffectSummary = struct {
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (ordinal < origins.len and origins[ordinal] != null) {
                 if (ordinal >= input_count or prefix == null) return error.InvalidInterface;
-                if (self.has_normal_exit and !(formal.kind.isGrant() and index < ports.len) and
-                    !self.supportsSelectedInput(ordinal)) return error.UnsupportedBody;
+                if (self.has_normal_exit and index == symbolic_storage and !self.supportsSelectedInput(ordinal))
+                    return error.UnsupportedBody;
                 if (origins[ordinal].?.snapshot) |snapshot| {
                     if (formal.kind != .generation or snapshot >= input_count or
                         self.ports[snapshot].kind != .generation_snapshot or self.ports[snapshot].region != formal.region) return error.InvalidInterface;
@@ -2800,7 +2826,7 @@ pub const EffectSummary = struct {
             if (port == absent_input or port == discarded_result or port == symbolic_storage or boundControl(port) != null) continue;
             // A bound entry supplies a view for the callee. Never install
             // that view as the physical region's unchanged post-state.
-            if (call != null and call.?.origin(formal) != null and self.exitPreservesEntry(formal)) continue;
+            if (call != null and call.?.origin(formal) != null and (self.exitPreservesEntry(formal) or self.reflectsWrites(formal))) continue;
             if (self.ports[formal].kind == .generation_snapshot and ports[port].kind == .generation) continue;
             // Input exits precede result installation. Returning into a
             // moved argument is legal only if that argument left it vacant.
@@ -2814,6 +2840,12 @@ pub const EffectSummary = struct {
                 }
             }
             const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
+            // An exact place can still be reached through a bounded
+            // observation. Validate its physical post-value only after
+            // the caller has resolved the alias decisions.
+            if (call != null and call.?.origin(formal) != null and !kind.isGrant() and
+                !self.reflectsWrites(formal) and !self.acceptsSelectedExit(formal, candidate, builder.effect.nodes.items))
+                return error.UnsupportedBody;
             if (ports[port].kind == .generation_snapshot or ports[port].kind == .reference_origin) {
                 // Two formal observations can be copied from the same
                 // argument. Forwarding an entry observation cannot erase
@@ -2832,8 +2864,8 @@ pub const EffectSummary = struct {
         const views = call != null and call.?.origins.len != 0;
         if (!self.checks_only and (views or std.mem.indexOfScalar(?Id, exits, null) != null)) {
             for (binding, 0..) |port, formal| {
-                if (port == absent_input or port == discarded_result or boundControl(port) != null or port == symbolic_storage or !ports[port].kind.followsStorageAlias() or self.ports[formal].kind == .generation_snapshot) continue;
-                if (self.exitPreservesEntry(formal)) continue;
+                if (port == absent_input or port == discarded_result or boundControl(port) != null or port == symbolic_storage or ports[port].storageKind() == null or self.ports[formal].kind == .generation_snapshot) continue;
+                if (exits[port] == null or self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
                 // second write. Its producer already reaches every alias.
                 if (self.reflections(formal)) |chain| {
@@ -2858,13 +2890,13 @@ pub const EffectSummary = struct {
             const coordinates = &caller.interface_owner.?.coordinates.?;
             for (options.origins, 0..) |maybe_origin, formal| {
                 const origin = maybe_origin orelse continue;
-                if (binding[formal] != symbolic_storage or self.exitPreservesEntry(formal)) continue;
+                if (binding[formal] != symbolic_storage or self.exitPreservesEntry(formal) or self.reflectsWrites(formal)) continue;
                 const property = self.ports[formal];
                 // Equal post-values commute. Distinct writes that might
                 // collide need an order beyond these reduced exits.
                 for (self.ports, 0..) |other, ordinal| {
-                    if (other.kind == property.kind and self.outputs.items[ordinal] != self.outputs.items[formal] and
-                        !self.exitPreservesEntry(ordinal)) return error.UnsupportedBody;
+                    if (other.sharesFrontier(property) and self.outputs.items[ordinal] != self.outputs.items[formal] and
+                        !self.exitPreservesEntry(ordinal) and !self.reflectsWrites(ordinal)) return error.UnsupportedBody;
                 }
                 if (origin.member != null or origin.through != null) return error.UnsupportedProjection;
                 const source = coordinates.get(origin.origin) orelse return error.InvalidInterface;
@@ -2888,7 +2920,10 @@ pub const EffectSummary = struct {
                     if (version.kind != .value_generation) return error.UnsupportedProjection;
                     const port = coordinates.get(.{ .region = version.region, .kind = kind }) orelse return error.InvalidInterface;
                     if (exits[port] != null) return error.UnsupportedProjection;
-                    exits[port] = value;
+                    // The caller can have live aliases outside this
+                    // call's interface. Reach them through the same
+                    // definitions as a direct write to the field.
+                    try builder.write(allocator, port, kind, value);
                     continue;
                 }
                 try selected_writes.append(allocator, .{
@@ -5158,8 +5193,8 @@ pub const EffectSummary = struct {
 
             // Observations retain independent values while still naming
             // the same referent as the other properties of their formal.
-            if (!formal.kind.followsStorageAlias()) continue;
-            const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = formal.kind });
+            const kind = formal.storageKind() orelse continue;
+            const cell = try storage.getOrPut(allocator, .{ .region = actual, .kind = kind });
             if (cell.found_existing and !std.meta.eql(cell.value_ptr.*, value)) return error.InvalidInterface;
             cell.value_ptr.* = value;
         }
@@ -5336,32 +5371,65 @@ pub const EffectSummary = struct {
         }
     };
 
+    // A normal exit is reached only after all of its checks. Restrict
+    // this proof to unconditional tests of the exact pair. It must not
+    // be used to simplify any earlier obligation.
+    fn distinctOnReturn(self: *const EffectSummary, a: usize, b: usize) bool {
+        const pair = aliasKey(self.ports[a].region, self.ports[b].region);
+        for (self.checks.items) |check| {
+            if (check.use != .predicate or check.other != null) continue;
+            const node = self.nodes.items[@intFromEnum(check.operand)];
+            if (node != .select or node.select.control) continue;
+            const edge = node.select;
+            if (edge.value != (if (check.expected) Id.no else Id.yes)) continue;
+            if (aliasKey(aliasRegion(self.ports, edge.read), aliasRegion(self.ports, edge.write)) == pair) return true;
+        }
+        return false;
+    }
+
     // An untouched port can reflect several writes. Each hit must yield
     // the producer's final value and the all-miss path must frame the port.
     // Validate the entire chain before allowing any consumer to omit it.
     fn reflections(self: *const EffectSummary, port: usize) ?Reflections {
-        if (!self.has_normal_exit or !self.ports[port].kind.followsStorageAlias()) return null;
+        if (!self.has_normal_exit or self.ports[port].storageKind() == null) return null;
         const root = self.outputs.items[port];
+        var id = root;
         var node = self.nodes.items[@intFromEnum(root)];
         if (node != .select) return null;
         while (node == .select) {
             const edge = node.select;
             if (edge.control or edge.relation != .identity or edge.read != port or edge.write == port or
-                self.ports[edge.write].kind != self.ports[port].kind) return null;
+                !self.ports[edge.write].sharesFrontier(self.ports[port])) return null;
+            // The all-miss path has already excluded every earlier
+            // producer in the chain, including prior writes through
+            // this same position. Their hit values are unreachable.
+            const active = id;
+            var seen = root;
+            while (seen != id) {
+                const earlier = self.nodes.items[@intFromEnum(seen)].select;
+                if (earlier.write == edge.write) break;
+                seen = earlier.fallback;
+            }
+            id = edge.fallback;
+            node = self.nodes.items[@intFromEnum(id)];
+            if (seen != active) continue;
             // Reaching this hit rules out all earlier identity tests. The
             // producer aliases the reader here, so those misses also hold
             // for its final value, even after subsequent conditional writes.
             var value = self.outputs.items[edge.write];
             var prior = root;
             while (value != edge.value) {
+                const current = self.nodes.items[@intFromEnum(value)];
+                if (current != .select or current.select.control or current.select.relation != .identity or current.select.read != edge.write) return null;
+                if (self.distinctOnReturn(port, current.select.write)) {
+                    value = current.select.fallback;
+                    continue;
+                }
                 const previous = self.nodes.items[@intFromEnum(prior)];
                 if (previous != .select or previous.select.write == edge.write) return null;
                 prior = previous.select.fallback;
-                const current = self.nodes.items[@intFromEnum(value)];
-                if (current != .select or current.select.control or current.select.relation != .identity or current.select.read != edge.write) return null;
                 if (current.select.write == previous.select.write) value = current.select.fallback;
             }
-            node = self.nodes.items[@intFromEnum(edge.fallback)];
         }
         if (node != .input or node.input != port) return null;
         return .{ .nodes = self.nodes.items, .current = root };
@@ -5374,13 +5442,13 @@ pub const EffectSummary = struct {
     /// A caller-local slot cannot alias another bound coordinate. An
     /// unresolved producer still needs the ordinary selection check.
     pub fn framedByDistinctBindings(self: *const EffectSummary, port: usize, binding: []const u32) bool {
-        if (!self.has_normal_exit or !self.ports[port].kind.followsStorageAlias()) return false;
+        if (!self.has_normal_exit or self.ports[port].storageKind() == null) return false;
         var node = self.nodes.items[@intFromEnum(self.outputs.items[port])];
         if (node != .select) return false;
         while (node == .select) {
             const edge = node.select;
             if (edge.control or edge.relation != .identity or edge.read != port or edge.write >= binding.len or
-                self.ports[edge.write].kind != self.ports[port].kind) return false;
+                !self.ports[edge.write].sharesFrontier(self.ports[port])) return false;
             if (binding[edge.write] == discarded_result) {
                 if (self.outputs.items[edge.write] != edge.value) return false;
                 var nested = self.reflections(edge.write) orelse return false;
@@ -5482,14 +5550,16 @@ pub const EffectSummary = struct {
     }
 
     fn supportsSelectedInput(self: *const EffectSummary, port: usize) bool {
-        if (self.exitPreservesEntry(port)) return true;
-        if (!self.has_normal_exit) return false;
-        const output = self.outputs.items[port];
+        if (self.exitPreservesEntry(port) or self.reflectsWrites(port)) return true;
+        return self.has_normal_exit and self.acceptsSelectedExit(port, self.outputs.items[port], self.nodes.items);
+    }
+
+    fn acceptsSelectedExit(self: *const EffectSummary, port: usize, output: Id, nodes: []const Node) bool {
         return switch (self.ports[port].kind) {
             .occupancy => output == .yes or self.vacatesOwner(self.ports[port].region),
-            .generation => self.nodes.items[@intFromEnum(output)] == .fresh,
+            .generation => nodes[@intFromEnum(output)] == .fresh,
             .backing_valid, .authority, .read_authority => output == .no,
-            .custody => self.nodes.items[@intFromEnum(output)] == .vacant_custody,
+            .custody => nodes[@intFromEnum(output)] == .vacant_custody,
             else => false,
         };
     }
@@ -5651,8 +5721,9 @@ pub const EffectSummary = struct {
                 }
                 const a = self.actual(edge.read) orelse return null;
                 const b = self.actual(edge.write) orelse return null;
-                if (a.region != b.region and !(Property.isLexicalRegion(a.region) and Property.isLexicalRegion(b.region))) return null;
-                id = if (a.region == b.region) edge.value else edge.fallback;
+                const aliases: AliasFacts = .{};
+                const hit = aliases.relation(a.region, b.region, edge.relation) orelse return null;
+                id = if (hit) edge.value else edge.fallback;
             }
         }
 
@@ -5661,9 +5732,14 @@ pub const EffectSummary = struct {
         pub fn mayReturn(self: BoundView) !bool {
             if (!self.effect.has_normal_exit) return false;
             for (self.effect.checks.items) |check| {
-                if (check.other != null) continue;
                 const operand = try self.leaf(check.operand, null) orelse continue;
-                if (operand == .constant and operand.constant != check.expected) return false;
+                if (check.other) |second| {
+                    // A failed availability check has no cleanup delta.
+                    // Decide only closed leaves, never symbolic inputs.
+                    if (check.use != .predicate or operand != .vacant_custody) continue;
+                    const other = try self.leaf(second, null) orelse continue;
+                    if (other == .vacant_custody and !check.expected) return false;
+                } else if (operand == .constant and operand.constant != check.expected) return false;
             }
             return true;
         }
@@ -11612,6 +11688,50 @@ fn testField(comptime region: u32) *const Member {
         .values = &.{},
         .path = &.{field},
     };
+}
+
+test "compositional projected and direct borrows share one store but not saved observations" {
+    const a = std.testing.allocator;
+    const field = Property.fieldRegion(1, true);
+    const copy = Property.fieldRegion(2, false);
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 0, .kind = .custody },
+        .{ .region = field, .kind = .value_generation },
+        .{ .region = field, .kind = .value_custody },
+        .{ .region = 0, .kind = .generation_snapshot },
+        .{ .region = copy, .kind = .value_generation },
+        .{ .region = copy, .kind = .value_custody },
+    };
+    const prior: EffectSummary.Value = .{ .generation = .{ .invocation = 0, .name = 1 } };
+    const token: EffectSummary.Value = .{ .custody = 7 };
+    const entry = [_]EffectSummary.Value{ prior, token, prior, token, prior, prior, .{ .custody = 8 } };
+    var out: [ports.len]EffectSummary.Value = undefined;
+    const stale: DiagnosticId = @enumFromInt(17);
+    for ([_]usize{ 0, 2 }) |writer| {
+        const reader = 2 - writer;
+        var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+            .{ .operation = .{ .property = .{ .target = ports[writer], .action = .fresh } } },
+            .{ .operation = .{ .property = .{ .target = ports[writer + 1], .action = .clear_custody } } },
+        } };
+        var update = try EffectSummary.publishInstructions(a, &ports, &stream);
+        defer update.deinit(a);
+        try std.testing.expect(update.reflectsWrites(reader));
+        try std.testing.expect(update.reflectsWrites(reader + 1));
+        var read = try update.thenInstructions(a, &.{
+            .{ .operation = .{ .property = .{ .target = ports[reader], .action = .{ .require_identity = true }, .other = ports[4] } }, .diagnostic = stale },
+        });
+        defer read.deinit(a);
+        for ([_]u32{ 0, 1 }) |member| {
+            const map = [_]u32{ 0, 0, member, member, 0, 2, 2 };
+            try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, try update.executeChecked(a, &map, &entry, &out, 1));
+            try std.testing.expectEqual(member == 0, out[reader].generation.invocation == 1);
+            try std.testing.expectEqual(member == 0, out[reader + 1].custody == null);
+            try std.testing.expectEqualDeep(entry[4..], out[4..]);
+            const expected: EffectSummary.Outcome = if (member == 0) .{ .failure = stale } else .normal;
+            try std.testing.expectEqualDeep(expected, try read.executeChecked(a, &map, &entry, &out, 1));
+        }
+    }
 }
 
 test "compositional projected observations distinguish position from version across copies" {

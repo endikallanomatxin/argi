@@ -7,6 +7,38 @@ pub const Property = struct {
     kind: Kind,
 
     const lexical_bit: u32 = 1 << 31;
+    const field_bit: u32 = 1 << 30;
+
+    /// A projected owner has its own place. Only a projection through
+    /// borrowed storage can coincide with another symbolic formal. A
+    /// by-value copy and its fields live in the receiving frame.
+    pub fn fieldRegion(ordinal: u29, borrowed: bool) u32 {
+        return field_bit | (@as(u32, ordinal) << 1) | @intFromBool(!borrowed);
+    }
+
+    fn isField(region: u32) bool {
+        return region & (lexical_bit | field_bit) == field_bit;
+    }
+
+    pub fn isFramePlace(region: u32) bool {
+        return isLexicalRegion(region) or (isField(region) and region & 1 != 0);
+    }
+
+    /// The spelling of a port describes its layout, not a second store.
+    /// Saved generations and by-value tokens have no alias frontier.
+    pub fn storageKind(self: Property) ?Kind {
+        if (isField(self.region)) switch (self.kind) {
+            .value_generation => return .generation,
+            .value_custody => return .custody,
+            else => {},
+        };
+        return if (self.kind.followsStorageAlias()) self.kind else null;
+    }
+
+    pub fn sharesFrontier(self: Property, other: Property) bool {
+        const kind = self.storageKind() orelse return false;
+        return other.storageKind() == kind;
+    }
 
     /// A frame-local storage identity. Only the graph that owns the frame may
     /// name it; published interprocedural boundaries use symbolic regions.

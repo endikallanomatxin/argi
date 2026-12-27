@@ -774,7 +774,7 @@ pub const FunctionEffects = struct {
             // invocation contains no storage rights. Bind those separately
             // and require a handoff even if no payload field is read.
             if (ingress) |binding| {
-                const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
+                const region = std.math.cast(u30, next_region) orelse return error.GraphTooLarge;
                 next_region += 1;
                 for ([1]Property{.{ .region = region, .kind = .execution_receipt }} ++ referentPorts(region)) |property| {
                     try ports.append(allocator, property);
@@ -786,7 +786,7 @@ pub const FunctionEffects = struct {
             // input payload. All publication sites address the same slot.
             const output_slot: ?Property = if (output_type != null) blk: {
                 if (ingress == null or input.len != 1) return error.UnsupportedExecution;
-                const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
+                const region = std.math.cast(u30, next_region) orelse return error.GraphTooLarge;
                 next_region += 1;
                 for (referentPorts(region)) |property| {
                     try ports.append(allocator, property);
@@ -1088,7 +1088,7 @@ pub const FunctionEffects = struct {
                     if (value_shape.transport(graph, ty).carriesState()) {
                         try appendValuePorts(graph, allocator, edge_arena.allocator(), use.expression, ty, &next_region, &ports, &leaves, .result);
                     } else {
-                        const region = std.math.cast(u31, next_region) orelse return error.GraphTooLarge;
+                        const region = std.math.cast(u30, next_region) orelse return error.GraphTooLarge;
                         next_region += 1;
                         try ports.append(allocator, .{ .region = region, .kind = .local_control });
                     }
@@ -3815,7 +3815,7 @@ pub const FunctionEffects = struct {
             // Each coordinate is the predicate that its variant is active.
             // A well-formed incoming Choice has exactly one active variant.
             for (0..variant_count) |variant| {
-                const tag_region = std.math.cast(u32, next_region.*) orelse return error.GraphTooLarge;
+                const tag_region = std.math.cast(u30, next_region.*) orelse return error.GraphTooLarge;
                 next_region.* += 1;
                 const property: Property = .{ .region = tag_region, .kind = .variant_tag };
                 const path = try paths.alloc(Projection, prefix.len + 1);
@@ -4033,7 +4033,7 @@ pub const FunctionEffects = struct {
                     // or neither. Each payload contributes its own leaves.
                     if (path.len == 0 and !self.borrowed()) {
                         if (self.whole_owner) {
-                            const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
+                            const region = std.math.cast(u30, self.next_region.*) orelse return error.GraphTooLarge;
                             self.next_region.* += 1;
                             const place = if (self.side == .local) Property.lexicalRegion(std.math.cast(u31, @intFromEnum(self.binding)) orelse return error.GraphTooLarge) else region;
                             for (ownerPorts(place)) |property| {
@@ -4048,7 +4048,8 @@ pub const FunctionEffects = struct {
                         path[path.len - 1] == .field and value_shape.containsCustody(self.graph, leaf_ty))
                     {
                         self.owned_field = true;
-                        const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
+                        const ordinal = std.math.cast(u29, self.next_region.*) orelse return error.GraphTooLarge;
+                        const region = Property.fieldRegion(ordinal, self.borrowed());
                         self.next_region.* += 1;
                         const projections = try self.project(path);
                         for ([_]Property.Kind{ .value_custody, .value_generation }) |kind| {
@@ -4093,7 +4094,7 @@ pub const FunctionEffects = struct {
                     // A moved handle carries its captured receiver evidence.
                     // Dispatch still requires a resolved descriptor or contract.
                     if (!leaf.observesStorage() and !plain) return false;
-                    const region = std.math.cast(u31, self.next_region.*) orelse return error.GraphTooLarge;
+                    const region = std.math.cast(u30, self.next_region.*) orelse return error.GraphTooLarge;
                     self.next_region.* += 1;
                     const projections = try self.project(path);
                     if (plain) {
@@ -4918,7 +4919,11 @@ pub const FunctionEffects = struct {
                         std.mem.reverse(Projection, reverse.items);
                         var owned: usize = 0;
                         for (reverse.items, 1..) |step, depth| {
-                            if (step != .field or !value_shape.independentFields(graph, container)) return error.UnsupportedProjection;
+                            switch (step) {
+                                .field => if (!value_shape.independentFields(graph, container)) return error.UnsupportedProjection,
+                                .dynamic_index => if (!value_shape.isPlainValue(graph, container)) return error.UnsupportedProjection,
+                                else => return error.UnsupportedProjection,
+                            }
                             container = value_shape.projectedType(graph, container, step) orelse return error.UnsupportedProjection;
                             if (value_shape.containsCustody(graph, container)) owned = depth;
                         }
@@ -5124,7 +5129,7 @@ pub const FunctionEffects = struct {
         ) !void {
             comptime std.debug.assert(kind.isReceipt());
             if (findValuePort(values.items, binding, path, kind) != null) return;
-            const region = std.math.cast(u31, next_region.*) orelse return error.GraphTooLarge;
+            const region = std.math.cast(u30, next_region.*) orelse return error.GraphTooLarge;
             next_region.* += 1;
             const property: Property = .{ .region = region, .kind = kind };
             try ports.append(allocator, property);
@@ -6088,7 +6093,23 @@ pub const FunctionEffects = struct {
                 if (operations.items.len != 0) {
                     if (expected == null) {
                         var cursor: effect_instruction.Instruction.Cursor = .{ .remaining = operations.items };
-                        expected = try effect.publishOnInterface(allocator, &cursor);
+                        // A contract acts on its participants. Bind the
+                        // reduced effect like an ordinary call so aliases
+                        // outside those inputs see the same final writes.
+                        var ports: std.ArrayList(Property) = .empty;
+                        defer ports.deinit(allocator);
+                        var binding: std.ArrayList(u32) = .empty;
+                        defer binding.deinit(allocator);
+                        for (publication.inputs, 0..) |port, i| {
+                            for (contract.relocations) |move| {
+                                if (port.binding == inputs[move.source] or port.binding == inputs[move.destination]) break;
+                            } else continue;
+                            try ports.append(allocator, port.property);
+                            try binding.append(allocator, @intCast(i));
+                        }
+                        var required = try EffectSummary.publishInstructions(allocator, ports.items, &cursor);
+                        defer required.deinit(allocator);
+                        expected = try required.composeCall(allocator, effect.ports, binding.items, null, null, ports.items.len, null);
                     }
                     if (!try effect.matchesContract(allocator, &expected.?)) return error.VirtualRelocationNotProven;
                     continue;
@@ -6787,7 +6808,16 @@ pub const FunctionEffects = struct {
             }
 
             fn resolvePlace(graph: *const Graph.GlobalSemanticGraph, site: Site, capture: ?ProjectionBuffer) !StorageOperand {
-                return fromPlace(graph, try peelFields(graph, site, capture));
+                var base = try peelFields(graph, site, capture);
+                // Plain array elements inherit the containing place's
+                // validity. An index never establishes disjointness.
+                if (capture) |path| while (graph.node(base).content == .array_index) {
+                    const element = graph.node(base).content.array_index;
+                    if (!value_shape.isPlainValue(graph, element.array_type)) return error.UnsupportedProjection;
+                    try path.reverse.append(path.allocator, .dynamic_index);
+                    base = try peelFields(graph, element.array_ptr, capture);
+                };
+                return fromPlace(graph, base);
             }
 
             fn selected(graph: *const Graph.GlobalSemanticGraph, snapshots: *const Snapshots, operand: Site, capture: ?ProjectionBuffer) !StorageOperand {

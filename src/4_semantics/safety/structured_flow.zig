@@ -228,6 +228,8 @@ const Builder = struct {
         destination,
         // A nested call or linear transfer produces its own value.
         operand,
+        // Evaluate address computations without loading the selected value.
+        address,
         // A later operand can change storage before the enclosing operation.
         save,
         // Form a place before the next operand. Load its contents later.
@@ -256,7 +258,7 @@ const Builder = struct {
                 // Taking a subtree changes its carrier immediately. Leave
                 // only the transferred value for the enclosing operation,
                 // including a later argument naming a sibling or an alias.
-                .operand => call or (node == .move_value and
+                .operand, .address => call or (node == .move_value and
                     @import("value_shape.zig").transport(sem, sem.node(root).ty orelse return error.UnsupportedBody).movesOwner()),
                 .save => true,
                 .place => !place,
@@ -278,13 +280,16 @@ const Builder = struct {
             return self.ordered(demands, sem.value_fields.items[fields.start..][0..fields.len], target, next, if (call) site else null);
         }
         return switch (node) {
+            // Forming an address still evaluates the producers of its
+            // place, including a call supplying the base reference.
+            .address_of => |target_place| self.sequenceOperands(demands, target_place, target, next, .address),
             .dereference => |load| self.sequenceOperands(demands, load.pointer, target, next, if (place) .save else .operand),
-            inline .struct_field_access, .choice_payload_access => |field| self.sequenceOperands(demands, field.value, target, next, if (place) .place else .operand),
+            inline .struct_field_access, .choice_payload_access => |field| self.sequenceOperands(demands, field.value, target, next, if (place) .place else if (use == .address) .address else .operand),
             .array_index => |element| blk: {
                 // Both backends form the receiver before the index. A
                 // temporary holds a value. A place can change in between.
-                const index = try self.sequenceOperands(demands, element.index, target, next, if (place) .save else .operand);
-                break :blk self.sequenceOperands(demands, element.array_ptr, target, index, if (place or index != next) .place else .operand);
+                const index = try self.sequenceOperands(demands, element.index, target, next, if (place or use == .address) .save else .operand);
+                break :blk self.sequenceOperands(demands, element.array_ptr, target, index, if (place or index != next) .place else if (use == .address) .address else .operand);
             },
             .pointer_assignment => |write| self.sequenceOperands(demands, write.value, target, next, .operand),
             .move_value => |source| self.sequenceOperands(demands, source, target, next, if (use == .destination) .destination else .operand),

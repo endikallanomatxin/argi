@@ -1391,7 +1391,7 @@ test "bytecode safety preserves observations through returned reference aliases"
         if (aliased) {
             try std.testing.expectError(error.Reported, pipeline.semantizeGlobalFiles(&files));
             var found = false;
-            for (diagnostics.list.items) |entry| if (std.mem.indexOf(u8, entry.msg, "observes storage after an aliased participant") != null) {
+            for (diagnostics.list.items) |entry| if (std.mem.indexOf(u8, entry.msg, "reference observes an expired storage generation") != null) {
                 found = true;
             };
             try std.testing.expect(found);
