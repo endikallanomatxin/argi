@@ -222,6 +222,7 @@ comptime {
     _ = @import("4_semantics/safety/observation_store.zig");
     _ = @import("4_semantics/safety/publication_test.zig");
     _ = @import("4_semantics/safety/effect_summary.zig");
+    _ = @import("4_semantics/safety/call_frame.zig");
     _ = @import("4_semantics/safety/function_effects.zig");
     _ = @import("4_semantics/safety/loop_observation.zig");
     _ = @import("4_semantics/safety/finite_dataflow.zig");

@@ -51,6 +51,27 @@ interface, and run the continuation on normal returns. Even a call with
 a fixed coordinate map can have an argument that depends on a reaching
 observation. An empty origin map means all coordinates are fixed.
 
+The [call frame](../src/4_semantics/safety/call_frame.zig) describes
+borrowed places and evaluated values on the edge. It contributes no
+nodes to the published summary. Use the resolved input binding for both
+graph composition and the linear proof. The composed effect decides
+whether a normal return exists. On that return, inspect the callee's
+entry-relative terms to distinguish retention, transfer and destruction
+even if substitution folded an entry token to a fresh identity. Claims
+belong to one application and must cover each outgoing token exactly
+once across the relevant guards. A terminal effect keeps its reachable
+violations without requiring a cleanup delta for an unreachable caller.
+
+For an exact field selection bind the version and token to their physical
+ports while keeping the parent observation for reads. Occupancy uses
+the token as its coordinate and has no separate write. Two changed
+inputs naming one component must agree after substitution. A forwarded
+input cannot undo a write through another argument. To prove an exit
+unchanged, follow its decisions using actual storage identities. A
+missing binding or two different symbolic port numbers cannot justify
+taking the non-aliasing path. The holder's grant
+can still cover both positions without making them the same place.
+
 An invocation always has a transition, even when the callee has neither
 a normal return nor a diagnostic. In that case the transition evaluates
 the arguments and stops before the continuation. Within a function, carry

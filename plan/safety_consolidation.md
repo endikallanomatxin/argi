@@ -294,24 +294,40 @@ including preservation of every independent version and token. This
 is evidence about the graph operation. It does not establish support
 for arbitrary conditional field paths in the frontend.
 
-**Remaining call boundary.** Reverse the original example by taking
-`.other: $&Resource`, calling `deinit(.self = other)` and reading
-`self&.item.value`. Passing a separate lexical `Resource` compiles.
-Both `$&holder.item` and `$&independent.item` from a second `Holder`
-stop at unsupported projected access. Count neither as evidence of a
-successful check. [`bindPlaces`](../src/4_semantics/safety/function_effects.zig)
-asks `BoundView.custodyOrigin` for the destruction target during edge
-construction. The actual at that point is a saved selection whose
-reaching term is resolved later by `CallTransition.apply`.
+**Cleanup through a selected field.** In the reverse direction, a callee
+takes a holder and a mutable reference to an item. It destroys the item
+and reads the holder's field. At `51d077ba3` this worked for an independent
+lexical item. Both a field of an independent holder and the very same
+field stopped at unsupported projection. Lowering tried to place a
+destructor before the saved argument's reaching definition was available.
 
-Move the proof of the cleanup delta to the same resolved call boundary.
-A normal exit must account for each caller token exactly once under
-the actual guards. Earlier obligations must survive even when no
-normal exit is possible. Remove the earlier demand for a fixed origin
-once this proof covers moved, retained and returned tokens. Acceptance
-requires rejecting the aliased read at its use and executing the
-independent-owner variant with correct field cleanup. Treating an
-unresolved token as absent would lose a destruction obligation.
+[CallFrame](../src/4_semantics/safety/call_frame.zig) records the entry
+layouts. `CallTransition.apply` evaluates the arguments, resolves the
+positions and composes the obligations. Only a reachable normal exit
+owes a cleanup delta. Check destruction, retention and return against
+the same binding, with fresh accounting for each application. A field's
+token determines its occupancy. Emptying the field must leave its
+holder and any other fields available for their own cleanup.
+
+* [431](../tests/feature_tests/ownership/431_projected_call_custody/main.rg)
+  passes independent fields through a forwarder, then reads an aliased
+  field **before** destroying it through a saved reference. The destructor
+  log must be 2, 24 and 246 at the respective boundaries in native code
+  and bytecode. Scope exit must not destroy the last item again.
+* [432X](../tests/feature_tests/ownership/432X_projected_call_custody_alias/main.rg)
+  destroys the aliased item **before** the read through the forwarder.
+  Require the uninitialized read diagnostic. An unsupported projection
+  would not test that guarantee.
+* [433X](../tests/feature_tests/ownership/433X_projected_call_custody_stale/main.rg)
+  saves an observation into the second field before a legal call with
+  independent owners. The read inside the call succeeds. Using the saved
+  observation afterwards must report an expired generation.
+
+The physical write needs an exact destination or a supported symbolic
+update. A selected field can lose custody only with a corresponding
+empty state and fresh version. This does not certify arbitrary
+conditional transfers between owners, or infer that two projected
+positions have independent grants.
 
 ### What to change next
 
