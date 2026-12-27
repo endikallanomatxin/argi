@@ -773,7 +773,8 @@ pub const EffectSummary = struct {
         fn reduceBounds(self: *Builder, allocator: std.mem.Allocator, port: usize) !void {
             const outputs = self.effect.outputs.items;
             const value = outputs[port];
-            if (self.effect.nodes.items[@intFromEnum(value)] != .restricted) return;
+            const node = self.effect.nodes.items[@intFromEnum(value)];
+            if (node != .restricted and node != .interior) return;
             const property = self.effect.ports[port];
             if (property.kind == .backing_valid) {
                 const reduced = try self.reduceSupport(allocator, [1]Id{value});
@@ -814,12 +815,12 @@ pub const EffectSummary = struct {
         fn reduceSupport(self: *Builder, allocator: std.mem.Allocator, root: anytype) !@TypeOf(root) {
             const Term = @TypeOf(root);
             const predicate = root.len == 1;
-            const pair = self.splitRestrictions(root) orelse return root;
             if (predicate) {
+                const pair = self.splitRestrictions(root) orelse return root;
                 if (pair[0][0] == .yes or pair[1][0] == .no) return pair[1];
                 if (pair[1][0] == .yes or pair[0][0] == .no or pair[0][0] == pair[1][0]) return pair[0];
+                if (self.splitRestrictions(pair[0]) == null and self.splitRestrictions(pair[1]) == null) return root;
             }
-            if (self.splitRestrictions(pair[0]) == null and self.splitRestrictions(pair[1]) == null) return root;
 
             // The referent is distinguished. Even if it occurs again as
             // an anchor, a requirement never supplies its access rights.
@@ -829,11 +830,24 @@ pub const EffectSummary = struct {
             if (predicate) {
                 try pending.append(allocator, root);
             } else {
+                // An interior view changes identity precision, never the
+                // temporal carrier. Keep it on the target alone, outside
+                // the set of bounds. A cast must not hide a restriction.
                 var target = root;
-                while (self.splitRestrictions(target)) |parts| {
+                var interior = false;
+                while (true) {
+                    const node = self.effect.nodes.items[@intFromEnum(target[0])];
+                    if (node == .interior) {
+                        interior = true;
+                        target[0] = node.interior;
+                        continue;
+                    }
+                    const parts = self.splitRestrictions(target) orelse break;
                     try pending.append(allocator, parts[1]);
                     target = parts[0];
                 }
+                if (pending.items.len == 0) return root;
+                if (interior) target[0] = try self.intern(allocator, .{ .interior = target[0] });
                 result = target;
             }
 
@@ -847,7 +861,12 @@ pub const EffectSummary = struct {
             const Support = union(enum) { first: Id, complete };
             var seen: std.AutoHashMapUnmanaged(Key, Support) = .empty;
             defer seen.deinit(allocator);
-            while (pending.pop()) |term| {
+            while (pending.pop()) |incoming| {
+                var term = incoming;
+                if (!predicate) {
+                    while (self.effect.nodes.items[@intFromEnum(term[0])] == .interior)
+                        term[0] = self.effect.nodes.items[@intFromEnum(term[0])].interior;
+                }
                 const fixed = !predicate and self.effect.nodes.items[@intFromEnum(term[0])] == .storage_identity and
                     self.effect.nodes.items[@intFromEnum(term[1])] == .fresh;
                 const key: Key = if (fixed) .{ .version_of = term[0] } else .{ .exact = term };

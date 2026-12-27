@@ -52,10 +52,15 @@ that interface with the saved receiver, its actual mapped domains and
 the current restrictions. A caller can eliminate an unreachable dispatch.
 An abort after dispatch still requires the access proof.
 
-The current candidate checks must stay until conformance covers all
-construction and import paths. Then remove the dependence on the set of
-candidates in the calling unit. Neither a unique descriptor nor proof
-about one receiver can authorize a different receiver's hidden references.
+For single-result unconditional forwarding the declared input fixes the
+route. The checker verifies the equation, frame and access bounds at
+handle construction, even with one implementation. The call consumes
+the interface directly. This relies on checked construction and entry
+restrictions. An import of an arbitrary handle would need equivalent
+evidence. Retain the candidate checks for open dispatch until conformance
+covers those other construction and import paths. Neither a unique
+descriptor nor proof about one receiver can authorize a different
+receiver's hidden references.
 
 ## Checking a result role
 

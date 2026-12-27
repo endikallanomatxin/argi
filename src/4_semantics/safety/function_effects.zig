@@ -1543,7 +1543,9 @@ pub const FunctionEffects = struct {
                             // of the handle, its captured lifetime or the arguments.
                             if (invocation.capture) |capture| {
                                 const dispatch = capture.call;
-                                if (implementation == null) try reads.append(allocator, .{
+                                // A closed equation is proved at construction. Other
+                                // erased calls still require unit-wide candidate checks.
+                                if (implementation == null and forwardedInput(capture.contract) == null) try reads.append(allocator, .{
                                     .operation = .{ .require_entry = .{ .erased_dispatch = call_node.virtual_call } },
                                     .diagnostic = try recordDiagnostic(allocator, &sites, call_site, DiagnosticSite.erased_dispatch_step),
                                 });
@@ -1553,7 +1555,9 @@ pub const FunctionEffects = struct {
                             }
                             for (arguments, 0..) |argument, argument_index| {
                                 if (invocation.capture) |capture| {
-                                    if (argument_index == capture.call.self_input_index or argument_index == invocation.transferred) continue;
+                                    if (argument_index == capture.call.self_input_index) continue;
+                                    if (implementation == null and capture.contract.transfers.len != 0 and
+                                        argument_index == capture.contract.transfers[0].input_index) continue;
                                     const ty = graph.fields.items[invocation.parameters.start + argument_index].ty;
                                     const value = value_shape.Value.fromType(graph, ty);
                                     if (value.carries_address) {
@@ -1632,17 +1636,19 @@ pub const FunctionEffects = struct {
                                 try requireDeclaredAccess(allocator, graph, boundary.items, &snapshots, capture.call, capture.contract, capture.domains, arguments, capture.reference, call_site, &sites, &reads);
 
                             const callee = implementation orelse {
-                                if (invocation.transferred) |ordinal| {
-                                    if (result_index != 0) return error.UnsupportedVirtual;
-                                    const update = write orelse return error.UnsupportedVirtual;
-                                    const operand = arguments[ordinal].value;
-                                    const actual = snapshots.evaluated(operand) orelse return error.UnsupportedVirtual;
-                                    try update.moveFrom(allocator, value_ports.items, OperandPort.view(actual.layout, operand, &.{}), .value, operand, &sites, &reads);
-                                } else if (write) |update| {
-                                    const target = ports.items[update.target];
-                                    if (update.kind != .initialization or target.kind != .local_control or result_index != 0) return error.UnsupportedVirtual;
-                                    try reads.append(allocator, booleanWrite(target, true));
-                                }
+                                const contract = invocation.capture.?.contract;
+                                if (write) |update| {
+                                    if (result_index != 0 or update.field != null) return error.UnsupportedVirtual;
+                                    if (forwardedInput(contract)) |ordinal| {
+                                        // Bind the equation to the evaluated value. The ordinary
+                                        // transport distinguishes a copy from a linear transfer.
+                                        try evaluate.route(update, arguments[ordinal].value, &reads, &reads);
+                                    } else {
+                                        const target = ports.items[update.target];
+                                        if (update.kind != .initialization or target.kind != .local_control) return error.UnsupportedVirtual;
+                                        try reads.append(allocator, booleanWrite(target, true));
+                                    }
+                                } else if (contract.transfers.len != 0) return error.UnsupportedVirtual;
                                 try appendInstructions(allocator, edge_arena.allocator(), &identity, reads.items, edge.destination, &row.transitions);
                                 continue;
                             };
@@ -2510,12 +2516,7 @@ pub const FunctionEffects = struct {
                                     } else {
                                         var pending_write: Instructions = .empty;
                                         defer pending_write.deinit(allocator);
-                                        if (update.layout) |layout| {
-                                            try evaluate.assemble(OperandPort.view(layout, update.operand, &.{}), update.operand, &operations, &pending_write);
-                                        } else {
-                                            const into = Port.view(value_ports.items, update.binding orelse return error.UnsupportedBody, prefix);
-                                            try evaluate.assemble(into, update.operand, &operations, &pending_write);
-                                        }
+                                        try evaluate.route(update, update.operand, &operations, &pending_write);
                                         try commitSnapshot(allocator, &operations, pending_write.items);
                                     }
                                     if (update.binding) |binding| try commitPlaces(allocator, graph, write_places, binding, prefix, statement, &sites, &operations);
@@ -4224,6 +4225,15 @@ pub const FunctionEffects = struct {
             }
 
             // A fresh owner is assembled directly into vacant storage.
+            fn route(ev: *const Evaluation, update: ValueWrite, value: Site, reads: *Instructions, writes: *Instructions) !void {
+                if (update.layout) |layout| {
+                    try ev.assemble(OperandPort.view(layout, update.operand, &.{}), value, reads, writes);
+                } else {
+                    const into = Port.view(ev.snapshots.aggregate_ports, update.binding orelse return error.UnsupportedBody, update.field orelse &.{});
+                    try ev.assemble(into, value, reads, writes);
+                }
+            }
+
             // Copyable values can overlap their destination. Emit their
             // reads in source order and commit their writes together.
             fn assemble(ev: *const Evaluation, target: anytype, value: Site, reads: *Instructions, writes: *Instructions) anyerror!void {
@@ -4365,7 +4375,7 @@ pub const FunctionEffects = struct {
                     return ev.readPlain(expression, reads);
                 switch (operand.content) {
                     .function_call => |call| {
-                        if (referenceCopyOperand(ev.graph, call)) |source| return ev.readArgument(source, reads);
+                        if (referenceCopyOperand(ev.graph, call)) |copy| return ev.readArgument(copy.source, reads);
                         return ev.readPlain(expression, reads);
                     },
                     .binding_use => try accessValue(ev.allocator, ev.graph, ev.boundary, ev.snapshots, expression, .read, ev.sites, reads),
@@ -4936,7 +4946,18 @@ pub const FunctionEffects = struct {
                 },
                 .function_call => |call| {
                     if (reverse.items.len != 0 or call.callee_value != null) return error.UnsupportedBody;
-                    current = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
+                    const copy = referenceCopyOperand(graph, call) orelse return error.UnsupportedBody;
+                    current = copy.source;
+                    // A representation view retains the source's footprint
+                    // and version. Casting it back cannot recover evidence
+                    // of a typed whole place for a later refers_to proof.
+                    if (!copy.whole) {
+                        var view = try resolveStoredObservation(graph, allocator, boundary, snapshots, current, &.{}, owner) orelse return null;
+                        if (view.projection) |*p| {
+                            p.exact = false;
+                        } else view.projection = .{ .member = null, .exact = false };
+                        return view;
+                    }
                 },
                 .move_value => |source| {
                     // Evaluation has already consumed the source. A move
@@ -4980,16 +5001,17 @@ pub const FunctionEffects = struct {
             };
         }
 
-        fn referenceCopyOperand(graph: *const Graph.GlobalSemanticGraph, call: @FieldType(Graph.Node.Content, "function_call")) ?Site {
+        fn referenceCopyOperand(graph: *const Graph.GlobalSemanticGraph, call: @FieldType(Graph.Node.Content, "function_call")) ?struct { source: Site, whole: bool } {
             if (call.callee_value != null) return null;
             const function = graph.function(call.callee);
             const registry = @import("../primitives/registry.zig");
             const transfer = registry.forPrimitive(function.safety_primitive);
             const accesses = registry.memoryAccesses(function.safety_primitive) orelse return null;
-            if ((transfer.value != .reference_copy and transfer.value != .reference_view) or transfer.required_live_inputs.len != 0 or accesses.len != 0 or
-                !registry.preservesReferenceStorage(graph, function)) return null;
+            if ((transfer.value != .reference_copy and transfer.value != .reference_view) or transfer.required_live_inputs.len != 0 or accesses.len != 0) return null;
+            const storage = registry.referenceStorage(graph, function);
+            if (storage == .unknown) return null;
             const arguments = selectedCallArguments(graph, call.input, function.input) catch return null;
-            return if (arguments.len == 1) arguments[0].value else null;
+            return if (arguments.len == 1) .{ .source = arguments[0].value, .whole = storage == .whole } else null;
         }
 
         fn referenceCopyBinding(graph: *const Graph.GlobalSemanticGraph, value: Site) ?Graph.GlobalBindingId {
@@ -4997,8 +5019,9 @@ pub const FunctionEffects = struct {
             if (projection.index != 0) return null;
             const node = graph.node(projection.site).content;
             if (node != .function_call) return null;
-            const operand = referenceCopyOperand(graph, node.function_call) orelse return null;
-            return forwardedBinding(graph, operand) catch null;
+            const copy = referenceCopyOperand(graph, node.function_call) orelse return null;
+            if (!copy.whole) return null;
+            return forwardedBinding(graph, copy.source) catch null;
         }
 
         fn referencePorts(region: u32) [3]Property {
@@ -5714,7 +5737,6 @@ pub const FunctionEffects = struct {
             callee: ?Graph.GlobalFunctionId,
             input: Site,
             parameters: Graph.FieldRange,
-            transferred: ?usize = null,
             capture: ?struct {
                 call: Graph.VirtualCall,
                 reference: ReferenceOperand,
@@ -5774,10 +5796,30 @@ pub const FunctionEffects = struct {
             }
         }
 
+        // Only access bounds and a single unconditional result equation
+        // can be discharged without composing further protocol effects.
+        fn accessAndResult(contract: MethodContract) bool {
+            return contract.output_count <= 1 and contract.outcomes.len == 0 and
+                contract.completed_executions.len == 0 and contract.execution_transfers.len == 0 and
+                contract.invalidates.len == 0 and contract.relocations.len == 0 and contract.owned_outputs.len == 0 and
+                contract.transfers.len + contract.referents.len <= contract.output_count and
+                contract.dependencies.len == contract.referents.len and
+                (contract.referents.len == 0 or std.meta.eql(contract.referents[0], contract.dependencies[0]));
+        }
+
+        // Both equations forward a complete value. Only a transfer
+        // changes its holder. A dependency permission is not an equation.
+        fn forwardedInput(contract: MethodContract) ?u32 {
+            if (!accessAndResult(contract)) return null;
+            if (contract.transfers.len == 1) return contract.transfers[0].input_index;
+            if (contract.referents.len == 1) return contract.referents[0].input_index;
+            return null;
+        }
+
         // A transfer is a relation between full values, independent of
         // access to the observations they carry. A hidden implementation
         // must prove the same relation as a statically selected one.
-        fn erasedInterface(self: *Publisher, call: Graph.VirtualCall) !struct { Graph.FieldRange, MethodContract, ?usize } {
+        fn erasedInterface(self: *Publisher, call: Graph.VirtualCall) !struct { Graph.FieldRange, MethodContract } {
             const graph = self.graph;
             const types = @import("../global/types.zig");
             const method = graph.virtual_registries.items[@intFromEnum(call.safety_methods)];
@@ -5786,10 +5828,13 @@ pub const FunctionEffects = struct {
             const outputs = types.fields(graph, call.output_type) orelse return error.UnsupportedVirtual;
             if ((call.self_permission == .concurrent and !contract.bounded_access) or method.contract_input_count != inputs.len or
                 method.receiver_input_index != call.self_input_index or call.self_input_index >= inputs.len or
-                outputs.len > 1 or contract.transfers.len > outputs.len or
-                contract.completed_executions.len != 0 or contract.execution_transfers.len != 0 or contract.invalidates.len != 0 or contract.relocations.len != 0 or
-                contract.dependencies.len != 0 or contract.owned_outputs.len != 0 or contract.outcomes.len != 0)
+                outputs.len != contract.output_count or !accessAndResult(contract))
                 return error.UnsupportedVirtual;
+            if (contract.referents.len != 0) {
+                const ref = contract.referents[0];
+                if (ref.input_index == call.self_input_index or ref.input_index >= inputs.len or ref.output_index != 0)
+                    return error.UnsupportedVirtual;
+            }
             var transferred: ?usize = null;
             if (outputs.len == 1) {
                 const result = graph.fields.items[outputs.start].ty;
@@ -5799,7 +5844,7 @@ pub const FunctionEffects = struct {
                     const source = graph.fields.items[inputs.start + transfer.input_index].ty;
                     if (!value_shape.transport(graph, result).movesOwner() or !types.equal(graph, source, result)) return error.UnsupportedVirtual;
                     transferred = transfer.input_index;
-                } else if (valueFact(graph, result) != .initialization) return error.UnsupportedVirtual;
+                } else if (contract.referents.len == 0 and valueFact(graph, result) != .initialization) return error.UnsupportedVirtual;
             }
             for (graph.fields.items[inputs.start..][0..inputs.len], 0..) |field, ordinal| {
                 const shape = value_shape.describe(graph, field.ty);
@@ -5809,16 +5854,16 @@ pub const FunctionEffects = struct {
                     if (outputs.len != 0 or !value_shape.Value.fromType(graph, field.ty).carries_address) return error.UnsupportedVirtual;
                 }
             }
-            return .{ inputs, contract, transferred };
+            return .{ inputs, contract };
         }
 
-        /// A reached erased call must cover every candidate in the unit.
+        /// An open erased call must cover every candidate in the unit.
         /// Direct calls already compose the implementation's own checks.
         pub fn checkErasedDispatch(self: *Publisher, call_id: Graph.GlobalVirtualCallId, unit: *const @import("../global/reachability.zig").FunctionSet) !void {
             const graph = self.graph;
             const call = graph.virtual_calls.items[@intFromEnum(call_id)];
             const operation = evidence.virtualOperation(graph, call) orelse return error.UnsupportedVirtual;
-            const parameters, const contract, _ = try self.erasedInterface(call);
+            const parameters, const contract = try self.erasedInterface(call);
             const index = operation.index;
             var found = false;
             var descriptors = unit.virtualizes.keyIterator();
@@ -5942,7 +5987,7 @@ pub const FunctionEffects = struct {
             for (publication.effects.effects.items) |*effect| {
                 if (!effect.requiresOnlyAccess(.{ .readable = &readable, .writable = &writable, .linear = &transferred, .retains_checks = !erased }))
                     return if (contract.bounded_access) error.VirtualAccessNotProven else error.UnsupportedVirtual;
-                if (!erased or !effect.has_normal_exit or contract.transfers.len != 0) continue;
+                if (!erased or !effect.has_normal_exit or contract.transfers.len != 0 or contract.referents.len != 0) continue;
                 if (publication.outputs.len != signature.output.len or (publication.outputs.len != 0 and
                     !effect.exitIsBooleanConstant(publication.inputs.len, true))) return error.UnsupportedVirtual;
             }
@@ -5980,7 +6025,11 @@ pub const FunctionEffects = struct {
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
                 const publication = try self.inferFlow(implementation);
-                try self.verifyMethod(publication, graph.function(implementation), contract, descriptor.domains, false);
+                // A forwarding interface has no hidden preconditions or
+                // private updates. Prove this even with just one provider.
+                const closed = forwardedInput(contract) != null;
+                if (closed and descriptor.domains.len != 0) return error.UnsupportedVirtual;
+                try self.verifyMethod(publication, graph.function(implementation), contract, descriptor.domains, closed);
             }
         }
 
@@ -5989,17 +6038,23 @@ pub const FunctionEffects = struct {
             if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
             inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                 if (comptime @typeInfo(field.type) == .pointer and
-                    !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and
+                    !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "referents") and
                     !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions"))
                 {
                     if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                 }
             }
-            if (contract.bounded_access or erased) {
+            // Access bounds apply even to a method with no normal return.
+            if (contract.bounded_access) {
                 if (contract.invalidates.len != 0 or contract.relocations.len != 0) return error.UnsupportedVirtual;
                 try self.verifyAccess(publication, signature, contract, domains, erased);
             } else if (contract.access_bounds.len != 0 or domains.len != 0) return error.UnsupportedVirtual;
             const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+            for (contract.referents) |ref| {
+                if (ref.input_index >= inputs.len or ref.output_index >= publication.results.len) return error.InvalidInterface;
+                if (!publication.provesExactReference(publication.results[ref.output_index], inputs[ref.input_index]))
+                    return error.VirtualReferentNotProven;
+            }
             const allocator = self.allocator;
             var operations: std.ArrayList(effect_instruction.Instruction) = .empty;
             defer operations.deinit(allocator);
@@ -6012,6 +6067,8 @@ pub const FunctionEffects = struct {
                 if (!publication.provesForwardedResult(result, inputs[transfer.input_index]))
                     return error.VirtualTransferNotProven;
             }
+            if (erased and !contract.bounded_access)
+                try self.verifyAccess(publication, signature, contract, domains, true);
             for (contract.execution_transfers) |transfer| {
                 if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
                 try publication.proveExecutionTransfer(allocator, publication.results[transfer.output_index], inputs[transfer.input_index], null);
@@ -6101,6 +6158,9 @@ pub const FunctionEffects = struct {
                 // against its input, including conditional absence.
                 for (contract.transfers) |transfer| {
                     if (transfer.output_index == ordinal) continue :results;
+                }
+                for (contract.referents) |reference| {
+                    if (reference.output_index == ordinal) continue :results;
                 }
                 // Check the complement of declared outcomes too. An omitted
                 // variant inherits only the unconditional permissions.
@@ -6302,6 +6362,8 @@ pub const FunctionEffects = struct {
         // Specialize only when the program fixes one implementation for
         // this handle type. Equal observations never prove equal methods.
         fn selectDispatch(graph: *const Graph.GlobalSemanticGraph, call: Graph.VirtualCall) !?Dispatch {
+            const interface = graph.virtual_registries.items[@intFromEnum(call.safety_methods)].safety_contract orelse return error.UnsupportedVirtual;
+            if (forwardedInput(interface) != null) return null;
             const ty = graph.node(call.handle).ty orelse return error.UnsupportedVirtual;
             const pointer = value_shape.describe(graph, ty);
             if (pointer != .reference) return error.UnsupportedVirtual;
@@ -6342,16 +6404,14 @@ pub const FunctionEffects = struct {
             if (node != .virtual_call) return null;
             const call = graph.virtual_calls.items[@intFromEnum(node.virtual_call)];
             const target = try selectDispatch(graph, call);
-            const parameters, const contract, const transferred = if (target) |dispatch| .{
+            const parameters, const contract = if (target) |dispatch| .{
                 graph.function(dispatch.callee).input,
                 graph.virtual_registries.items[@intFromEnum(call.safety_methods)].safety_contract orelse return error.UnsupportedVirtual,
-                @as(?usize, null),
             } else try self.erasedInterface(call);
             return .{
                 .callee = if (target) |dispatch| dispatch.callee else null,
                 .input = call.input,
                 .parameters = parameters,
-                .transferred = transferred,
                 .capture = .{
                     .call = call,
                     .reference = try resolveReference(graph, self.allocator, boundary, snapshots, call.handle, &.{.dereference}),

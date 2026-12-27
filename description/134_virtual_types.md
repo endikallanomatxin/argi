@@ -740,11 +740,15 @@ must not erase that lifetime dependency. See `34_safety_model.md` for roots,
 storage generations, and opaque storage.
 
 > [!IMPLEMENTATION]
-> Proving `refers_to` and `transfers` currently requires a concrete body that
-> forwards the declared input directly or through a straight-line chain of
-> lexical initializers. Every ownership link must explicitly move the whole
-> value. Reassignment, additional effects, intermediate calls and control flow
-> require more precise storage identity proofs.
+> The compositional checker verifies unconditional forwarding of a single
+> result at handle construction. Every normal return must preserve the
+> declared source. A reference carries its origin, saved generation and
+> backing. A transfer carries the whole owner, including its captures.
+> A helper or local reassignment can preserve that relation. A change of
+> origin or a view that proves only byte coverage cannot establish it.
+> The implementation must also meet the access bound on every reachable
+> path. Dispatch through this interface uses the saved argument. Mapping
+> private receiver domains into these result equations remains unsupported.
 > Unconditional input `invalidates` currently supports no-result methods and known
 > scalar reference inputs. Conditional clauses also support these inputs and mapped
 > receiver domains. Neither

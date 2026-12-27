@@ -5733,19 +5733,33 @@ test "compositional lifetime support in loops keeps independent anchors through 
         \\    i :: UIntNative = 0
         \\    while i < 3 {
     ;
-    const nested = prefix ++ "\n" ++
+    const combine = prefix ++ "\n" ++
         \\        left ::= again(.input = current.view, .limit = a).view
         \\        right ::= again(.input = current.view, .limit = b).view
-        \\        both ::= erase_reference#(UInt32)(.base = right).reference
+    ;
+    const update =
         \\        current = (.view = again(.input = left, .limit = both).view)
         \\        i = i + 1
         \\    }
     ;
+    const nested = combine ++ "\n        both ::= erase_reference#(UInt32)(.base = right).reference\n" ++ update;
     const read = "\n    if current.view& != 42 { abort }\n";
     try std.testing.expectEqual(@as(i128, 0), try environment.execute(.{
         .name = "repeated_anchors",
         .files = &.{.{ .path = "main.rg", .code = nested ++ read ++ "}" }},
     }, .{}));
+    // A type-changing view hides the exact target, but cannot hide the
+    // temporal support behind another opaque operation on each iteration.
+    const retyped = combine ++ "\n" ++
+        \\        view ::= trusted_reinterpret_reference#(.from: UInt32, .to: Int32)(.base = right)
+        \\        both ::= erase_reference#(Int32)(.base = view).reference
+    ;
+    const expired = retyped ++ "\n" ++ update ++ "\n    relocate($&second, $&old)" ++ read ++ "}";
+    _ = try environment.check(.{
+        .name = "expired_through_view",
+        .files = &.{.{ .path = "main.rg", .code = expired }},
+        .diagnostic = .{ .message = "reference observes an expired storage generation", .marker = "view& != 42" },
+    });
     inline for (.{ "first", "second" }) |anchor| {
         _ = try environment.check(.{
             .name = "expired_" ++ anchor,
