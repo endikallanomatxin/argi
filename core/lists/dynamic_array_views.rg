@@ -65,8 +65,8 @@ dynamic_array_element_mutable_reference := #(.t: Type) (
     element ::= _trusted_dynamic_array_element_mutable_reference#(.t: t)(
         .array = array, .offset = offset
     ).pointer
-    pointer = depend_on#(.t: $&t)(
-        .value = element
+    pointer = trusted_opaque_borrow_mutable#(.t: t)(
+        .slot = element
         .on    = erase_reference#(.t: _DynamicArrayShape)(.base = &array&._shape).reference
-    ).result
+    ).reference
 }

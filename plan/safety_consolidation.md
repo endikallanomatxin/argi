@@ -38,6 +38,70 @@ claiming each grant against the state changed by the previous claim.
   488X writes with one reader outstanding. Keep all three failures at
   the conflicting operation. None needs an assumption of disjointness.
 
+## Occupied range loans
+
+The implementer binds a known occupied slot to its actual invalidation
+point. Both [borrow signatures](../core/memory/opaque_ownership.rg)
+use one graph operation. Mutability limits which backing grant the
+client can exercise. A read loan can suspend writes without exercising
+the write grant. Assigning an initialized plain element leaves the range's
+own occupancy unchanged. A raw slot or a lifetime bound alone still
+cannot supply the missing promise.
+
+* [489](../tests/feature_tests/concurrency/489_occupied_range_loan/main.rg)
+  lends from an [external owner](../tests/feature_tests/_support/range_owner/pair.rg).
+  Another reader can use the same element. After waiting, a new mutable
+  view updates it, an old reader sees the change and the destructor
+  recovers both values. 490X writes another index before waiting.
+* [491](../tests/feature_tests/concurrency/491_occupied_range_loan_growth/main.rg)
+  pushes eight times from capacity one. Each iteration selects a slot,
+  forwards it under a checked `Virtual` identity contract and submits a
+  worker. After each wait a fresh lookup and the saved alias see the
+  write. 492X writes through a fresh selection before waiting. 493X grows
+  after waiting and tries to use the old observation.
+* [494](../tests/feature_tests/concurrency/494_occupied_range_loan_independent/main.rg)
+  lends two mutable positions in one packet. The acquisitions are
+  independent even though both depend on the capability used to submit
+  and join. 495X changes the second selection to a different index of
+  the first range. The handoff needs independent grants. Neither a
+  selection event nor a different index establishes them.
+
+Use the same projection of a saved observation for conflict checks and
+for suspending the grant. Keep exact identity and replaceable contents
+distinct. Protect each lifetime dependency on top of the callee's
+actual grant updates. A reflected output cannot silently remove that
+protection. An authorization check for a logical parameter may inspect
+the entitlement beneath a lifetime hold. It still fails on a real loan
+of the capability. Writes and retirement still need their own checks.
+
+Run the paired controls with
+`zig build test-programs -j1 -Dtest-jobs=1 -Dtest-filter=occupied_range_loan`.
+The graph test `compositional opaque slot access` also compares both
+access modes over 256 combinations of permissions and current or
+expired observations.
+
+These cases use no inferred index facts, new scheduling promises or
+runtime loan records. They cover plain elements under a whole grant.
+A partition, an erased method producing a new view from hidden storage
+and a transfer of an owning member each require additional evidence.
+Do not infer any of them from the occupied borrow.
+
+### Checkpoint against `bcf37b525`
+
+The new controls exercise a path independent of System startup. The
+threaded loop and a local inline variant returned zero. Replacing the
+external mutable borrow with just `restrict_reference` left the loan
+unsupported. This is a missing storage proof, separate from a witnessed
+conflict. Debug LLVM for 491 forwards the pointer and the existing
+reference companion. The occupancy promise adds no runtime interval
+comparison or per-loan data.
+
+The focused run covered 192 internal tests and 59 program cases including
+the seven new fixtures. Separately, the unchanged cross-boundary matrix
+with `--run-positives` ran 30 programs and rejected 41 at the intended
+operation. Fourteen positives and five negatives remained blocked with
+no unexpected outcomes. Do not count those five as verified rejections.
+
 ## Returned selections
 
 [Concurrency 479](../tests/feature_tests/concurrency/479_returned_selection_wait/main.rg)
@@ -97,11 +161,10 @@ before extending this rule to populations.
 Keep rejecting ambiguous updates and unresolved backing. The
 [concrete heap loan](examples/worker_owned_result/concrete_heap_loan/main.rg)
 still requires a genuine source of authority for its raw selection.
-The next step is to carry such a bound from an explicit checked range
-through the same interface, then substitute a caller-backed subrange.
-Require an overlapping fresh lookup to fail and waiting on the independent
-receipt to succeed in both cases. Do not treat an opaque slot promise as
-proof of physical separation or use the provider inventory to recover it.
+The occupied range controls above supply that fact for heap positions.
+Keep the raw control unsupported until it has an actual initialization
+protocol. For a caller-backed subrange require an overlapping lookup to
+fail and waiting on the independent receipt to succeed.
 
 ### Checkpoint against `76b2164cc`
 
@@ -940,12 +1003,13 @@ behavior of the test provider.
 ### Reading a selected slot
 
 The range selector accepts vacant storage. Only the returned observation
-of `trusted_opaque_borrow` carries a promise of occupancy for the supplied
-generation. The backing grants read authority and its generation and the
-original anchor still constrain the loan. The checker follows consumption
-through nested restrictions and copies. An independently selected address
+of an [occupied borrow](#occupied-range-loans) carries the occupancy
+promise for the supplied generation. The backing supplies authority.
+Its generation and the original anchor still constrain the loan.
+The checker follows consumption through nested restrictions and copies.
+An independently selected address
 has its own event identity. The library must invalidate the shared bound
-before changing an occupied position through any such selection.
+before ending the element lifetime through any such selection.
 
 The establishing parent can expire while the selection and occupancy
 anchors remain live. The frontend control `compositional slot observations`
