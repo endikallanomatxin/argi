@@ -11,9 +11,10 @@ Selection and dispatch are separate proofs. The semantic unit selects
 an operation identity together with its specialized function. Check
 that pair's clauses against the ordinary publication, including static
 calls, cleanup and closed evaluations. An alias of the same function in
-another conformance cannot supply or require its promises. A concrete
-call keeps the body's obligations. Erasure additionally requires a
-closed public transformation that preserves those obligations.
+another conformance cannot supply or require its promises. Check a named
+model at static selection as well as at erasure. A concrete call keeps
+the body's obligations. Dispatch uses the closed public transformation.
+Reachability of a model for proof alone must not cause a runtime call.
 
 On every normal exit, ordinary consumption requires a vacant owner,
 empty storage and a new generation. The selected lifecycle wrapper
@@ -71,12 +72,11 @@ that even executing inline cannot restore authority before synchronization.
 
 ### A receiver with no captures
 
-The receiver's reference leaves form one optional frame. Its shape is
-fixed for a particular receiver. A provider either supplies those leaves
-at their declared paths, or proves that its plain receiver implements
-only outcomes independent of the entire frame. The latter case does
-not allow partial mappings, unknown types, or a choice of private
-fields based on a matching leaf type.
+The receiver's reference leaves form one optional frame. A provider
+can bind the frame, including the direct capability case below, or prove
+that its plain receiver implements only outcomes independent of the
+entire frame. Omission does not allow partial mappings, unknown types
+or a choice of private fields based on a matching leaf type.
 
 1. For a capture-free projection, verify that each removed input is
    preserved. Remove only positive direct entry demands entirely inside
@@ -145,9 +145,11 @@ grant. The converse fails for a lifetime-only loan.
 
 ### Separating uses from retained roles
 
-The current [reservation model](../core/memory/heap_allocation/Allocator.rg)
-fixes both the release receiver and the lifetime anchor to an FFI
-observation. More permutations of its fields cannot express these cases.
+The [reservation model](../core/memory/heap_allocation/Allocator.rg)
+uses a borrowed service for the lifetime and for release. Distinguish
+the service from its authorizing grant and from unrelated accesses
+during the call. The C and page cases below share one transformation.
+The remaining rows describe obligations that still need representation.
 
 | Provider | Required during reservation | Retained on success |
 | --- | --- | --- |
@@ -209,22 +211,60 @@ access. A logical grant or a check in just the successful arm is insufficient.
   only across domains, with O(M) temporary snapshots. No new runtime
   fields, destructor on the borrowed handle or dispatch tests are needed.
 
-**Remaining boundary.** A named dependency bounds the sources a result
-may retain. It cannot manufacture a release operation or express a
-choice of private release protocols by itself. The public model still
-needs the same structural reference frame or its complete absence.
-`Allocator` currently permits a root write and models an FFI-based release.
-Neither the page provider's `Memory` observation nor access through the
-two-source provider's stored handle follows from that contract.
+### Binding a direct or nested capability
 
-Before extending it, require a delegated call to check its own receiver
-and traversal on entry, including refusal. Keep that temporary identity
-out of the returned owner. Preserve the release operation and lifetime
-witness on the same successful outcome as custody, even if those witnesses
-differ. Validate 396–398X and contrast page release with an independent
-arena anchor. Do not recover concrete providers, search field permutations
-or give a root write transitive access. Introduce syntax only if the
-existing region and result mappings cannot express the correspondence.
+A role can use a service S, require its grant G and return S as an
+erased release receiver. The service can also be the grant itself.
+These are different bindings of one publication. No provider tag or
+runtime test chooses between two safety models.
+
+1. Propagate demanded dereferences through ordinary arguments and
+   receiver paths. Keep the public shape at the erasure step and use
+   typed fields after that step. The observation stored at each load
+   determines the next place. Merely knowing a path grants no access.
+2. At conformance, try the ordinary typed correspondence. A direct
+   binding may contract one unchanged, read-only outer role onto its
+   single nested reference. Require the exact terminal type, the same
+   permission, a plain target and the same ordinal among non-plain
+   siblings. Reject other captures, incompatible paths, typed reference
+   results and writes through the eliminated role. An erased output must
+   actually carry the service identity.
+3. For that proof only, project the outer entry demands and bind its
+   generation identity to G. Preserve the checks on G. Use the existing
+   frame projection and compare complete effects, including nonreturning
+   paths. Any remaining dependence on a discarded input blocks projection.
+   This is aliasing of two roles in a proof, distinct from absence of a
+   frame. The ordinary frame guard still requires an observed identity.
+4. At dispatch, keep the full model. On a direct binding, load the grant
+   and the returned observation from the same slot and saved generation.
+   Never resample a current generation. A nested service keeps both loads.
+   Native acquisition checks the grant before issuing a receipt or taking
+   the failure edge. Cleanup independently checks the saved release
+   receiver and whatever authorization it needs then.
+
+The C heap library takes one evaluated reference as the argument of
+`_reserve_heap`. Both release and the anchor use that observation. The
+current proof cannot in general identify two loads of a replaceable
+field with that one argument. Do not equate their syntax. A future
+reduction must prove that both loads see the same version, including
+through aliases. The helper is an ordinary call in Debug.
+
+The model allows a private scalar update in the provider and a read of
+the service. A blanket root write bound cannot express the second access.
+The model is ordinary library code. The compiler has no allocator names
+or private field offsets. The declaration adds no runtime storage.
+For a signature-only acquisition through a mutable FFI input, the
+existing access language needs `writes(ffi)` to cover its grant. This
+is a conservative bound. A retained model can distinguish a logical
+authorization check from a physical write.
+
+**Remaining boundary.** The stored source in 396–398X has a separate
+receiver and access footprint. Neither a write to the provider nor a
+grant for release permits calling that source. Require its traversal
+and access even on refusal without retaining the source in the result.
+An arena reset needs an independent lifetime witness. Do not recover
+concrete providers, search field permutations or give a root write
+transitive authority.
 
 ## Distinct properties
 

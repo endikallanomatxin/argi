@@ -157,6 +157,15 @@ probe "$t/polymorphism/416X_virtual_region_retarget" 'result = PageSource#().res
 probe "$t/polymorphism/417X_virtual_expired_permit" 'permission ::= self&.gate&' 'reference observes an expired storage generation' "$reservation"
 probe "$t/polymorphism/418X_virtual_expired_release" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
 probe "$t/polymorphism/419X_virtual_suspended_permit" 'permission ::= self&.gate&' "$pending_read" "$reservation"
+probe "$t/polymorphism/420_virtual_allocator_release_strategies"
+probe "$t/polymorphism/421X_virtual_allocator_local_service" 'from_pages :=' 'observation depends on storage that cannot escape this function'
+probe "$t/polymorphism/422X_virtual_allocator_expired_acquisition" 'result = _memory_acquire_storage' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Memory.rg'
+probe "$t/polymorphism/423X_virtual_allocator_expired_release" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
+probe "$t/polymorphism/424_virtual_allocator_switch_growth"
+probe "$t/polymorphism/425X_virtual_allocator_switch_expired_view" '..ok _ { if saved& != 1' 'reference requires live backing storage'
+probe "$t/polymorphism/426X_static_model_wrong_origin" 'implement Relay#(Second)' 'implementation of the selected safety contract does not refine the declared effects_like model'
+probe "$t/polymorphism/427X_allocator_wrong_service" 'h ::= Virtual' 'Virtual implementation cannot bind the declared observation to the same receiver role'
+probe "$t/polymorphism/428X_static_allocator_expired_acquisition" 'result = _memory_acquire_storage' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Memory.rg'
 probe "$t/c_interop/405_page_release_capture"
 probe "$t/c_interop/406X_page_release_stale" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
 probe "$t/concurrency/509_virtual_executor_contract"

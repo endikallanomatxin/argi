@@ -59,13 +59,70 @@ metadata and code generation stay unchanged.
 
 The [implementation proof](virtual_execution_safety.md#dispatch-from-the-declared-transformation)
 uses the selected operation and its ordinary effects. Direct calls retain
-the graph. Check the additional model refinement when building a handle.
+the graph. Both static selection and erasure check refinement against
+a named model, including its non-receiver inputs and complete outputs.
 A `Virtual` borrows its receiver. Destroying a carrier consumes its owned
 contents, with the ordinary checks on any handle it calls. Changing the
 order of private scalars does not change the receiver's reference roles.
 Changing their relative order, nesting or permissions can change the proof.
 
-### Mapped entry access and retained result sources
+### A release service and its authorization at `7b3c8159a`
+
+The [binding rule](virtual_execution_safety.md#binding-a-direct-or-nested-capability)
+distinguishes a service from the grant it uses. The same authorization
+can occupy both roles when the model exports an erased receiver and the
+provider proves that exact binding. A refusal-only provider can omit the
+capture frame. Neither substitution is available just because the grant
+is currently unusable.
+
+* [420](../tests/feature_tests/polymorphism/420_virtual_allocator_release_strategies/main.rg)
+  passes an external heap adapter and the page provider through the same
+  erased parameter. The providers leave scope before either owner is
+  destroyed. LLVM has one `request` body, two allocation vtables and two
+  release vtables. The model has a declaration but no definition or call.
+* 421X rejects escape of a local service. 422X and 428X reject acquisition
+  after moving its FFI grant, even when execution would abort before any
+  cleanup. 423X moves the grant between acquisition and cleanup.
+* [424](../tests/feature_tests/polymorphism/424_virtual_allocator_switch_growth/main.rg)
+  grows a heap array with pages and reads the new view. 425X rejects the
+  old view. Keep the two existing refused-growth controls as the countercase.
+  426X rejects an incorrect result origin on a static operation alone.
+  427X rejects another grant at the same type even when both arguments alias.
+* A direct binding identifies two roles in a proof. It adds no dispatch
+  alternative. Looking for the unique grant currently scans the sparse
+  inputs for each candidate outer capture. For N input ports this can
+  take O(N²) path comparisons. This cost depends on the interface, not
+  the number of providers. Keep observing it before adding another index.
+
+On the same Debug selection, 44 program fixtures passed with no reported
+leaks. The internal selection passed 212 of 218 with the same six failures
+as `ccd8a56d5`. The full suite was not run.
+
+Two additional CLI checks remain blocked. System fixture 32 reaches
+unsupported projected storage in `main`. Contracts fixture 158 borrows
+the immutable binding `erased` mutably before reaching the allocator
+proof. Moving the page service and retargeting its provider after a
+reservation also remains unverified. The provider-scope check in 420
+does not establish that stronger property.
+
+The serial [matrix](safety_repros/README.md) ran 49 positives and
+rejected 75 negatives at the intended use. No negative compiled. The
+run still exited 1. Fourteen positives and six negatives are blocked,
+and 21X now reaches a different rejection. The executor's model fails
+the mapped entry check before the second submission can be diagnosed.
+Keep the expected double-move diagnostic. The other nine previously
+blocked cases that advanced were 01, 03, 144 and 147 (executed) and
+06X, 07X, 08X, 10X and 11X (rejected at the intended access). None of
+the earlier executions or intended rejections regressed. The 145
+programs took 115.52 s with a peak RSS of 126220 KiB on Linux.
+
+**Next boundary.** Recover the two-source adapter in 396–398X by
+representing the entry access to the delegated receiver independently
+of its slot. Prove that the owner retains the grant but can outlive
+the source. Do not equate that obligation with the independent anchor
+needed for a resettable arena. Both still require explicit evidence.
+
+### Mapped entry access and retained result sources at `ccd8a56d5`
 
 The [access and result controls](virtual_execution_safety.md#separating-uses-from-retained-roles)
 now use the same named region mapping at static selection and erasure.
@@ -97,14 +154,6 @@ the result's own dependencies stay live.
   took 97.80 s with peak RSS of 128276 KiB. LLVM for 414 contains two
   concrete reservation methods and their single-entry vtables. Handles
   still contain two pointers. The model has no runtime entry.
-
-**Next boundary.** Keep the general `Allocator` proof separate. Its
-`writes(self)` permits neither a stored `Memory` read nor delegation through
-a stored handle. Prove the latter's receiver and footprint independently
-of its slot. Recover 396–398X without retaining that temporary source in
-the owner. The page and C heap release policies still need a result role
-that preserves the actual release receiver and lifetime witness on
-success. Never substitute one concrete provider for another.
 
 ### Static selection at `6c8ce6e36`
 
