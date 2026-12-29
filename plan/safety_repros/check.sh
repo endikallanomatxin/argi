@@ -138,8 +138,14 @@ probe "$t/polymorphism/399_virtual_effect_model"
 probe "$t/polymorphism/400X_virtual_model_wrong_origin" 'handle ::= Virtual' 'Virtual implementation does not refine the declared effects_like model'
 probe "$t/polymorphism/401X_virtual_model_signature" 'handle ::= Virtual' "cannot use 'relay' for virtual dispatch: effects_like requires an ordinary function with the method signature, allowing only the receiver type to change"
 probe "$t/polymorphism/402X_virtual_model_hidden_access" 'handle ::= Virtual' 'Virtual implementation does not refine the declared effects_like model'
+probe "$t/polymorphism/403_virtual_model_capture_frame"
+probe "$t/polymorphism/404X_virtual_model_missing_origin" 'handle ::= Virtual' 'Virtual implementation does not refine the declared effects_like model'
+lookup="$t/_support/virtual_roles/lookup.rg"
+probe "$t/polymorphism/405X_virtual_model_stale_capture" 'if self&.gate& > 0 { result = ..some self&.item' 'reference observes an expired storage generation' "$lookup"
+probe "$t/polymorphism/406X_virtual_model_suspended_capture" 'if self&.gate& > 0 { result = ..some self&.item' "$pending_read" "$lookup"
 probe "$t/concurrency/509_virtual_executor_contract"
 probe "$t/concurrency/510X_virtual_executor_pending" 'value = 2' "$pending_write"
+probe "$t/concurrency/511_virtual_executor_capture_frame"
 probe "$t/concurrency/476X_execution_delivery_inline" 'value = 2' "$pending_write"
 probe "$t/concurrency/477_owner_capture_loan"
 probe "$t/concurrency/478X_owner_capture_alias" 'self&.counter& = self&.counter&' "$pending_read"

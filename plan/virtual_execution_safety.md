@@ -23,9 +23,11 @@ among the implementations reachable in the current program.
   identities under one injective renaming. Only positive, direct entry
   requirements may be weakened, up to the first guard, event or computed
   obligation. A declared write checked at dispatch supplies its own root
-  write permission. Keep the remaining checks ordered, including guards,
-  and compare all observable exits. This is a sufficient proof. A failed
-  proof need not imply an unsafe implementation.
+  write permission. The model may additionally demand a nonempty
+  input token at the point of use. Keep this check at dispatch even if
+  the provider needs less. Match all guards, copies, completions and
+  destruction events in order and compare all observable exits. This is
+  a sufficient proof. A failed proof need not imply an unsafe implementation.
 * At dispatch bind the saved receiver separately from the handle slot.
   Apply the public access requirements and compose the model's ordinary
   publication. Signature-only moves use the same transfer as primitive
@@ -39,20 +41,54 @@ wrong origin, incompatible signature and stronger entry demands.
 uses one submission relation for inline and threaded dispatch. 510X checks
 that even executing inline cannot restore authority before synchronization.
 
+### A receiver with no captures
+
+The receiver's reference leaves form one optional frame. Its shape is
+fixed for a particular receiver. A provider either supplies those leaves
+at their declared paths, or proves that its plain receiver implements
+only outcomes independent of the entire frame. The latter case does
+not allow partial mappings, unknown types, or a choice of private
+fields based on a matching leaf type.
+
+1. For a capture-free projection, verify that each removed input is
+   preserved. Remove only positive direct entry demands entirely inside
+   that frame. Walk the remaining roots, including guards, ordered uses
+   and other inputs' post-values. Reject any dependence on an omitted
+   coordinate, including an alias decision. A provider can omit private
+   result backing only when all its retained properties describe a
+   dormant region with no live grant, contents, custody or acquisition.
+2. Try the entire graph first. If a factored outcome exports a capture,
+   bind the result discriminant's draw once per row. All its columns
+   use the same row. Keep unrelated choices symbolic. Apply the same
+   projection to check implementations and prepare dispatch. Compare
+   provider arms with the projected alternatives under one injective
+   coordinate mapping.
+3. Guard the model and its projected alternatives by the presence of a
+   storage identity before their first obligation. The whole-frame rule
+   permits one witness even if several leaves alias. Ordinary composition
+   carries this guard through wrappers. Only a proven plain receiver can
+   supply structural absence. Such a missing place cannot overlap a write
+   to another place. A dormant argument or an unavailable permission
+   alone cannot justify this reduction. An independent write to a missing
+   place is invalid.
+
+[Lookup](../tests/feature_tests/_support/virtual_roles/lookup.rg) has
+two potentially aliased references and a factored optional result.
+403 calls it through one wrapper with and without captures. 404X–406X
+exercise wrong provenance, expired observations and suspended grants.
+[Submission](../tests/feature_tests/concurrency/511_virtual_executor_capture_frame/main.rg)
+uses a common caller for acceptance and refusal. Rejection still consumes
+the offer and returns authority. Acceptance still requires completion.
+
 ### Remaining abstraction boundary
 
-The current proof aligns safety ports structurally, including receiver
-projections. This requires a matching capture even on a provider that
-always refuses. The heap example in 396 has both a source and a release
-capability. It cannot satisfy a role containing only the latter by position.
-A more general mapping needs a checked correspondence from public roles
-to actual captures, with absence guarded by an outcome. Preserve aliases,
-traversal evidence and the original generation at construction. Do not
-silently bind missing roles, discard extra accesses or use the provider's
-body to specialize a caller. The first acceptance checks are refusal with
-no release capture, followed by two physical sources and an expired release
-anchor. Open populations, projected named domains and general execution
-protocols still need separate proofs.
+The heap example in 396 uses both a source and a release capability.
+Its extra source access cannot be justified by projecting a release
+role. Establish a public correspondence for independent captures and
+their access bounds before allowing partial omission or reordering.
+Preserve aliases, traversal evidence and observed generations. Keep
+397X and 398X for expired storage and release. Open populations, projected
+named domains and general execution protocols still need separate proofs.
 
 ## Distinct properties
 

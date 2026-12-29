@@ -130,9 +130,10 @@ For an erased receiver, first read the handle slot, then validate the
 saved observation and apply the same bound as at a resolved call.
 The pointer to the handle is readonly even for a concurrent receiver.
 Only the receiver can change layout. Its permission must match. The
-current erased path can check candidates again at dispatch. The
-[target proof](virtual_execution_safety.md#erasure-at-an-execution-boundary)
-requires conformance on all construction paths before those scans can go.
+[erasure proof](virtual_execution_safety.md#erasure-at-an-execution-boundary)
+checks each implementation at construction. Dispatch composes the public
+relation. An optional [capture frame](virtual_execution_safety.md#a-receiver-with-no-captures)
+uses a structural guard that can remain symbolic across calls.
 An erased method cannot keep a hidden backing or generation obligation
 that the caller never checks.
 

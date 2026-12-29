@@ -27,11 +27,53 @@ not multiply the caller's alternatives by the number of providers.
 The model is semantized like an ordinary function and composed using its
 published summary. No runtime model object or dispatch is required.
 
-The next abstraction is a verified mapping of capture roles under result
-guards. Recover the refusal-only and two-source cases through the same
-mapping. Keep unauthorized access, stale observations and wrong result
-origins as independent negative controls. Do not equate compatible private
-layouts with a general proof for arbitrary hidden captures.
+### Capture-free outcomes
+
+A [structural capture frame](virtual_execution_safety.md#a-receiver-with-no-captures)
+admits two shapes through the same declared transformer. A plain receiver
+can use exactly the capture-independent outcomes it proves at erasure.
+The guard observes a storage identity. It never tests whether a grant is
+currently available or a saved generation still agrees. The checker
+projects the frame in semantic analysis. Parsing, dispatch ABI, execution
+metadata and code generation stay unchanged.
+
+* Try projection before splitting a factored result. A single private
+  discriminant with R rows can require R applications of the graph's
+  existing draw substitution. For an arm of size G this can cost O(R G)
+  work for substitution and dependency scans, plus ordinary reduction,
+  indexing and comparisons. One temporary specialization is live at a
+  time, in addition to retained outcomes. Distinct outcomes can cost
+  O(R G) retained space. No other draws are expanded by this rule.
+* The verifier compares complete arms and can miss valid refinements.
+  A projected provider must prove consumption of the same obligations,
+  including effects before termination. An extra model test that a
+  token is available stays at dispatch. Never drop a transfer or a
+  completion to establish inclusion.
+* For now the public paths must match or the provider must have no
+  captures. A public release capability alone cannot authorize an
+  unrelated source access. Require explicit roles for those independent
+  accesses before attempting 396–398X. Avoid recovering an origin by
+  searching implementations or trying permutations of fields.
+
+### Evidence at `53f97b510`
+
+* The focused Debug run passed all 21 program fixtures with no leaks.
+  The two added graph tests passed. LLVM inspection of 403, 511 and
+  `array_view_two_allocators` showed runtime dispatch without emission of
+  the specification functions.
+* The focused internal run passed 207 of 213 tests. The same six
+  assertions as at `ca564ef07` remain blocked. See the categories below.
+* The serial [integration matrix](safety_repros/README.md) with
+  `--run-positives` executed 37 programs and rejected 54 at the intended
+  use. Compared with `38ecebdd3`, three existing programs resumed execution.
+  `array_view_two_allocators` uses a saved observation after failed growth.
+  `475_execution_delivery_refused` and `05_failed_submit` exercise refusal.
+  The five added controls account for two executions and three rejections.
+* 18 positives and 12 negatives still stop early. No negative was accepted.
+  Of the 30 blockers, 24 stop at `Virtual#(Deallocator)` in
+  `Memory.map_pages`. The others are the two-source mapping in 396–398X,
+  `decision_outcome`, `array_owner_custody` and `41_recursive_virtual_summaries`.
+  The full suite was not run.
 
 ### Evidence at `ca564ef07`
 
