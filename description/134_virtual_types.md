@@ -235,6 +235,13 @@ permission. The receiver's pointee describes the safety roles. Captured
 references correspond by structural path and leaf type. Unrelated scalar
 layouts can differ.
 
+Two handles of the same contract in a record have separate receiver
+paths. Their captures may still alias. Passing the record to a helper or
+its destructor preserves the distinction. The operation must have access
+to the particular receiver and any captures it uses at the time of the
+call. Destroying the record does not destroy borrowed receivers, refresh
+their observations or complete a pending loan.
+
 A plain receiver with no captures can implement a subset of outcomes that
 need none of those references. For example, a lookup that can return a
 borrowed item or an empty result can have an implementation that always

@@ -5843,10 +5843,10 @@ pub const EffectSummary = struct {
                     // The last step projects either the observation slot
                     // or its referent. Both require the same shape proof.
                     const load = selection.nextLoad();
-                    if (selection.receiver_capture) {
+                    if (selection.receiver_capture) |graph| {
                         const member = load orelse selection.member;
                         if (member != null and (load == null or selection.member == null) and
-                            member.?.plainReceiver((call.frame orelse return error.InvalidInterface).graph, concrete.position()))
+                            member.?.plainReceiver(graph, concrete.position()))
                         {
                             slot.* = absent_role;
                             source.* = null;
@@ -5895,7 +5895,7 @@ pub const EffectSummary = struct {
                         !callee.reflectsWrites(ordinal) and !callee.acceptsSelectedExit(ordinal, callee.outputs.items[ordinal], callee.nodes.items))
                         return builder.distinguish(term.draw);
                     if (term == .absent_observation) {
-                        if (selection.receiver_capture) return error.UnsupportedProjection;
+                        if (selection.receiver_capture != null) return error.UnsupportedProjection;
                         slot.* = absent_input;
                         source.* = null;
                     } else {
@@ -7243,7 +7243,7 @@ pub const EffectSummary = struct {
     // Only positive, direct demands on the entry state commute. A guard,
     // a receipt event or any computed operand ends this prefix.
     fn entryDemand(self: *const EffectSummary, check: Check) ?struct { u32, ?u32 } {
-        if (check.use != .predicate or check.origin == null or !check.expected) return null;
+        if ((check.use != .predicate and check.use != .authorization) or check.origin == null or !check.expected) return null;
         const operand = self.nodes.items[@intFromEnum(check.operand)];
         if (operand != .input) return null;
         const kind = self.ports[operand.input].kind;
@@ -7377,9 +7377,7 @@ pub const EffectSummary = struct {
             var entry = true;
             for (effect.checks.items) |check| {
                 if (entry) {
-                    var direct = check;
-                    if (direct.use == .authorization) direct.use = .predicate;
-                    if (effect.entryDemand(direct)) |demand| {
+                    if (effect.entryDemand(check)) |demand| {
                         if (role.contains(demand[0]) and (demand[1] == null or role.contains(demand[1].?))) continue;
                     } else entry = false;
                 }
@@ -7443,6 +7441,9 @@ pub const EffectSummary = struct {
             if (demand[1] == null and self.ports[demand[0]].kind == .authority and
                 std.mem.indexOfScalar(u32, granted_writes, demand[0]) != null) continue;
             for (available) |given| {
+                // Authorization can survive a lifetime-only loan. It
+                // cannot certify an actual memory access through it.
+                if (given.use == .authorization and check.use != .authorization) continue;
                 if (std.meta.eql(demand, other.entryDemand(given).?)) break;
             } else return false;
         }
@@ -16175,6 +16176,9 @@ test "compositional access bounds never confuse entitlement with the actual writ
     var both = try authorization.then(a, &write);
     defer both.deinit(a);
     try std.testing.expect(!both.requiresOnlyAccess(retained));
+    try std.testing.expect(try authorization.refinesContract(a, &write, &.{}));
+    try std.testing.expect(!try write.refinesContract(a, &authorization, &.{}));
+    try std.testing.expect(!try both.refinesContract(a, &authorization, &.{}));
 }
 
 test "compositional access bounds cannot erase a capture validation with its owner" {

@@ -3,7 +3,23 @@
 const std = @import("std");
 const Property = @import("effect_instruction.zig").Property;
 const Projection = @import("place.zig").Projection;
-const GlobalBindingId = @import("../global/graph.zig").GlobalBindingId;
+const Graph = @import("../global/graph.zig");
+const GlobalBindingId = Graph.GlobalBindingId;
+const shape = @import("value_shape.zig");
+
+/// Only a declared role can open an erased receiver. The leaf type
+/// is shared by conformance, call binding and capture-free projection.
+pub fn declaredType(graph: *const Graph.GlobalSemanticGraph, port: ValuePort(GlobalBindingId)) !Graph.GlobalTypeId {
+    var ty = graph.binding(port.binding).ty;
+    var role = port.receiver_role;
+    for (port.projections) |step| {
+        if (step == .dereference and shape.describe(graph, ty) == .virtual) {
+            ty = role orelse return error.UnsupportedVirtual;
+            role = null;
+        } else ty = shape.projectedType(graph, ty, step) orelse return error.UnsupportedProjection;
+    }
+    return ty;
+}
 
 pub fn sameProjectionPath(left: []const Projection, right: []const Projection) bool {
     if (left.len != right.len) return false;
@@ -28,7 +44,7 @@ pub fn ValuePort(comptime Key: type) type {
         projections: []const Projection = &.{},
         stored_observation: bool = false,
         // A projection through an erased receiver uses the declaration's role.
-        receiver_role: ?@import("../global/graph.zig").GlobalTypeId = null,
+        receiver_role: ?Graph.GlobalTypeId = null,
 
         // A structural view borrows the existing layout. A named place
         // and an evaluated expression differ only in their local key.
@@ -41,6 +57,14 @@ pub fn ValuePort(comptime Key: type) type {
             pub fn member(self: View, port: Leaf) ?[]const Projection {
                 if (port.binding != self.key) return null;
                 return port.relativeTo(self.prefix);
+            }
+
+            /// A stored observation is part of the carrier. Following
+            /// it reaches borrowed state outside this move or destruction.
+            pub fn contained(self: View, port: Leaf) ?[]const Projection {
+                const suffix = self.member(port) orelse return null;
+                for (suffix) |step| if (step == .dereference) return null;
+                return suffix;
             }
 
             // Project without allocating a second copy of the path.
@@ -174,8 +198,7 @@ pub const Member = struct {
 
     /// Only a statically capture-free receiver can supply an absent
     /// role. An unknown layout or missing observation is not a proof.
-    pub fn plainReceiver(self: Member, graph: *const @import("../global/graph.zig").GlobalSemanticGraph, location: Property) bool {
-        const shape = @import("value_shape.zig");
+    pub fn plainReceiver(self: Member, graph: *const Graph.GlobalSemanticGraph, location: Property) bool {
         if (self.path.len == 0 or self.next != null or location.kind != .generation) return false;
         if (Property.isLexicalRegion(location.region)) {
             const key = Property.lexicalOrdinal(location.region);
@@ -187,8 +210,7 @@ pub const Member = struct {
         }
         for (self.inputs) |port| {
             if (!std.meta.eql(port.property, location)) continue;
-            var ty = graph.binding(port.binding).ty;
-            for (port.projections) |projection| ty = shape.projectedType(graph, ty, projection) orelse return false;
+            const ty = declaredType(graph, port) catch return false;
             const target = shape.projectedType(graph, ty, .dereference) orelse return false;
             return shape.isPlainValue(graph, target);
         }
@@ -239,7 +261,7 @@ pub const Member = struct {
 pub const Selection = struct {
     origin: Property,
     /// Only a projected Virtual capture can bind to an omitted frame.
-    receiver_capture: bool = false,
+    receiver_capture: ?*const Graph.GlobalSemanticGraph = null,
     /// Read a stored observation before selecting a property of its referent.
     through: ?*const Member = null,
     member: ?*const Member = null,

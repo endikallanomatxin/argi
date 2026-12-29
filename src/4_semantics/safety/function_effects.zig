@@ -440,7 +440,7 @@ pub const FunctionEffects = struct {
                 source_found = true;
                 if (event == .enter_worker) continue;
             }
-            const shape = value_shape.describe(graph, try Publisher.portType(graph, port));
+            const shape = value_shape.describe(graph, try layout_ports.declaredType(graph, port));
             if (shape != .reference) return error.InvalidInterface;
             try grants.append(scratch, .{
                 .region = port.property.region,
@@ -723,7 +723,7 @@ pub const FunctionEffects = struct {
                     }
                 }
                 const ty = graph.binding(input[0]).ty;
-                try appendValuePorts(graph, allocator, paths.allocator(), input[0], if (start) ty else value_shape.describe(graph, ty).reference.child, &next_region, &ports, &boundary, if (start) .input else .{ .through = 1 });
+                try appendValuePorts(graph, allocator, paths.allocator(), input[0], if (start) ty else value_shape.describe(graph, ty).reference.child, &next_region, &ports, &boundary, if (start) .input else .{ .through = &.{.dereference} });
                 const leaf = findValuePort(boundary.items, input[0], if (start) &.{} else &.{.dereference}, .execution_receipt) orelse return error.InvalidInterface;
                 var outputs: std.ArrayList(Port) = .empty;
                 defer outputs.deinit(allocator);
@@ -820,7 +820,7 @@ pub const FunctionEffects = struct {
             var body_nodes = try @import("../global/reachability.zig").localBodyNodes(allocator, graph, body);
             defer body_nodes.deinit();
             var traversed: Traversals = .empty;
-            defer traversed.deinit(allocator);
+            const traversal_arena = edge_arena.allocator();
             var ingress: ?Graph.GlobalBindingId = null;
             var output_type: ?Graph.GlobalTypeId = null;
             var field_nodes = body_nodes.keyIterator();
@@ -834,7 +834,7 @@ pub const FunctionEffects = struct {
                 }
                 if (node.content == .pointer_assignment) {
                     const pointer = graph.node(node.content.pointer_assignment.pointer).content;
-                    if (pointer == .binding_use) try traversed.put(allocator, .{ .binding = pointer.binding_use }, {});
+                    if (pointer == .binding_use) try traversed.put(traversal_arena, .{ .root = pointer.binding_use }, null);
                 }
                 if (signature.flags.is_c_abi and node.content == .binding_declaration) {
                     const binding = node.content.binding_declaration;
@@ -857,27 +857,22 @@ pub const FunctionEffects = struct {
                         output_type = ty;
                     }
                     if (call.callee_value == null)
-                        try self.demandForwardedPointees(graph, allocator, call.input, call.callee, &traversed);
+                        try self.demandForwardedPointees(graph, traversal_arena, call.input, call.callee, &traversed);
                 }
                 if (node.content == .address_of) {
                     const target = graph.node(node.content.address_of).content;
-                    if (target == .binding_use) try traversed.put(allocator, .{ .binding = target.binding_use }, {});
+                    if (target == .binding_use) try traversed.put(traversal_arena, .{ .root = target.binding_use }, null);
                 }
                 if (node.content == .virtual_call) {
                     const call = graph.virtual_calls.items[@intFromEnum(node.content.virtual_call)];
-                    try self.demandForwardedPointees(graph, allocator, call.input, null, &traversed);
-                    const handle = graph.node(call.handle).content;
-                    const source = if (handle == .address_of) graph.node(handle.address_of).content else handle;
-                    if (source == .binding_use) try traversed.put(allocator, .{
-                        .binding = source.binding_use,
-                        .receiver = if (try self.discoverTarget(site.*)) |model| blk: {
-                            const fields = graph.function(model).input;
-                            if (call.self_input_index >= fields.len) return error.VirtualModelNotProven;
-                            const role = graph.semanticType(graph.fields.items[fields.start + call.self_input_index].ty);
-                            if (role != .pointer or role.pointer.mutability != call.self_permission) return error.VirtualModelNotProven;
-                            break :blk role.pointer.child;
-                        } else null,
-                    }, {});
+                    try self.demandForwardedPointees(graph, traversal_arena, call.input, null, &traversed);
+                    if (try self.discoverTarget(site.*)) |model| {
+                        const fields = graph.function(model).input;
+                        if (call.self_input_index >= fields.len) return error.VirtualModelNotProven;
+                        const role = graph.semanticType(graph.fields.items[fields.start + call.self_input_index].ty);
+                        if (role != .pointer or role.pointer.mutability != call.self_permission) return error.VirtualModelNotProven;
+                        try requestReceiver(graph, traversal_arena, &traversed, call.handle, &.{.dereference}, role.pointer.child);
+                    }
                 }
                 if (node.content != .struct_field_access and node.content != .dereference) continue;
                 const leaf = value_shape.Value.fromType(graph, node.ty orelse continue);
@@ -885,7 +880,7 @@ pub const FunctionEffects = struct {
                 const receiver = graph.node(try peelFields(graph, site.*, null)).content;
                 if (receiver != .dereference) continue;
                 const pointer = graph.node(receiver.dereference.pointer).content;
-                if (pointer == .binding_use) try traversed.put(allocator, .{ .binding = pointer.binding_use }, {});
+                if (pointer == .binding_use) try traversed.put(traversal_arena, .{ .root = pointer.binding_use }, null);
             }
 
             // A local copy can expose its source's dependencies. Close
@@ -895,12 +890,16 @@ pub const FunctionEffects = struct {
             var traversal_index: usize = 0;
             while (traversal_index < traversed.count()) : (traversal_index += 1) {
                 const demand = traversed.keys()[traversal_index];
-                const binding = demand.binding;
+                const binding = demand.root;
                 const initializer = graph.binding(binding).initialization orelse continue;
                 if (!body_nodes.contains(initializer) or std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null) continue;
+                if (traversed.values()[traversal_index]) |role| {
+                    try requestReceiver(graph, traversal_arena, &traversed, initializer, demand.projections[0 .. demand.projections.len - 1], role);
+                    continue;
+                }
                 const value = graph.node(initializer).content;
                 const source = if (value == .move_value) graph.node(value.move_value).content else value;
-                if (source == .binding_use) try traversed.put(allocator, .{ .binding = source.binding_use, .receiver = demand.receiver }, {});
+                if (source == .binding_use) try traversed.put(traversal_arena, .{ .root = source.binding_use }, null);
             }
 
             // The typed buffer is an extra symbolic parameter. The native
@@ -937,27 +936,20 @@ pub const FunctionEffects = struct {
                 const input_transport = value_shape.transport(graph, ty);
                 const owner = input_transport.movesOwner();
                 const shape = value_shape.describe(graph, ty);
-                var role: ?Graph.GlobalTypeId = null;
-                if (shape == .virtual or (shape == .reference and value_shape.describe(graph, shape.reference.child) == .virtual)) {
-                    for (traversed.keys()) |demand| {
-                        if (demand.binding != binding) continue;
-                        const receiver = demand.receiver orelse continue;
-                        if (role != null and role.? != receiver) return error.UnsupportedVirtual;
-                        role = receiver;
-                    }
+                for (traversed.keys(), traversed.values()) |place, role| {
+                    if (place.root != binding) continue;
+                    const receiver = role orelse continue;
+                    if (value_shape.describe(graph, receiver) != .record) continue;
+                    const first = boundary.items.len;
+                    try appendValuePorts(graph, allocator, paths.allocator(), binding, receiver, &next_region, &ports, &boundary, .{ .through = place.projections });
+                    for (boundary.items[first..]) |*port| port.receiver_role = receiver;
                 }
-                if ((role != null or traversed.contains(.{ .binding = binding })) and (shape == .reference or shape == .virtual)) {
+                if (traversed.contains(.{ .root = binding }) and (shape == .reference or shape == .virtual)) {
                     const target = if (shape == .reference) shape.reference.child else ty;
                     const child = value_shape.describe(graph, target);
-                    const depth: usize = @intFromBool(shape == .reference);
-                    if (role) |receiver| {
-                        const first = boundary.items.len;
-                        if (value_shape.describe(graph, receiver) == .record)
-                            try appendValuePorts(graph, allocator, paths.allocator(), binding, receiver, &next_region, &ports, &boundary, .{ .through = depth + 1 });
-                        for (boundary.items[first..]) |*port| port.receiver_role = receiver;
-                    }
+                    const prefix: []const Projection = if (shape == .reference) &.{.dereference} else &.{};
                     if (child == .record or child == .virtual)
-                        try appendValuePorts(graph, allocator, paths.allocator(), binding, target, &next_region, &ports, &boundary, .{ .through = depth });
+                        try appendValuePorts(graph, allocator, paths.allocator(), binding, target, &next_region, &ports, &boundary, .{ .through = prefix });
                     if (shape == .virtual) continue;
                 }
                 if (!owner and shape == .choice and input_transport.observations) {
@@ -1960,13 +1952,8 @@ pub const FunctionEffects = struct {
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal, borrow);
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
-                                    slot.* = try bindReference(graph, allocator, ports.items, callee, port_index, reference, &selected_origins);
-                                    if (selected_origins.items.len != 0) {
-                                        if (selected_origins.items[port_index]) |*selection| {
-                                            selection.receiver_capture = formal.receiver_role != null or
-                                                (saved_receiver != null and guarded.effects.items.len != 0 and formal.projections.len != 0);
-                                        }
-                                    }
+                                    const capture = saved_receiver != null and guarded.effects.items.len != 0 and formal.projections.len != 0;
+                                    slot.* = try bindReference(graph, allocator, ports.items, callee, port_index, reference, capture, &selected_origins);
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -2278,10 +2265,10 @@ pub const FunctionEffects = struct {
                                         slot.* = try propertyCoordinate(ports.items, leaf);
                                         continue;
                                     }
-                                    const reference = storedReference(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
+                                    const reference = try storedPath(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
-                                    slot.* = try bindReference(graph, arena, ports.items, callee, ordinal, reference, &origins);
+                                    slot.* = try bindReference(graph, arena, ports.items, callee, ordinal, reference, false, &origins);
                                 }
                                 if (!direct) try retirement.appendSlice(arena, &.{
                                     booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
@@ -3362,9 +3349,11 @@ pub const FunctionEffects = struct {
             for (boundary.items, framed) |port, *slot| {
                 slot.* = .publish;
                 if (port.projections.len == 0) continue;
-                // A referent's temporary access snapshot is private. A
-                // stored reference publishes both its origin and snapshot.
-                if (port.property.kind == .generation_snapshot and !port.stored_observation) {
+                // A temporary view has no slot to update. Virtual model
+                // conformance also requires preserving the captured slot.
+                // Keep its entry snapshot for checks, never write back a
+                // generation simplified under a successful dispatch guard.
+                if (port.property.kind == .generation_snapshot and (!port.stored_observation or port.receiver_role != null)) {
                     slot.* = .private_snapshot;
                 } else if (signature.flags.is_deinit and port.projections[0] == .dereference and !port.stored_observation) {
                     // Destroying the receiver may empty its children or
@@ -3817,15 +3806,15 @@ pub const FunctionEffects = struct {
 
         // A contents boundary transports a borrowed value without
         // traversing the references stored inside it.
-        const ReferenceBoundary = union(enum) { input, through: usize, contents, lend, result, detached, local };
+        const ReferenceBoundary = union(enum) { input, through: []const Projection, contents, lend, result, detached, local };
 
         // A subtree loses its contents and field versions together.
         // References stored inside it do not own their referents.
         fn retireSubtree(allocator: std.mem.Allocator, inputs: []const Port, values: []const Port, binding: Graph.GlobalBindingId, prefix: []const Projection, operations: *std.ArrayList(effect_instruction.Instruction), disposal: DiagnosticId) !void {
             for ([_][]const Port{ inputs, values }) |layout| {
+                const subtree = Port.view(layout, binding, prefix);
                 for (layout) |port| {
-                    if (port.binding != binding or port.projections.len < prefix.len or
-                        !sameProjectionPath(prefix, port.projections[0..prefix.len])) continue;
+                    _ = subtree.contained(port) orelse continue;
                     // Destruction of the carrier is not synchronization.
                     // Check the actual leaf after the destructor has returned,
                     // under precisely the same guards as its retirement.
@@ -3985,7 +3974,7 @@ pub const FunctionEffects = struct {
                 });
             }
             for (source.layout) |port| {
-                const suffix = source.member(port) orelse continue;
+                const suffix = source.contained(port) orelse continue;
                 const property = port.property;
                 const kind = property.kind;
                 // The selected variant tag guards this transfer. It is not
@@ -4278,16 +4267,12 @@ pub const FunctionEffects = struct {
                 }
 
                 fn projectWithSuffix(self: @This(), path: []const Projection, suffix: []const Projection) ![]const Projection {
-                    const depth: usize = switch (self.side) {
-                        .input, .result, .detached, .local => 0,
-                        .contents, .lend => 1,
-                        .through => |count| count,
+                    const prefix: []const Projection = switch (self.side) {
+                        .input, .result, .detached, .local => &.{},
+                        .contents, .lend => &.{.dereference},
+                        .through => |steps| steps,
                     };
-                    const projections = try self.paths.alloc(Projection, path.len + depth + suffix.len);
-                    @memset(projections[0..depth], .dereference);
-                    @memcpy(projections[depth..][0..path.len], path);
-                    @memcpy(projections[depth + path.len ..], suffix);
-                    return projections;
+                    return std.mem.concat(self.paths, Projection, &.{ prefix, path, suffix });
                 }
 
                 pub fn visit(self: *@This(), leaf_ty: Graph.GlobalTypeId, shape: value_shape.Shape, path: []const Projection) !bool {
@@ -5123,6 +5108,15 @@ pub const FunctionEffects = struct {
             return reference;
         }
 
+        fn storedPath(boundary: []const Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId, path: []const Projection) !?ReferenceOperand {
+            if (storedReference(boundary, snapshots, binding, path)) |reference| return reference;
+            for (path, 0..) |step, index| if (step == .dereference) {
+                const root = storedReference(boundary, snapshots, binding, path[0..index]) orelse return error.UnsupportedProjection;
+                return try throughMember(snapshots, boundary, root, path[index + 1 ..]);
+            };
+            return null;
+        }
+
         fn storedReference(boundary: []const Port, snapshots: *const Snapshots, binding: Graph.GlobalBindingId, path: []const Projection) ?ReferenceOperand {
             const port = findValuePort(boundary, binding, path, .reference_origin) orelse
                 findValuePort(boundary, binding, path, .generation) orelse
@@ -5289,12 +5283,7 @@ pub const FunctionEffects = struct {
                             try requireOwner(allocator, graph, boundary, snapshots.aggregate_ports, binding, region, reverse.items, expression, .read, read.sites, read.operations);
                         },
                     };
-                    if (storedReference(boundary, snapshots, binding, reverse.items)) |reference| return reference;
-                    for (reverse.items, 0..) |step, index| if (step == .dereference) {
-                        const root = storedReference(boundary, snapshots, binding, reverse.items[0..index]) orelse return error.UnsupportedProjection;
-                        return try throughMember(snapshots, boundary, root, reverse.items[index + 1 ..]);
-                    };
-                    return error.UnsupportedBody;
+                    return try storedPath(boundary, snapshots, binding, reverse.items) orelse error.UnsupportedBody;
                 },
                 else => return error.UnsupportedBody,
             };
@@ -6708,7 +6697,7 @@ pub const FunctionEffects = struct {
                 if (first == null) first = @intCast(i) else if (end != i) return null;
                 if (i == first.? or !sameProjectionPath(inputs[i - 1].projections, port.projections)) {
                     for (port.projections[1..]) |step| if (step != .field) return null;
-                    if (value_shape.describe(graph, portType(graph, port) catch return null) != .reference) return null;
+                    if (value_shape.describe(graph, layout_ports.declaredType(graph, port) catch return null) != .reference) return null;
                 }
                 end = @intCast(i + 1);
                 switch (port.property.kind) {
@@ -6752,7 +6741,7 @@ pub const FunctionEffects = struct {
                     }
                 }
                 if (index == receiver and left.projections.len != 0 and
-                    !@import("../global/types.zig").equal(graph, try portType(graph, left), try portType(graph, right))) return error.UnsupportedVirtualRole;
+                    !@import("../global/types.zig").equal(graph, try layout_ports.declaredType(graph, left), try layout_ports.declaredType(graph, right))) return error.UnsupportedVirtualRole;
             }
             for (actual.outputs, spec.outputs[0..actual.outputs.len]) |left, right| {
                 const index = std.mem.indexOfScalar(Graph.GlobalBindingId, actual.results, left.binding) orelse return error.VirtualModelNotProven;
@@ -6998,10 +6987,29 @@ pub const FunctionEffects = struct {
         // A handle exposes an observation. Only a further dereference
         // exposes its receiver's private layout. Propagate both demands
         // independently through local copies and ordinary call boundaries.
-        const Traversals = std.AutoArrayHashMapUnmanaged(struct {
-            binding: Graph.GlobalBindingId,
-            receiver: ?Graph.GlobalTypeId = null,
-        }, void);
+        const Traversal = @import("place.zig").PlaceFor(Graph.GlobalBindingId);
+        const Traversals = std.array_hash_map.Custom(Traversal, ?Graph.GlobalTypeId, struct {
+            pub fn hash(_: @This(), key: Traversal) u32 {
+                var h = std.hash.Wyhash.init(0);
+                std.hash.autoHashStrat(&h, key, .Deep);
+                return @truncate(h.final());
+            }
+            pub fn eql(_: @This(), a: Traversal, b: Traversal, _: usize) bool {
+                return a.eql(b);
+            }
+        }, true);
+
+        // Key the public layout by the complete path to the receiver,
+        // never by the containing argument or a concrete implementation.
+        fn requestReceiver(graph: *const Graph.GlobalSemanticGraph, arena: std.mem.Allocator, traversed: *Traversals, operand: Site, suffix: []const Projection, receiver: Graph.GlobalTypeId) !void {
+            var path: std.ArrayList(Projection) = .empty;
+            const binding = try structuralPlace(graph, arena, operand, suffix, &path) orelse return;
+            try traversed.put(arena, .{ .root = binding }, null);
+            try path.append(arena, .dereference);
+            const item = try traversed.getOrPut(arena, .{ .root = binding, .projections = path.items });
+            if (item.found_existing and item.value_ptr.* != receiver) return error.UnsupportedVirtual;
+            item.value_ptr.* = receiver;
+        }
 
         fn demandForwardedPointees(self: *Publisher, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, input: Site, target: ?Graph.GlobalFunctionId, traversed: *Traversals) !void {
             if (target) |id| {
@@ -7015,29 +7023,30 @@ pub const FunctionEffects = struct {
             for (arguments, 0..) |argument, ordinal| {
                 const node = graph.node(argument.value);
                 const source = if (node.content == .address_of) graph.node(node.content.address_of).content else node.content;
-                if (source != .binding_use) continue;
                 const shape = value_shape.describe(graph, node.ty orelse continue);
                 const indirect = shape == .reference;
-                if (indirect and node.content == .binding_use and
-                    (value_shape.containsObservation(graph, shape.reference.child) or value_shape.containsCustody(graph, shape.reference.child)))
-                    try traversed.put(allocator, .{ .binding = source.binding_use }, {});
                 const value = if (indirect) value_shape.describe(graph, shape.reference.child) else shape;
-                if (value != .virtual) continue;
-                const id = target orelse {
-                    try traversed.put(allocator, .{ .binding = source.binding_use }, {});
-                    continue;
-                };
+                if (source == .binding_use and ((value == .virtual and target == null) or (indirect and node.content == .binding_use and
+                    (value_shape.containsObservation(graph, shape.reference.child) or value_shape.containsCustody(graph, shape.reference.child)))))
+                    try traversed.put(allocator, .{ .root = source.binding_use }, null);
+                const id = target orelse continue;
+                if (value != .virtual and value != .record) continue;
+                if (value == .record and !value_shape.containsObservation(graph, if (indirect) shape.reference.child else node.ty.?)) continue;
                 const callee = try self.discoverFlow(id) orelse continue;
                 const bindings = graph.function(id).input_bindings;
                 if (ordinal >= bindings.len) return error.InvalidInterface;
                 const formal = graph.binding_refs.items[bindings.start + ordinal];
-                const depth: usize = @intFromBool(indirect);
                 for (callee.inputs) |port| {
                     if (port.binding != formal) continue;
-                    const receiver = port.projections.len > depth and port.projections[depth] == .dereference;
-                    if (!receiver and port.property.kind != .generation) continue;
-                    try traversed.put(allocator, .{ .binding = source.binding_use, .receiver = if (receiver) port.receiver_role orelse return error.UnsupportedVirtual else null }, {});
-                    if (receiver) break;
+                    const role = port.receiver_role orelse {
+                        if (source == .binding_use and value == .virtual and port.property.kind == .generation)
+                            try traversed.put(allocator, .{ .root = source.binding_use }, null);
+                        continue;
+                    };
+                    var depth = port.projections.len;
+                    while (depth > 0 and port.projections[depth - 1] != .dereference) depth -= 1;
+                    if (depth == 0) return error.InvalidInterface;
+                    try requestReceiver(graph, allocator, traversed, argument.value, port.projections[0 .. depth - 1], role);
                 }
             }
         }
@@ -7179,19 +7188,7 @@ pub const FunctionEffects = struct {
         }
 
         fn isAddressPort(graph: *const Graph.GlobalSemanticGraph, port: Port) !bool {
-            return value_shape.Value.fromType(graph, try portType(graph, port)).carries_address;
-        }
-
-        fn portType(graph: *const Graph.GlobalSemanticGraph, port: Port) !Graph.GlobalTypeId {
-            var ty = graph.binding(port.binding).ty;
-            for (port.projections) |step| {
-                if (step == .dereference and value_shape.describe(graph, ty) == .virtual) {
-                    ty = port.receiver_role orelse return error.UnsupportedVirtual;
-                    continue;
-                }
-                ty = value_shape.projectedType(graph, ty, step) orelse return error.UnsupportedProjection;
-            }
-            return ty;
+            return value_shape.Value.fromType(graph, try layout_ports.declaredType(graph, port)).carries_address;
         }
 
         fn bindSelected(allocator: std.mem.Allocator, origins: *std.ArrayList(?layout_ports.Selection), count: usize, port: usize, selected: layout_ports.Selection) !u32 {
@@ -7203,11 +7200,11 @@ pub const FunctionEffects = struct {
             return EffectSummary.discarded_result;
         }
 
-        fn bindReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, ports: []const Property, callee: *const FunctionEffects, ordinal: usize, reference: ReferenceOperand, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
+        fn bindReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, ports: []const Property, callee: *const FunctionEffects, ordinal: usize, reference: ReferenceOperand, capture: bool, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
             const inputs = callee.inputs;
             const formal = inputs[ordinal].property;
             if (formal.kind == .authority) {
-                const shape = value_shape.describe(graph, try portType(graph, inputs[ordinal]));
+                const shape = value_shape.describe(graph, try layout_ports.declaredType(graph, inputs[ordinal]));
                 if (shape == .reference and shape.reference.mutability == .read_only) {
                     // A read loan can restrict write access held through
                     // other views. This confers no right to write here.
@@ -7219,7 +7216,11 @@ pub const FunctionEffects = struct {
                     }
                 }
             }
-            return bindObservation(allocator, ports, inputs, 0, inputs.len, ordinal, reference, origins);
+            const slot = try bindObservation(allocator, ports, inputs, 0, inputs.len, ordinal, reference, origins);
+            if ((capture or inputs[ordinal].receiver_role != null) and origins.items.len != 0) {
+                if (origins.items[ordinal]) |*selection| selection.receiver_capture = graph;
+            }
+            return slot;
         }
 
         fn bindObservation(allocator: std.mem.Allocator, ports: []const Property, inputs: anytype, base: usize, count: usize, ordinal: usize, reference: ReferenceOperand, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
