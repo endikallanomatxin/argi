@@ -105,9 +105,9 @@ pub const Checker = struct {
             const function = self.graph.function(id);
             if (uses.addresses == 0 or uses.handoffs > uses.addresses) return error.InvalidInterface;
             if (uses.handoffs != uses.addresses or function.flags.is_c_export or function.foreign_symbol != null)
-                try self.checkEntries(&.{id}, .isolated, &unit);
+                try self.checkEntries(&.{id}, .isolated);
         }
-        try self.checkEntries(roots, execution, &unit);
+        try self.checkEntries(roots, execution);
     }
 
     fn infer(self: *Checker, id: Graph.GlobalFunctionId) !*const FunctionEffects {
@@ -178,6 +178,11 @@ pub const Checker = struct {
                 try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove carries_execution moves the input receipts to the declared result", .{});
                 return error.Reported;
             }
+            if (err == error.VirtualModelNotProven) {
+                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
+                try self.diagnostics.add(location, .semantic, "Virtual implementation does not refine the declared effects_like model", .{});
+                return error.Reported;
+            }
             if (err == error.VirtualTransferNotProven) {
                 const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
                 try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove transfers(output, input) preserves the input owner and its dependencies", .{});
@@ -206,6 +211,8 @@ pub const Checker = struct {
                 error.UnsupportedCleanup => "the reachable cleanup effects",
                 error.UnsupportedReplacement => "this replacement destination or cleanup plan",
                 error.UnsupportedVirtual => "this Virtual dispatch or contract",
+                error.UnsupportedVirtualRequirements => "the hidden requirements of this Virtual implementation without an explicit effect model",
+                error.UnsupportedVirtualRole => "mapping this provider's captures and result ports to its effects_like interface",
                 error.UnsupportedForeign => "this foreign signature or access contract",
                 error.UnsupportedAcquisition => "transport of native storage acquisition receipts",
                 error.UnsupportedStorageEstablishment => "establishing storage through this primitive",
@@ -279,7 +286,7 @@ pub const Checker = struct {
         return std.mem.lessThan(u8, a.msg, b.msg);
     }
 
-    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry, unit: *const reachability.FunctionSet) !void {
+    fn checkEntries(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {
         for (roots) |id| {
             try self.cancellation.check();
             const function = self.graph.function(id);
@@ -330,19 +337,7 @@ pub const Checker = struct {
                 defer if (bound) |*owned| owned.deinit(self.allocator);
                 const effect = if (bound) |*owned| owned else published;
                 for (effect.checks.items) |check| {
-                    if (effect.ambientRequirement(check)) |requirement| {
-                        if (requirement == .erased_dispatch) {
-                            const call = requirement.erased_dispatch;
-                            self.publisher.checkErasedDispatch(call, unit) catch |err| switch (err) {
-                                error.UnsupportedVirtual, error.VirtualAccessNotProven => {
-                                    const dispatch = self.graph.virtual_calls.items[@intFromEnum(call)];
-                                    return self.reject(self.graph.node(dispatch.handle).source, "the hidden requirements of this Virtual implementation");
-                                },
-                                else => return err,
-                            };
-                            continue;
-                        }
-                        const permission = requirement.module_access;
+                    if (effect.ambientRequirement(check)) |permission| {
                         if (execution == .sequential) continue;
                         const global = self.graph.binding(@enumFromInt(permission.region));
                         const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, source);

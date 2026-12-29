@@ -27,6 +27,8 @@ pub fn ValuePort(comptime Key: type) type {
         property: Property,
         projections: []const Projection = &.{},
         stored_observation: bool = false,
+        // A projection through an erased receiver uses the declaration's role.
+        receiver_role: ?@import("../global/graph.zig").GlobalTypeId = null,
 
         // A structural view borrows the existing layout. A named place
         // and an evaluated expression differ only in their local key.

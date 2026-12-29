@@ -1247,17 +1247,22 @@ pub const GlobalSemanticGraph = struct {
 
     /// Publish a complete erased interface once, preserving the receiver slot.
     /// Older rows participate in rollback; new rows belong to the pool tail.
-    pub fn completeVirtualSignature(self: *GlobalSemanticGraph, allocator: std.mem.Allocator, id: GlobalVirtualRegistryId, contract: primitives.MethodSafetyContract, input_count: u32, output: GlobalTypeId) !void {
+    pub fn completeVirtualSignature(self: *GlobalSemanticGraph, allocator: std.mem.Allocator, id: GlobalVirtualRegistryId, contract: primitives.MethodSafetyContract, input_count: u32, output: GlobalTypeId, effect_inputs: BindingRange) !void {
         const raw = @intFromEnum(id);
         if (raw >= self.virtual_registries.items.len or @intFromEnum(output) >= self.types.items.len) return error.InvalidVirtualSignatureCompletion;
         const previous = self.virtual_registries.items[raw];
         if (previous.contract_input_count != null) return error.VirtualSignatureAlreadyCompleted;
-        if (previous.receiver_input_index >= input_count) return error.InvalidVirtualSignatureCompletion;
+        if (previous.receiver_input_index >= input_count or
+            (effect_inputs.len != 0 and (effect_inputs.len != input_count or previous.effect_model != null)) or
+            effect_inputs.start > self.binding_refs.items.len or effect_inputs.len > self.binding_refs.items.len - effect_inputs.start)
+            return error.InvalidVirtualSignatureCompletion;
         if (self.mutation_frontier) |frontier| if (raw < frontier.virtual_registries) {
             try self.construction.virtual_completions.append(allocator, .{ .id = id, .previous = previous });
         };
         self.virtual_registries.items[raw] = .{
             .receiver_input_index = previous.receiver_input_index,
+            .effect_model = previous.effect_model,
+            .effect_inputs = effect_inputs,
             .safety_contract = contract,
             .contract_input_count = input_count,
             .contract_output_type = output,
@@ -1880,7 +1885,7 @@ fn cloneSafetySelectors(allocator: std.mem.Allocator) !void {
     try source.functions.append(a, .{ .declaration = @enumFromInt(0), .input = .{ .start = 0, .len = 0 }, .output = .{ .start = 0, .len = 0 }, .declared_access = access });
     var transaction = source.beginTransaction(a);
     defer transaction.deinit();
-    try source.completeVirtualSignature(a, @enumFromInt(0), .{ .output_count = 1, .outcomes = outcomes, .source = location }, 1, @enumFromInt(0));
+    try source.completeVirtualSignature(a, @enumFromInt(0), .{ .output_count = 1, .outcomes = outcomes, .source = location }, 1, @enumFromInt(0), .{ .start = 0, .len = 0 });
     transaction.commit();
     var copy = try source.clone(allocator);
     defer copy.deinit(allocator);
@@ -2258,9 +2263,9 @@ test "virtual signature completions restore prior metadata and allocation owners
     const fresh = try (try graph.safetyAllocator(a)).dupe(primitives.MethodSafetyContract.Outcome, old);
     fresh[0].parent_variants = &.{7};
     const declared: primitives.MethodSafetyContract = .{ .output_count = 1, .outcomes = fresh, .source = source };
-    try graph.completeVirtualSignature(a, @enumFromInt(0), declared, 1, @enumFromInt(0));
+    try graph.completeVirtualSignature(a, @enumFromInt(0), declared, 1, @enumFromInt(0), .{ .start = 0, .len = 0 });
     try std.testing.expectEqual(@as(u32, 7), graph.virtual_registries.items[0].safety_contract.?.outcomes[0].parent_variants[0]);
-    try std.testing.expectError(error.VirtualSignatureAlreadyCompleted, graph.completeVirtualSignature(a, @enumFromInt(0), declared, 1, @enumFromInt(0)));
+    try std.testing.expectError(error.VirtualSignatureAlreadyCompleted, graph.completeVirtualSignature(a, @enumFromInt(0), declared, 1, @enumFromInt(0), .{ .start = 0, .len = 0 }));
     transaction.rollback();
     try std.testing.expectEqualDeep(saved, graph.checkpoint());
     try std.testing.expect(graph.virtual_registries.items[0].contract_input_count == null);
@@ -2280,7 +2285,7 @@ fn completeVirtualWithAllocationFailures(allocator: std.mem.Allocator) !void {
             const arena = try target.safetyAllocator(a);
             const outcomes = try arena.alloc(primitives.MethodSafetyContract.Outcome, 1);
             outcomes[0] = .{ .variant = .{ .start = 0, .len = 0 }, .source = .{ .file_index = 0, .offset = 0 } };
-            try target.completeVirtualSignature(a, @enumFromInt(0), .{ .output_count = 1, .outcomes = outcomes, .source = outcomes[0].source }, 1, @enumFromInt(0));
+            try target.completeVirtualSignature(a, @enumFromInt(0), .{ .output_count = 1, .outcomes = outcomes, .source = outcomes[0].source }, 1, @enumFromInt(0), .{ .start = 0, .len = 0 });
         }
     };
     errdefer {

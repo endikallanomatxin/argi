@@ -191,6 +191,9 @@ pub fn autoDeinit(comptime Ids: type, value: primitives.AutoDeinit(Ids), bounds:
 }
 
 pub fn virtualRegistry(comptime Ids: type, value: primitives.VirtualMethodRegistry(Ids), bounds: Bounds) !void {
+    try require(verify.optionalIdFits(value.effect_model, bounds.functions));
+    try require(verify.rangeFits(value.effect_inputs, bounds.binding_refs));
+    if (value.effect_inputs.len != 0) try require(value.effect_model == null and value.contract_input_count == value.effect_inputs.len);
     if (value.contract_input_count) |count| try require(value.receiver_input_index < count);
     try require(verify.optionalIdFits(value.contract_output_type, bounds.types));
 }

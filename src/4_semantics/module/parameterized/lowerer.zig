@@ -115,7 +115,7 @@ pub fn lowerNativeAccess(allocator: std.mem.Allocator, graph: *graph_mod.ModuleS
         .input = declaration.input,
         .output = declaration.output,
         .safety_contract = node,
-    }, &.{})).?;
+    }, &.{}, null)).?;
     defer contract.deinit(allocator);
     if (!contract.bounded_access) return .{};
     const bounds = contract.access_bounds;
@@ -441,13 +441,15 @@ pub const Context = struct {
                         }
                         const input = try self.lowerType(requirement.input, true);
                         const output = try self.lowerType(requirement.output, true);
-                        const safety_contract = try self.lowerMethodSafetyContract(requirement, domains.items);
+                        var effect_model: ?entities.ModuleDeclId = null;
+                        const safety_contract = try self.lowerMethodSafetyContract(requirement, domains.items, &effect_model);
                         errdefer if (safety_contract) |contract_metadata| contract_metadata.deinit(self.allocator);
                         try self.graph.semantic.parameterized_storage.contract_requirements.append(self.allocator, .{
                             .parameters = operation_parameters,
                             .source = .{ .file_index = self.sourceRef(requirement_node).file_index, .offset = self.tree.tokenLocation(requirement.name_token).offset },
                             .name = name,
                             .signature = .{ .input = input, .output = output },
+                            .effect_model = effect_model,
                             .safety_contract = safety_contract,
                         });
                     }
@@ -499,7 +501,7 @@ pub const Context = struct {
         return @enumFromInt(participants.start);
     }
 
-    fn lowerMethodSafetyContract(self: *Context, requirement: syn.ContractFunctionRequirement, domains: []const primitives.StringRange) anyerror!?primitives.MethodSafetyContract {
+    fn lowerMethodSafetyContract(self: *Context, requirement: syn.ContractFunctionRequirement, domains: []const primitives.StringRange, effect_model: ?*?entities.ModuleDeclId) anyerror!?primitives.MethodSafetyContract {
         const node = requirement.safety_contract orelse return null;
         var general_conditions = false;
         var bounded_access = false;
@@ -565,7 +567,7 @@ pub const Context = struct {
                     if (input_index != null) general_conditions = true;
                     var child = requirement;
                     child.safety_contract = data.body;
-                    const effect = (try self.lowerMethodSafetyContract(child, domains)).?;
+                    const effect = (try self.lowerMethodSafetyContract(child, domains, null)).?;
                     var transferred = false;
                     defer if (!transferred) effect.deinit(self.allocator);
                     if (effect.bounded_access) {
@@ -621,10 +623,10 @@ pub const Context = struct {
                     continue;
                 }
                 const clause = if (self.tree.tag(statement) == .expression_statement) self.tree.data(statement).node else statement;
-                if (try self.lowerIsolationClause(clause, &isolated)) continue;
+                if (try self.lowerEffectModel(clause, effect_model) or try self.lowerIsolationClause(clause, &isolated)) continue;
                 try self.lowerDependencyClause(requirement, clause, &dependencies, &referents, &invalidates, domains, &domain_dependencies, &invalidated_domains, &owned_outputs, &transfers, &execution_transfers, &completed_executions, &consumed_inputs, &relocations, &retained_inputs, &emptied_inputs, &storage_sources, &bounded_access, &access_bounds);
             }
-        } else if (!try self.lowerIsolationClause(node, &isolated)) try self.lowerDependencyClause(requirement, node, &dependencies, &referents, &invalidates, domains, &domain_dependencies, &invalidated_domains, &owned_outputs, &transfers, &execution_transfers, &completed_executions, &consumed_inputs, &relocations, &retained_inputs, &emptied_inputs, &storage_sources, &bounded_access, &access_bounds);
+        } else if (!try self.lowerEffectModel(node, effect_model) and !try self.lowerIsolationClause(node, &isolated)) try self.lowerDependencyClause(requirement, node, &dependencies, &referents, &invalidates, domains, &domain_dependencies, &invalidated_domains, &owned_outputs, &transfers, &execution_transfers, &completed_executions, &consumed_inputs, &relocations, &retained_inputs, &emptied_inputs, &storage_sources, &bounded_access, &access_bounds);
         if (isolated and !bounded_access) {
             try self.contractError(node, "isolated requires declared reads, writes or no_access");
             unreachable;
@@ -654,6 +656,28 @@ pub const Context = struct {
         result.execution_transfers = try execution_transfers.toOwnedSlice(self.allocator);
         result.completed_executions = try completed_executions.toOwnedSlice(self.allocator);
         return result;
+    }
+
+    fn lowerEffectModel(self: *Context, node: syn.NodeIndex, target: ?*?entities.ModuleDeclId) !bool {
+        const call = self.tree.functionCall(node) orelse return false;
+        if (call.module_qualifier != null or call.specialization_arguments != null or
+            !std.mem.eql(u8, self.tree.tokenTextFromSource(self.source, call.callee_token), "effects_like")) return false;
+        const args = self.tree.structValueLiteral(call.input).?.fields;
+        if (target == null or target.?.* != null or args.len != 1) {
+            try self.contractError(node, "effects_like requires one function and may appear only once at method scope");
+            unreachable;
+        }
+        const field = self.tree.valueField(args[0]).?;
+        if (field.name_token == null and self.tree.tag(field.value) == .identifier) {
+            const name = self.tree.tokenTextFromSource(self.source, self.tree.mainToken(field.value));
+            const ids = self.graph.declarationsNamed(name);
+            if (ids.len == 1 and self.graph.declarations.items[@intFromEnum(ids[0])].kind == .function) {
+                target.?.* = ids[0];
+                return true;
+            }
+        }
+        try self.contractError(node, "effects_like requires an unambiguous function in the contract module");
+        unreachable;
     }
 
     fn lowerIsolationClause(self: *Context, node: syn.NodeIndex, isolated: *bool) !bool {

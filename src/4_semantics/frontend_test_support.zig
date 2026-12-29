@@ -4385,6 +4385,8 @@ test "production compositional safety checks erased arguments through owner clea
 test "compositional Virtual dispatch requirements follow reached calls even before abort" {
     var environment = try Environment.init(std.testing.allocator, std.testing.io);
     defer environment.deinit();
+    // The provider is checked at construction. The saved observation is
+    // required only on the path reaching the dispatch, even before abort.
     const program =
         \\Reader#(.T: Type): Contract = (
         \\    .read: (.self: &T) -> (.result: Int32) where {}
@@ -4392,10 +4394,6 @@ test "compositional Virtual dispatch requirements follow reached calls even befo
         \\Cell := (.number: Int32)
         \\implement Reader#(Cell) (
         \\    .read = (.self: &Cell) -> (.result: Int32) { result = self&.number }
-        \\)
-        \\Hidden := (.number: &Int32)
-        \\implement Reader#(Hidden) (
-        \\    .read = (.self: &Hidden) -> (.result: Int32) { result = self&.number& }
         \\)
         \\use := (.reader: &Virtual#(Reader)) -> () { ignored ::= read(reader) }
         \\maybe := (.reader: &Virtual#(Reader), .run: Bool) -> () {
@@ -4405,11 +4403,10 @@ test "compositional Virtual dispatch requirements follow reached calls even befo
         \\    }
         \\}
         \\main := () -> () {
-        \\    cell ::= Cell(1)
-        \\    plain := Virtual#(Reader)(&cell)
-        \\    number :: Int32 = 2
-        \\    hidden ::= Hidden(&number)
-        \\    captured := Virtual#(Reader)(&hidden)
+        \\    cell :: Cell = (.number = 1)
+        \\    captured := Virtual#(Reader)(&cell)
+        \\    target :: Cell
+        \\    relocate(.source = $&cell, .destination = $&target)
         \\    maybe(.reader = &captured, .run =
     ;
     _ = try environment.check(.{
@@ -4419,7 +4416,7 @@ test "compositional Virtual dispatch requirements follow reached calls even befo
     _ = try environment.check(.{
         .name = "reached_erased_requirement",
         .files = &.{.{ .path = "main.rg", .code = program ++ " true)\n}" }},
-        .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation", .marker = "reader) }" },
+        .diagnostic = .{ .message = "reference observes an expired storage generation" },
     });
 }
 
@@ -4488,7 +4485,7 @@ test "compositional Virtual access follows the captured receiver across distinct
                 \\    status_code = use(&b)
                 \\}
             }},
-            .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation" },
+            .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation", .marker = "Virtual#(Reader)(&other)" },
         });
     }
     _ = try environment.check(.{
@@ -4508,7 +4505,7 @@ test "compositional Virtual access follows the captured receiver across distinct
             \\    status_code = use(&b)
             \\}
         }},
-        .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation" },
+        .diagnostic = .{ .message = "the hidden requirements of this Virtual implementation", .marker = "Virtual#(Reader)(&hidden)" },
     });
 }
 
@@ -4588,8 +4585,10 @@ test "production compositional safety checks dependencies inside a Virtual recei
     var environment = try Environment.init(allocator, std.testing.io);
     defer environment.deinit();
     const prefix =
+        \\ReadRole := (.source: &Int32)
+        \\read_effect := (.self: &ReadRole) -> (.result: Int32) { result = self&.source& }
         \\Reader#(.T: Type): Contract = (
-        \\    .read: (.self: &T) -> (.result: Int32) where {}
+        \\    .read: (.self: &T) -> (.result: Int32) where effects_like(read_effect)
         \\)
         \\Cell := (.number: &Int32)
         \\implement Reader#(Cell) (
@@ -5358,7 +5357,7 @@ test "compositional Virtual exact transport grants no access to the captured ref
         _ = try environment.check(.{
             .name = "hidden_transfer_read",
             .files = &.{.{ .path = "main.rg", .code = source }},
-            .diagnostic = .{ .message = "cannot prove its declared access bounds", .marker = "rejected ::= " },
+            .diagnostic = .{ .message = "cannot prove its declared access bounds", .marker = "Virtual#(Relay)(&cell)" },
         });
     }
 }
@@ -6881,7 +6880,7 @@ test "compositional Virtual relocation requires the declared transition" {
         defer allocator.free(path);
         _ = try environment.checkModule(allocator, path, .{
             .message = "Virtual implementation cannot prove relocates(destination, source)",
-            .marker = "mover ::=",
+            .marker = "Virtual#(Mover)(&manager)",
         });
     }
     const prefix =
@@ -7694,8 +7693,10 @@ test "compositional Virtual reads current fields through a captured receiver" {
     const prefix =
         \\Item := (.ptr: &Int32)
         \\implement Deinit#(Item) (.deinit = (.self: $&Item) -> () {})
+        \\ReadRole := (.source: &Int32)
+        \\read_effect := (.self: &ReadRole) -> (.d: Int32) { d = self&.source& }
         \\View#(.T: Type): Contract = (
-        \\    .get: (.self: &T) -> (.d: Int32) where {}
+        \\    .get: (.self: &T) -> (.d: Int32) where effects_like(read_effect)
         \\)
         \\implement View#(Item) (
         \\    .get = (.self: &Item) -> (.d: Int32) { d = self&.ptr& }

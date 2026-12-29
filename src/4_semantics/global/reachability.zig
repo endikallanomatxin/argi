@@ -165,7 +165,12 @@ pub fn expand(
     graph: *const graph_mod.GlobalSemanticGraph,
     functions: *FunctionSet,
 ) !bool {
+    return expandFor(allocator, graph, functions, .runtime);
+}
+
+pub fn expandFor(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSemanticGraph, functions: *FunctionSet, purpose: enum { semantics, runtime }) !bool {
     var state = try State.init(allocator, graph, functions);
+    state.include_models = purpose == .semantics;
     defer state.deinit();
 
     for (graph.roots.items) |node_id| try state.walkNode(node_id);
@@ -244,6 +249,9 @@ pub fn localBodyNodes(allocator: std.mem.Allocator, graph: *const graph_mod.Glob
 }
 
 const State = struct {
+    // A specification must be semantized, but it does not become a
+    // runtime dependency, an entry point or an additional invocation.
+    include_models: bool = false,
     allocator: std.mem.Allocator,
     graph: *const graph_mod.GlobalSemanticGraph,
     functions: *FunctionSet,
@@ -371,11 +379,18 @@ const State = struct {
                 try self.functions.virtualizes.put(id, {});
                 const value = self.graph.virtualizes.items[@intFromEnum(id)];
                 try self.walkNode(value.value);
+                if (self.include_models) {
+                    for (self.graph.virtual_registry_refs.items[value.safety_methods.start..][0..value.safety_methods.len]) |registry|
+                        if (self.graph.virtual_registries.items[@intFromEnum(registry)].effect_model) |id_model| try self.includeFunction(id_model);
+                }
                 for (self.graph.function_refs.items[value.methods.start..][0..value.methods.len]) |method|
                     try self.includeFunction(method);
             },
             .virtual_call => |id| {
                 const call = self.graph.virtual_calls.items[@intFromEnum(id)];
+                if (self.include_models) {
+                    if (self.graph.virtual_registries.items[@intFromEnum(call.safety_methods)].effect_model) |model| try self.includeFunction(model);
+                }
                 try self.walkNode(call.handle);
                 try self.walkNode(call.input);
                 // A virtual call uses its declared effects. Concrete bodies

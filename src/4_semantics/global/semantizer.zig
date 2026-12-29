@@ -49,7 +49,7 @@ fn expandBodyRoots(allocator: std.mem.Allocator, graph: *const global_sg.GlobalS
         try reachability_mod.includeModuleRoots(graph, options.body_module_dir.?, functions)
     else
         false;
-    const expanded = try reachability_mod.expand(allocator, graph, functions);
+    const expanded = try reachability_mod.expandFor(allocator, graph, functions, .semantics);
     return added or expanded;
 }
 

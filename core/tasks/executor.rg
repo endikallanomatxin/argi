@@ -10,11 +10,21 @@ _TaskLayout := (
 -- A provider can forward the whole offer or submit it exactly once.
 TaskRequest: Type = _ExecutionOffer
 
+-- This role exposes the capture used to synchronize an accepted offer.
+-- Dispatch uses the provider, never this safety specification.
+_SubmissionRole := (._ffi: $&ForeignFunctionInterface)
+_submission_effects := (
+    .self: $&_SubmissionRole, .request: TaskRequest
+) -> (.result: Errable#(TaskReceipt, (..task_start_failed))) {
+    result = _start_task(.request = ~request, .ffi = self&._ffi, .inline_run = 0)
+}
+
 Executor#(.Provider: Type): Contract = (
     .state: Region#(Provider)
     .submit: (
         .self: $&Provider, .request: TaskRequest
     ) -> (.result: Errable#(TaskReceipt, (..task_start_failed))) where {
+        effects_like(_submission_effects)
         writes(self.state)
         reads(request._input)
         on result ..ok { owns(result) depends_on(result, self) carries_execution(result, request) }

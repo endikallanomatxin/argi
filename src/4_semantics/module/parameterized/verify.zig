@@ -116,6 +116,10 @@ pub fn verifyParameterizedForms(graph: *const graph_mod.ModuleSemanticGraph) !vo
     }
 
     for (storage.contract_requirements.items) |requirement| {
+        if (requirement.effect_model) |id| {
+            try require(requirement.signature != null and requirement.safety_contract != null);
+            try require(verify.idFits(id, graph.declarations.items.len));
+        }
         try require(verify.rangeFits(requirement.parameters, storage.comptime_parameters.items.len));
         try require(verify.stringFits(requirement.name, graph.strings.items));
         if (requirement.signature == null) {

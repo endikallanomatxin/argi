@@ -693,8 +693,10 @@ pub fn VirtualMethodRegistry(comptime Ids: type) type {
         /// argument may have the same concrete type as the participant after substitution.
         receiver_input_index: u32,
         safety_contract: ?MethodSafetyContract = null,
-        /// Scalar outputs and declared input referents need no concrete receiver
-        /// layout. Their call summaries are generated without concrete bodies.
+        /// A checked safety specification, never the runtime dispatch target.
+        effect_model: ?Ids.FunctionId = null,
+        /// Logical parameters of a signature-derived transition. No executable function.
+        effect_inputs: Range(Ids.BindingId) = .{ .start = 0, .len = 0 },
         contract_input_count: ?u32 = null,
         contract_output_type: ?Ids.TypeId = null,
     };

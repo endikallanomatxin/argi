@@ -450,6 +450,8 @@ fn appendBodyTables(allocator: std.mem.Allocator, result: *global_sg.GlobalSeman
     });
     for (storage.virtual_registries.items) |value| try result.virtual_registries.append(allocator, .{
         .receiver_input_index = value.receiver_input_index,
+        .effect_model = if (value.effect_model) |id| globalFunction(o, id) else null,
+        .effect_inputs = relocatePoolRange(global_sg.GlobalBindingId, o.binding_ref_base, value.effect_inputs),
         .contract_input_count = value.contract_input_count,
         .contract_output_type = if (value.contract_output_type) |ty| globalType(o, ty) else null,
         .safety_contract = if (value.safety_contract) |contract| blk: {

@@ -1,9 +1,21 @@
 ..out_of_memory
 
+-- A successful reservation carries the original release capability.
+-- Its address and the allocator's physical strategy are not safety effects.
+_ReservationRole := (.release: $&ForeignFunctionInterface)
+_reservation_effects := (
+    .self: $&_ReservationRole, .size: UIntNative, .alignment: UIntNative
+) -> (.result: Errable#(Allocation, (..out_of_memory))) {
+    release ::= Virtual#(Deallocator)(self&.release)
+    result = _allocate_c_storage(.ffi = self&.release, .deallocator = release, .size = size, .alignment = alignment)
+}
+
 Allocator#(.Provider: Type): Contract = (
     .allocate : (.self: $&Provider, .size: UIntNative, .alignment: UIntNative) -> (
         .result : Errable#(Allocation, (..out_of_memory))
     ) where {
+        writes(self)
+        effects_like(_reservation_effects)
         on result ..ok {
             owns(result)
             depends_on(result, self, size, alignment)

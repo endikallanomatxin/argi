@@ -33,7 +33,7 @@ pub const EffectSummary = struct {
         draw: Draw,
         constant: bool,
         /// An execution requirement is a predicate, never a storage grant.
-        ambient: elementary.EntryRequirement,
+        ambient: Property,
         input: u32,
         storage_identity: u32,
         /// The observed generation bounds a different place. It cannot
@@ -3004,8 +3004,8 @@ pub const EffectSummary = struct {
                 },
                 .property => |operation| operation,
                 .require_entry => |permission| {
-                    if (permission == .module_access and permission.module_access.kind != .authority and
-                        permission.module_access.kind != .read_authority) return error.InvalidProperty;
+                    if (permission.kind != .authority and
+                        permission.kind != .read_authority) return error.InvalidProperty;
                     if (!try builder.recordCheck(allocator, .{
                         .operand = try builder.intern(allocator, .{ .ambient = permission }),
                         .origin = instruction.diagnostic orelse return error.InvalidProperty,
@@ -6660,7 +6660,7 @@ pub const EffectSummary = struct {
                 .require_separation => |op| for (op.operands) |operand| self.touch(operand.region),
                 .establish_storage => |op| self.touch(op.region),
                 .loan => |loan| for (loan.grants()) |grant| self.touch(grant.region),
-                .require_entry => |req| if (req == .module_access) self.touch(req.module_access.region),
+                .require_entry => |req| self.touch(req.region),
                 .retire_storage => |region| self.touch(region),
                 inline .open_lexical_storage, .end_storage_lifetime => |op| self.touch(op.region),
                 .stop => {},
@@ -7200,17 +7200,77 @@ pub const EffectSummary = struct {
     // Structural equivalence of the published roots proves equality of
     // transitions and first diagnostics for every admissible entry.
     fn sameEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
-        return self.compareEffect(allocator, other, true);
+        return self.compareRoots(allocator, other, true, null);
     }
 
-    /// Contracts have no implementation source sites. Preserve the distinction
-    /// between path guards and safety obligations, including their order.
-    pub fn matchesContract(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary) !bool {
-        return self.compareEffect(allocator, other, false);
+    // Only positive, direct demands on the entry state commute. A guard,
+    // a receipt event or any computed operand ends this prefix.
+    fn entryDemand(self: *const EffectSummary, check: Check) ?struct { u32, ?u32 } {
+        if (check.use != .predicate or check.origin == null or !check.expected) return null;
+        const operand = self.nodes.items[@intFromEnum(check.operand)];
+        if (operand != .input) return null;
+        const kind = self.ports[operand.input].kind;
+        if (check.other) |id| {
+            const peer = self.nodes.items[@intFromEnum(id)];
+            if (peer != .input or !kind.isGeneration() or !self.ports[peer.input].kind.isGeneration()) return null;
+            return .{ operand.input, peer.input };
+        }
+        return switch (kind) {
+            .occupancy, .authority, .read_authority, .backing_valid => .{ operand.input, null },
+            else => null,
+        };
     }
 
-    fn compareEffect(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, diagnostics: bool) !bool {
-        return self.compareRoots(allocator, other, diagnostics, null);
+    /// An implementation may require fewer entry facts. All remaining
+    /// obligations, guards, linear transitions and exits must still agree.
+    pub fn refinesContract(self: *const EffectSummary, allocator: std.mem.Allocator, other: *const EffectSummary, granted_writes: []const u32) !bool {
+        var actual = self.*;
+        var promised = other.*;
+        var count: usize = 0;
+        for (other.checks.items) |check| {
+            if (other.entryDemand(check) == null) break;
+            count += 1;
+        }
+        const available = other.checks.items[0..count];
+        promised.checks.items = other.checks.items[count..];
+        for (self.checks.items) |check| {
+            const demand = self.entryDemand(check) orelse break;
+            actual.checks.items = actual.checks.items[1..];
+            if (demand[1] == null and self.ports[demand[0]].kind == .authority and
+                std.mem.indexOfScalar(u32, granted_writes, demand[0]) != null) continue;
+            for (available) |given| {
+                if (std.meta.eql(demand, other.entryDemand(given).?)) break;
+            } else return false;
+        }
+        // A lexical backing and a scalar result slot both carry local
+        // names. Match each namespace bijectively. The latter is keyed
+        // by a binding ID and must never alias a public storage region.
+        if (self.ports.len != other.ports.len) return false;
+        var lexical: Renaming = .{};
+        defer lexical.deinit(allocator);
+        var slots: Renaming = .{};
+        defer slots.deinit(allocator);
+        for (self.ports, other.ports) |left, right| {
+            if (left.kind != right.kind) return false;
+            if (left.kind == .local_control) {
+                if (!try slots.match(allocator, left.region, right.region)) return false;
+            } else if (Property.isLexicalRegion(left.region)) {
+                if (!Property.isLexicalRegion(right.region) or !try lexical.match(allocator, left.region, right.region)) return false;
+            } else if (left.region != right.region) return false;
+        }
+        promised.ports = self.ports;
+        // Reduction can replace an unchanged port with a value known on
+        // normal return. Compare that equation under each checked prefix.
+        var preserved = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.ports.len);
+        defer preserved.deinit(allocator);
+        if (self.has_normal_exit and other.has_normal_exit) {
+            for (0..self.ports.len) |i| {
+                if (self.exitPreservesEntry(i) and other.exitPreservesEntry(i)) preserved.set(i);
+            }
+        }
+        var fresh: Renaming = .{};
+        defer fresh.deinit(allocator);
+        return actual.compareRoots(allocator, &promised, false, .{ .private = preserved, .names = &fresh });
     }
 
     // Common roots impose a partial bijection. Extend it injectively
@@ -7425,13 +7485,10 @@ pub const EffectSummary = struct {
             .constant => |value| .{ .boolean = value },
             // Parameter coordinates and module binding IDs have separate
             // namespaces. A plain argument vector grants no ambient access.
-            .ambient => |requirement| .{ .boolean = switch (requirement) {
-                .module_access => |permission| if (@typeInfo(@TypeOf(input)) == .@"struct" and @hasDecl(@TypeOf(input), "allowsModule"))
-                    input.allowsModule(permission)
-                else
-                    false,
-                .erased_dispatch => false,
-            } },
+            .ambient => |permission| .{ .boolean = if (@typeInfo(@TypeOf(input)) == .@"struct" and @hasDecl(@TypeOf(input), "allowsModule"))
+                input.allowsModule(permission)
+            else
+                false },
             .vacant_custody => .{ .custody = null },
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
@@ -8538,7 +8595,7 @@ pub const EffectSummary = struct {
         return term;
     }
 
-    pub fn ambientRequirement(self: *const EffectSummary, check: Check) ?elementary.EntryRequirement {
+    pub fn ambientRequirement(self: *const EffectSummary, check: Check) ?Property {
         if (!check.expected or check.other != null or check.origin == null) return null;
         return switch (self.sufficientOperand(check)) {
             .ambient => |permission| permission,
@@ -15651,6 +15708,36 @@ test "compositional value transfer binds directly to lexical custody and occupan
     try std.testing.expectError(error.InvalidInterface, producer.composeBound(allocator, &external, &.{ 1, 0 }, null, null));
 }
 
+test "compositional Virtual refinement is directional and respects the obligation frontier" {
+    const allocator = std.testing.allocator;
+    const occupied: Property = .{ .region = 0, .kind = .occupancy };
+    const grant: Property = .{ .region = 0, .kind = .authority };
+    const ports = [_]Property{ occupied, grant };
+    const demand: elementary.Instruction = .{ .operation = .{ .property = .{ .target = occupied, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(0) };
+    const write: elementary.Instruction = .{ .operation = .{ .property = .{ .target = grant, .action = .{ .require = true } } }, .diagnostic = @enumFromInt(1) };
+    var empty: elementary.Instruction.Cursor = .{ .remaining = &.{} };
+    var weak = try EffectSummary.publishInstructions(allocator, &ports, &empty);
+    defer weak.deinit(allocator);
+    var read: elementary.Instruction.Cursor = .{ .remaining = &.{demand} };
+    var strong = try EffectSummary.publishInstructions(allocator, &ports, &read);
+    defer strong.deinit(allocator);
+    try std.testing.expect(try weak.refinesContract(allocator, &strong, &.{}));
+    try std.testing.expect(!try strong.refinesContract(allocator, &weak, &.{}));
+    var exclusive: elementary.Instruction.Cursor = .{ .remaining = &.{ write, demand } };
+    var writer = try EffectSummary.publishInstructions(allocator, &ports, &exclusive);
+    defer writer.deinit(allocator);
+    try std.testing.expect(!try writer.refinesContract(allocator, &strong, &.{}));
+    try std.testing.expect(try writer.refinesContract(allocator, &strong, &.{1}));
+    try std.testing.expect(!try writer.refinesContract(allocator, &weak, &.{1}));
+    var stop: elementary.Instruction.Cursor = .{ .remaining = &.{.{ .operation = .stop }} };
+    var terminal = try EffectSummary.publishInstructions(allocator, &ports, &stop);
+    defer terminal.deinit(allocator);
+    try std.testing.expect(!try weak.refinesContract(allocator, &terminal, &.{}));
+    var failure = try strong.then(allocator, &terminal);
+    defer failure.deinit(allocator);
+    try std.testing.expect(!try failure.refinesContract(allocator, &terminal, &.{}));
+}
+
 test "compositional memory frontier only commutes independent writes" {
     const allocator = std.testing.allocator;
     const a: Property = .{ .region = 1, .kind = .occupancy };
@@ -15668,7 +15755,8 @@ test "compositional memory frontier only commutes independent writes" {
         defer left.deinit(allocator);
         var right = try EffectSummary.publishInstructions(allocator, &ports, &reverse);
         defer right.deinit(allocator);
-        try std.testing.expectEqual(independent, try left.matchesContract(allocator, &right));
+        try std.testing.expectEqual(independent, try left.refinesContract(allocator, &right, &.{}));
+        try std.testing.expectEqual(independent, try right.refinesContract(allocator, &left, &.{}));
     }
 }
 
@@ -15688,7 +15776,7 @@ test "compositional discharge is observable until its entry token becomes local"
     try move.emit(allocator, token, .clear_custody);
     var empty = try EffectSummary.publish(allocator, &move, &ports);
     defer empty.deinit(allocator);
-    try std.testing.expect(!try sink.matchesContract(allocator, &empty));
+    try std.testing.expect(!try sink.refinesContract(allocator, &empty, &.{}));
     try std.testing.expect(sink.checks.items[0].use == .destroy);
 
     var repeat = try sink.then(allocator, &sink);
@@ -15902,7 +15990,7 @@ test "compositional module authority survives calls, deduplication and divergenc
     const unrelated: Property = .{ .region = 8, .kind = .read_authority };
     const site: DiagnosticId = @enumFromInt(0);
     var operations: elementary.Instruction.Cursor = .{ .remaining = &.{
-        .{ .operation = .{ .require_entry = .{ .module_access = read } }, .diagnostic = site },
+        .{ .operation = .{ .require_entry = read }, .diagnostic = site },
     } };
     var access = try EffectSummary.publishInstructions(a, &.{}, &operations);
     defer access.deinit(a);
@@ -16147,7 +16235,7 @@ test "execution receipt keeps its worker across calls and cannot be retargeted" 
     call.worker = @enumFromInt(2);
     var second = try template.composeBoundPorts(allocator, &ports, &.{0}, null, null, call);
     defer second.deinit(allocator);
-    try std.testing.expect(!try first.matchesContract(allocator, &second));
+    try std.testing.expect(!try first.refinesContract(allocator, &second, &.{}));
     try std.testing.expectError(error.InvalidInterface, first.composeBoundPorts(allocator, &ports, &.{0}, null, null, call));
     var forwarded = try first.composeCall(allocator, &ports, &.{0}, null, null, 0, diagnostic);
     defer forwarded.deinit(allocator);

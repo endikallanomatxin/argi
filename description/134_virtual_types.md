@@ -202,6 +202,42 @@ reference. It cannot introduce dependencies on other inputs or on local storage
 that ends on return. This clause neither transfers ownership nor prolongs any
 lifetime.
 
+For an erased operation that needs a more precise relationship than a set of
+permitted dependencies, `effects_like` names an ordinary function as its
+safety specification.
+
+```rg
+Role := (.unused: Int32)
+effect := (.self: &Role, .a: $&Int32, .b: $&Int32) -> (.result: $&Int32) {
+    result = a
+}
+
+Relay#(.T: Type): Contract = (
+    .relay: (.self: &T, .a: $&Int32, .b: $&Int32) -> (.result: $&Int32) where {
+        no_access()
+        depends_on(result, a, b)
+        effects_like(effect)
+    }
+)
+```
+
+Here either argument is an allowed dependency. The model additionally fixes
+the returned observation to `a`. A provider returning `b` fails at handle
+construction, even if a particular caller passes the same reference twice.
+The model describes safety effects only. A provider can compute different
+scalar values and need fewer entry permissions. Every possible provider
+transition must fit a declared transition, including checks before failure
+or divergence. Ordinary access bounds and ownership clauses still apply.
+
+Use one unconditional `effects_like` clause with a named function in the
+contract's module. Match parameter names, order, types, results and receiver
+permission. The receiver's pointee describes the required safety roles.
+At present, captured reference paths must correspond structurally, with
+matching leaf types. Unrelated scalar layouts can differ. The compiler
+rejects an unrepresentable mapping at erasure. It never casts the receiver
+to the model type. The specification adds no runtime call, storage or trust
+grant. An ordinary call of the model, if written, retains ordinary behavior.
+
 Multiple clauses can appear in a `where` block. An empty block declares no output
 dependencies. These contracts preserve storage generations and existing ownership;
 ordinary content writes remain permitted by mutable references. They do not grant

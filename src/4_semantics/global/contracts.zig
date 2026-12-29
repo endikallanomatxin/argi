@@ -377,6 +377,7 @@ pub const Resolver = struct {
             const registry: global_sg.GlobalVirtualRegistryId = @enumFromInt(@as(u32, @intCast(self.graph.virtual_registries.items.len)));
             try self.graph.virtual_registries.append(self.allocator, .{
                 .receiver_input_index = receiver_indices.items[index],
+                .effect_model = self.effectModel(located, storage.contract_requirements.items[located.definition.requirements.start + index]),
             });
             try self.graph.virtual_registry_refs.append(self.allocator, registry);
         }
@@ -897,7 +898,7 @@ pub const Resolver = struct {
                 const completed = self.graph.nodes.items[@intFromEnum(input)].content.struct_value_literal;
                 const handle = self.graph.value_fields.items[completed.fields.start + index].value;
                 const registry: global_sg.GlobalVirtualRegistryId = @enumFromInt(@as(u32, @intCast(self.graph.virtual_registries.items.len)));
-                try self.graph.virtual_registries.append(self.allocator, .{ .receiver_input_index = index });
+                try self.graph.virtual_registries.append(self.allocator, .{ .receiver_input_index = index, .effect_model = self.effectModel(located, requirement) });
                 const call_id: global_sg.GlobalVirtualCallId = @enumFromInt(@as(u32, @intCast(self.graph.virtual_calls.items.len)));
                 try self.graph.virtual_calls.append(self.allocator, .{
                     .handle = handle,
@@ -947,6 +948,29 @@ pub const Resolver = struct {
         return true;
     }
 
+    fn effectModel(self: *const Resolver, located: LocatedContractDefinition, requirement: parameterized_storage.ContractRequirement) ?global_sg.GlobalFunctionId {
+        const id = requirement.effect_model orelse return null;
+        return self.graph.declaration(globalizer.globalDecl(self.offsets[located.module_index], id)).function_id;
+    }
+
+    fn modelMatches(self: *const Resolver, id: global_sg.GlobalFunctionId, inputs: global_sg.FieldRange, outputs: global_sg.FieldRange, receiver: u32) bool {
+        const graph = self.graph;
+        const model = graph.function(id);
+        if (model.body == null or model.flags.is_c_abi or model.flags.is_once or model.safety_primitive != .none or
+            model.input.len != inputs.len or !global_types.operationFieldsEqual(graph, outputs, model.output)) return false;
+        for (0..inputs.len) |i| {
+            const field = graph.fields.items[inputs.start + i];
+            const role = graph.fields.items[model.input.start + i];
+            if (!std.mem.eql(u8, graph.text(field.name), graph.text(role.name))) return false;
+            if (i == receiver) {
+                const expected = graph.semanticType(field.ty);
+                const actual = graph.semanticType(role.ty);
+                if (expected != .pointer or actual != .pointer or expected.pointer.mutability != actual.pointer.mutability) return false;
+            } else if (!global_types.equal(graph, field.ty, role.ty)) return false;
+        }
+        return true;
+    }
+
     fn validateVirtualContract(self: *Resolver, contract_ty: global_sg.GlobalTypeId, located: LocatedContractDefinition, source: primitives.SourceRef, conversion_permission: ?primitives.PointerMutability) !bool {
         const module = &self.modules[located.module_index];
         const storage = &module.semantic.parameterized_storage;
@@ -989,6 +1013,12 @@ pub const Resolver = struct {
             for (self.graph.fields.items[outputs.start..][0..outputs.len]) |field| {
                 if (try contract_safety.containsErasedParticipant(self, field.ty, contract_ty))
                     reason = "the hidden participant cannot appear in a virtual operation result; return a known type or an explicit virtual handle";
+            }
+            if (reason == null and requirement.effect_model != null) {
+                const model = self.effectModel(located, requirement);
+                const receiver = self.resolvedCapturePosition(located, requirement, contract_ty, inputs);
+                if (model == null or receiver == null or !self.modelMatches(model.?, inputs, outputs, receiver.?))
+                    reason = "effects_like requires an ordinary function with the method signature, allowing only the receiver type to change";
             }
             if (reason == null) if (requirement.safety_contract) |contract| {
                 reason = try contract_safety.methodSafetyContractFailure(self, inputs, outputs, instance.output, contract_ty, located, contract, true);
@@ -3192,11 +3222,22 @@ pub const Resolver = struct {
         const requirement = self.modules[located.module_index].semantic.parameterized_storage.contract_requirements.items[located.definition.requirements.start + method_index];
         const declared = requirement.safety_contract orelse return;
         const instance = (try self.requirementInstanceForContractUse(use, contract_ty, located, requirement, @intCast(method_index))) orelse return error.InvalidContractRequirement;
-        const signature = global_types.fields(self.graph, instance.input) orelse return error.InvalidContractRequirementInput;
-        const contract = try contract_safety.globalSafetyContract(self, located.module_index, declared, signature, instance.output, .{ .participant = contract_ty, .domains = located.definition.domains });
-        const input = instance.input;
-        const fields = global_types.fields(self.graph, input) orelse return error.InvalidContractRequirementInput;
-        try self.graph.completeVirtualSignature(self.allocator, registry_id, contract, fields.len, instance.output);
+        const fields = global_types.fields(self.graph, instance.input) orelse return error.InvalidContractRequirementInput;
+        const contract = try contract_safety.globalSafetyContract(self, located.module_index, declared, fields, instance.output, .{ .participant = contract_ty, .domains = located.definition.domains });
+        const graph = self.graph;
+        const registry = graph.virtual_registries.items[@intFromEnum(registry_id)];
+        const start: u32 = @intCast(graph.binding_refs.items.len);
+        if (registry.effect_model == null and (contract.relocations.len != 0 or contract.invalidates.len != 0)) {
+            for (graph.fields.items[fields.start..][0..fields.len]) |field| {
+                const binding: global_sg.GlobalBindingId = @enumFromInt(@as(u32, @intCast(graph.bindings.items.len)));
+                try graph.bindings.append(self.allocator, .{ .name = field.name, .source = contract.source, .ty = field.ty, .mutability = .constant });
+                try graph.binding_refs.append(self.allocator, binding);
+            }
+        }
+        try graph.completeVirtualSignature(self.allocator, registry_id, contract, fields.len, instance.output, .{
+            .start = start,
+            .len = @intCast(graph.binding_refs.items.len - start),
+        });
     }
 
     // Named input records are opaque to the parameterized pattern scan.
