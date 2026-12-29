@@ -715,7 +715,8 @@ separately. A hidden input need not precede all function-private coordinates.
 Classify it by the publication map and check conservation against the
 original root before renumbering.
 
-For each actual domain D and a path with k entry demands, write
+For each actual domain D and a path with k entry demands and no
+intervening insertions, write
 `D = {x₁} ⊎ … ⊎ {xₖ} ⊎ R`. The x's are occurrences. They need not
 have different captures. One tuple schema describes their layout.
 Each tuple owns separate graph coordinates and all share one residual R.
@@ -728,8 +729,41 @@ different formal roots map to it. A check for emptiness blocks every
 later entry draw from that root. Leave its destination vacant so that
 the earlier check sees the undrained population and the later use, if
 reached, fails at its own requirement. Insertions after exhaustion use
-the new version. Prepare all cuts in one graph and freeze once. Refining
-correlated draws can still distinguish many assignments.
+the new version. A run of ordinary cuts shares one graph and one freeze.
+Refining correlated draws can still distinguish many assignments.
+
+For a path with insertions, let P₀ be the caller's entry multiset. At
+demand i, Kᵢ contains only the insertions since the preceding demand.
+The binding equation is
+
+```text
+Pᵢ₋₁ ⊎ Kᵢ = {xᵢ} ⊎ Pᵢ
+```
+
+Each equation consumes one version and defines the next. The same
+tail coordinate in successive equations denotes the reaching version.
+An ordinary exit or exhaustion consumes the final version. A supply
+root names the tuple by its input occupancy and holds the extended
+population as one DAG term. It neither asserts occupancy nor selects a
+row. The separate diagnosed demand determines when to validate xᵢ.
+A path that stops before the demand can discard the unused binding.
+Earlier safety checks stay observable.
+
+Evaluate arguments once. Connect the producers of Kᵢ to those arguments,
+earlier selections and the reaching tail. On an open caller, combine the
+two prefixes and bind the result to the caller's own demand. On a closed
+caller, split the combined multiset once. In particular P₀ may be empty.
+The unselected occurrences still owe their captures and destruction.
+Before the actual split, any of the supplied captures may remain hidden
+in the residual. Keep them in its lifetime support until exhaustion.
+
+All partial substitutions share the fresh identities of one invocation.
+A later supply can depend on a previous rank. Freeze the producer before
+refining that choice and resume at the unfinished cut. The continuation
+imports only the producers it still needs. Neither the body nor the
+arguments run again. A new insertion over a permutation suffix can
+still require distinguishing earlier ranks. This is an exact finite
+rule, without an induction hypothesis for an unbounded sequence of cuts.
 
 For a shared root, thread the domain observation through checked
 bind-if-vacant operations. Invalidation ends this forwarding. Never
