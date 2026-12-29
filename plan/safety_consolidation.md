@@ -726,7 +726,8 @@ selections alive adds O(KW) projections to O(NW) shared structure.
 This bound excludes derived columns, the rest of the graph and any
 refinements. Each derived column can add O(N) links. Fixing one rank
 touches the matching columns and currently copies the input DAG.
-Exporting all distinguishable results can still expose N! permutations.
+Returning N owners keeps their correlations in one graph. Obligations
+that distinguish every rank can still expose N! permutations.
 
 For a cyclic flow sum the maximum positive net addition at each block,
 including the additions on each returning callee alternative and the
@@ -762,6 +763,11 @@ keeps seven members alive across a back edge and destroys them out of
 order. The first and last inserted owners share a counter. The oracle
 also binds rank one before rank zero and checks all remaining candidates
 for the earlier projection.
+[457](../tests/feature_tests/ownership/457_opaque_population_return/main.rg)
+returns two live owners twice with opposite orders. Both the captures
+and their destruction obligations must travel together.
+[458X](../tests/feature_tests/ownership/458X_opaque_population_return_expired/main.rg)
+expires one capture and destroys just one returned field before aborting.
 
 **Remaining boundary.** One homogeneous domain and at most one independently
 observable selection per open invocation are supported. Guarded exits
@@ -884,9 +890,9 @@ published entry sizes cannot discharge these checks.
 For the [closed workload](sparse_effect_graph.md#measuring-symbolic-selection)
 compare peak graphs, visits, refinements, columns, live projections,
 total time and memory at fixed N while varying simultaneous uses. Keep
-the exact small oracle at publication. Replace that last expansion
-only with a caller-relative binder that freshens at every invocation
-and can represent every exported correlation under late aliasing.
+the exact small oracle separate from [publication](sparse_effect_graph.md#returning-uncertainty).
+A call must freshen the binder, preserve checks after the last result
+dies and distinguish only the operand whose answer is needed.
 
 **Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
 the selection, alias the captures, refuse the transfer and terminate

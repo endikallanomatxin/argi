@@ -75,10 +75,11 @@ pub const CallFrame = struct {
         }
     };
 
-    pub fn checkReturn(self: *const CallFrame, allocator: std.mem.Allocator, effect: *const EffectSummary, caller: *const EffectSummary, normal: *const EffectSummary, binding: []const u32, origins: []const ?@import("value_ports.zig").Selection) !void {
-        var decisions: EffectSummary.BoundView.Decisions = .{ .normal = normal };
-        defer decisions.deinit(allocator);
-        var view: EffectSummary.BoundView = .{ .effect = effect, .ports = caller.ports, .binding = binding, .origins = origins, .decisions = &decisions, .caller = caller };
+    pub fn checkReturn(self: *const CallFrame, allocator: std.mem.Allocator, bound: EffectSummary.BoundView) !void {
+        var view = bound;
+        const effect = view.effect;
+        const binding = view.binding;
+        const decisions = view.decisions;
         var paths = std.heap.ArenaAllocator.init(allocator);
         defer paths.deinit();
         const arena = paths.allocator();
@@ -159,11 +160,11 @@ pub const CallFrame = struct {
                     if (change == .received) {
                         const source = &claims[owners.getIndex(change.received.source) orelse return error.UnsupportedBody];
                         source.outgoing = true;
-                        try source.claim(paths.allocator(), &decisions);
+                        try source.claim(paths.allocator(), decisions);
                     }
                 }
                 switch (change) {
-                    .preserved => try place.claim(paths.allocator(), &decisions),
+                    .preserved => try place.claim(paths.allocator(), decisions),
                     .vacant => {},
                     .received => |receipt| if (!receipt.renewed) {
                         place.renewed = false;

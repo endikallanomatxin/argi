@@ -396,7 +396,7 @@ identifies which outcome occurred. Inventing an input would expose
 a private decision. Choosing each differing property independently
 would admit combinations such as an occupied payload with no owner.
 
-Represent local uncertainty by an ordered column and a projection
+Represent uncertainty in local and returned values by an ordered column and a projection
 `draw(name, rank, column)`. A name binds a permutation of the rows.
 A binary choice uses just rank zero of two rows. For example, project
 `(true, true, fresh)` and `(false, false, vacant)` into three columns
@@ -436,14 +436,13 @@ predicates. They must not be replaced by independent private names.
   **not** evidence of different captures. Never install a fact about
   one row as a fact about all rows.
 * When an answer depends on the selection, bind just the requested
-  rank in the reaching graph and retry that transition. A cursor owns
-  one shared input per outstanding refinement, irrespective of how many
-  candidates it has left. A failed trial publishes neither effects nor
-  obligations. Each retry removes a row from the requested binder.
-* A private cut currently permits projections at transported roots
-  and at the [remainder](#a-linear-remainder-in-the-graph). An unresolved
-  check, nested projection or change to a physical grant needs a
-  refinement. A surviving public result still needs explicit outcomes.
+  rank in its source graph and retry that transition. A cursor retains
+  the two operands at the seam once, irrespective of the number of
+  remaining candidates. Each retry removes one row. A failed trial
+  publishes neither effects nor obligations.
+* A cut permits projections at transported roots, diagnostic predicates
+  and the [remainder](#a-linear-remainder-in-the-graph). A silent guard,
+  nested projection or change to a physical grant can force refinement.
   A decision made on a previous visit must never identify a new one.
 
 This replaces the outgoing-edge demand scan. Keep the last-use pass for
@@ -871,8 +870,41 @@ facts bound the selection structure for a bounded population and fixed
 set of row values. They prove neither a bound on all underlying terms
 nor closure under net growth. A nested result that cannot be simplified,
 a mixed obligation or a genuinely observable permutation can still
-force many outcomes. In particular public projection currently expands
-surviving draws before checking the exported interface.
+force many outcomes. Resolve outstanding projected checks on continuing
+cyclic steps before testing inclusion. Otherwise one repeated check on a
+new selection could retain a fresh binder on every visit.
+
+### Returning uncertainty
+
+A call substitutes an existentially bound selection as part of the DAG.
+The binder lives in the same local namespace as fresh identities. Copying
+a result preserves the name. Grafting a call shifts it once, including all
+its columns, checks and output ranks. Equal actual inputs can reduce a
+column to a scalar at the seam without making the same decision for
+another field. After projection the same factoring rule can combine
+returns differing only in detached results. Entry guards, physical effects
+and ordered checks must still match.
+
+A check such as `live(capture[draw])` can depend on an entry property.
+Keep it as an ordered root with the selected value. A check may outlive
+all results and even normal return. A pending predicate establishes no
+independent property of either row. When substitution reveals a conflict,
+refine the requested rank in the incoming or called graph and rebind
+checks and outputs together. Keep the opposite operand unchanged. If
+that retry needs its own selection, the earlier binding remains fixed.
+An exact claim on entry custody can also force this step. Contract proofs
+compare all rows under the corresponding guard, including the negative
+claim that an output never forwards an input.
+
+Three simultaneous returns need one graph both before and after a
+forwarding call. The concrete oracle alone enumerates six assignments
+and checks every tuple under eight mappings of captures. In a Debug
+trace of a two-owner helper returning a pair to one caller, validating
+parameter-backed observations eagerly took the 137-port helper through
+22 block visits and two exits. Keeping the predicates reduced this to
+12 visits, one exit and zero refinements. The 106-port caller also kept
+one exit. These are counts for this example, not a bound on analysis
+cost. Copying a reduced graph still costs at least its live size.
 
 ### Linear transport
 

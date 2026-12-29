@@ -3288,6 +3288,7 @@ pub const FunctionEffects = struct {
                 effects = reduced;
                 boundary.shrinkRetainingCapacity(kept);
             }
+            try effects.factorResults(allocator, outputs.items.len);
             const inputs = try boundary.toOwnedSlice(allocator);
             errdefer allocator.free(inputs);
             const published = try outputs.toOwnedSlice(allocator);
