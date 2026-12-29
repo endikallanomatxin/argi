@@ -254,11 +254,18 @@ pub const Member = struct {
         return head.?;
     }
 
+    /// Liveness and selection must agree even before the container is
+    /// bound. A capture follows its typed role, an ordinary field its path.
+    pub fn matches(self: Member, port: Port, prefix: usize) bool {
+        if (self.capture) |key| return key.matches(port, prefix);
+        return sameProjectionPath(self.path, port.projections[prefix..]);
+    }
+
     fn property(self: Member, view: Port.View, kind: Property.Kind) ?Property {
-        const key = self.capture orelse return view.property(self.path, kind);
+        if (self.capture == null) return view.property(self.path, kind);
         for (view.layout) |port| {
             if (port.property.kind != kind or view.member(port) == null) continue;
-            if (key.matches(port, view.prefix.len)) return port.property;
+            if (self.matches(port, view.prefix.len)) return port.property;
         }
         return null;
     }

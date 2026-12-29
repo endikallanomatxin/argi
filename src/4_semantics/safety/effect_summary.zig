@@ -6638,8 +6638,7 @@ pub const EffectSummary = struct {
                 // structural layout. A named input is already public.
                 for (path.values) |leaf| {
                     if (leaf.projections.len < path.path.len) continue;
-                    const suffix = leaf.projections[leaf.projections.len - path.path.len ..];
-                    if (@import("value_ports.zig").sameProjectionPath(suffix, path.path)) self.touch(leaf.property.region);
+                    if (path.matches(leaf, leaf.projections.len - path.path.len)) self.touch(leaf.property.region);
                 }
             }
         }

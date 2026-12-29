@@ -3,7 +3,7 @@ write := (.value: $&Int32) -> () { value& = 42 }
 main := () -> () {
     value :: Int32 = 7
     gate :: Int32 = 1
-    provider ::= roles.Present(&value, &gate)
+    provider ::= roles.Tagged(10, &value, 20, &gate)
     handle ::= Virtual#(roles.Lookup)(&provider)
     guard ::= roles.Guard(handle)
     ffi ::= ForeignFunctionInterface()
