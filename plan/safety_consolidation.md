@@ -898,16 +898,44 @@ one grew by alternating two pushes each through the same virtual heap
 allocator. This does not establish support for growing populations of
 owners or for arbitrary allocator implementations.
 
+#### Shared populations at a call
+
+The [external pair helper](../tests/feature_tests/_support/opaque_row/domains.rg)
+uses two formal storage arguments in reverse declaration order. Its
+caller supplies one actual place twice. Each demand advances the
+same cut. A wrapper can publish both selected owners and the
+obligation on the remaining population. No caller supplies a proof
+of index separation. The implementation remains responsible for its
+actual slot choices.
+
+| Control | Required observation |
+| --- | --- |
+| [469](../tests/feature_tests/ownership/469_opaque_domains_reopen/main.rg) | Bind and check the empty domain through one formal, insert through the other, consume inside the wrapper, then reuse the slot. |
+| [470X](../tests/feature_tests/ownership/470X_opaque_domains_shared_missing/main.rg) | A single member cannot supply two demands, even before abort. |
+| [471X](../tests/feature_tests/ownership/471X_opaque_domains_early_close/main.rg) | Closing between two extractions fails at the close. Preparing the call cannot borrow a later extraction. |
+| [472X](../tests/feature_tests/ownership/472X_opaque_domains_shared_remainder/main.rg) | Two draws from three members leave one live obligation. |
+| [473](../tests/feature_tests/ownership/473_opaque_domains_guarded/main.rg) | Reuse the same wrapper with three aliased parameters. Its two arms take one and three members respectively. |
+| [504](../tests/feature_tests/concurrency/504_opaque_domains_shared_loan/main.rg) and [505X](../tests/feature_tests/concurrency/505X_opaque_domains_shared_conflict/main.rg) | After two erased transfers from one domain, destroying the other owner during a write loan depends on its capture. |
+
+The graph control compares a joint opening with two serial openings
+from six owners. Both produce the same symbolic permutation and residual.
+The control fixes the second choice first and checks the five possible
+first choices, both complete selected tuples and the residual count.
+
+The matrix adds 469–472 and 504–505. It executed 35 positives and
+rejected 50 negatives at the intended use. The 14 blocked positives
+and 5 blocked negatives were unchanged from `80273d94e`. The separate
+program run exercised 473 both natively and in the VM.
+
 #### Limits of exact populations
 
-Each domain is homogeneous. An invocation can open one independently
-observable member **per distinct root**. If two formal demands resolve
-to the same root, reject the unsupported cut before consuming either.
-Serial reuse after proven exhaustion works. A close through one formal
-followed by insertion through another still needs ordered substitution
-when the formals coincide. Test it with both bindings and keep the new
-member live on the shared path. Do not combine incompatible post-values
-by their output order. Guarded exits
+Each domain is homogeneous. Private tuple carriers can be reused across
+edges. The working frame can reserve an input per potential demand,
+while the published boundary retains only observed tuples. The number of
+demands is finite per summary. It provides no induction rule for growth
+on a back edge. A fresh insertion mixed with an arbitrary incoming tail
+cannot be sampled by drawing only from that tail. Competing retained
+versions of the same root remain unsupported. Guarded exits
 can add different numbers of members. A union of possible dependencies can still demand
 separation from an infeasible combination of unresolved arms. Exclude open
 changes at erasure, foreign and execution boundaries without

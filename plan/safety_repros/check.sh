@@ -142,6 +142,13 @@ probe "$t/ownership/467X_opaque_domains_overlap" 'seal(right)' 'opaque storage m
 probe "$t/ownership/468X_opaque_domains_missing_member" 'pair ::= row.withdraw' 'opaque storage has no retained value to extract'
 probe "$t/concurrency/502_opaque_domains_loan"
 probe "$t/concurrency/503X_opaque_domains_conflict" 'self&.counter& = self&.counter&' "$pending_read" "$t/_support/opaque_row/row.rg"
+# One actual storage version, multiple formal demands and a single residual.
+probe "$t/ownership/469_opaque_domains_reopen"
+probe "$t/ownership/470X_opaque_domains_shared_missing" 'items ::= row.drain_pair' 'opaque storage has no retained value to extract'
+probe "$t/ownership/471X_opaque_domains_early_close" 'trusted_opaque_mark_empty(left)' 'opaque storage still contains a live value'
+probe "$t/ownership/472X_opaque_domains_shared_remainder" 'trusted_opaque_mark_empty(source)' 'opaque storage still contains a live value' "$t/_support/opaque_row/domains.rg"
+probe "$t/concurrency/504_opaque_domains_shared_loan"
+probe "$t/concurrency/505X_opaque_domains_shared_conflict" 'self&.counter& = self&.counter&' "$pending_read" "$t/_support/opaque_row/row.rg"
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/03_shared_readers"
 probe "$t/concurrency/05_failed_submit"

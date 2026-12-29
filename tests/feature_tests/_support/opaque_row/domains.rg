@@ -21,3 +21,15 @@ withdraw := (.left: $&Allocation, .right: $&Allocation) -> (.value: Pair) {
     y ::= take(right, 0).value
     value = Pair(~x, ~y)
 }
+
+-- Parameter order deliberately differs from consumption order.
+take_both := (.right: $&Allocation, .source: $&Allocation) -> (.value: Pair) {
+    x ::= returned(source, 0).value
+    y ::= take(right, 1).value
+    trusted_opaque_mark_empty(source)
+    value = Pair(~x, ~y)
+}
+
+drain_pair := (.owner: $&Allocation) -> (.value: Pair) {
+    value = take_both(owner, owner).value
+}

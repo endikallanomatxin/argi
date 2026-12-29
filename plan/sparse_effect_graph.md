@@ -713,12 +713,35 @@ Repeat the interface for each [domain actually used](safety_consolidation.md#ind
 An exact copy of a reference carries its place and its evaluated snapshot
 separately. A hidden input need not precede all function-private coordinates.
 Classify it by the publication map and check conservation against the
-original root before renumbering. Prepare the disjoint set of demanded
-roots in one graph and freeze once before applying the call. Each member
-is validated at its own ordered occupancy requirement. A vacant second
-carrier cannot borrow the first one's occupancy. The number of openings
-is independent of the number of possible choices within the roots.
-Refining correlated draws can still distinguish many assignments.
+original root before renumbering.
+
+For each actual domain D and a path with k entry demands, write
+`D = {x₁} ⊎ … ⊎ {xₖ} ⊎ R`. The x's are occurrences. They need not
+have different captures. One tuple schema describes their layout.
+Each tuple owns separate graph coordinates and all share one residual R.
+An inactive demand makes no selection on that path. Projection drops
+unused tuples as whole values.
+
+Bind demands to ordered occupancy checks when connecting the edge.
+Within each actual root, advance one cut in this order even when two
+different formal roots map to it. A check for emptiness blocks every
+later entry draw from that root. Leave its destination vacant so that
+the earlier check sees the undrained population and the later use, if
+reached, fails at its own requirement. Insertions after exhaustion use
+the new version. Prepare all cuts in one graph and freeze once. Refining
+correlated draws can still distinguish many assignments.
+
+For a shared root, thread the domain observation through checked
+bind-if-vacant operations. Invalidation ends this forwarding. Never
+infer that two sites alias from equal *values* of vacant witnesses.
+Resolve the retained interval as a unit (endpoint, bound, residual and
+retention bit). Forwarding is neutral and repeated close is idempotent.
+A single retained producer can survive other closes because use of a
+different role while it remains active carries an identity-separation
+obligation. This guard must hold on the path before installing any
+outputs. Two competing retained producers remain unsupported. If
+`empty(R)` was checked, `{x} ⊎ R` reduces to `{x}` on the continuation.
+The check itself survives, including on paths without a normal exit.
 
 Exhaustion is a partial identity. On an empty root it succeeds. A
 member or nonempty permutation suffix fails immediately, independently

@@ -362,7 +362,7 @@ pub const EffectSummary = struct {
             var terms = try self.copyTerms(allocator, prefix, null, null, null, null);
             errdefer terms.deinit(allocator);
             _ = try terms.reduce(self, allocator);
-            return .{ .terms = terms, .passes = try terms.recordChecks(self, allocator, prefix, &.{}) };
+            return .{ .terms = terms, .passes = try terms.recordChecks(self, allocator, prefix, .{}) };
         }
 
         // Import a frozen predecessor once, including its ordered facts.
@@ -1340,7 +1340,11 @@ pub const EffectSummary = struct {
                 }
             }
 
-            fn recordChecks(copy: *const TermCopy, builder: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, openings: []const Opening) !bool {
+            fn recordChecks(copy: *const TermCopy, builder: *Builder, allocator: std.mem.Allocator, source: *const EffectSummary, context: struct {
+                openings: []const Opening = &.{},
+                shared: []SharedPopulation = &.{},
+                binding: ?[]const u32 = null,
+            }) !bool {
                 for (source.checks.items) |check| {
                     var bound = check;
                     bound.operand = try builder.reduceDecisionRoot(allocator, copy.root(check.operand));
@@ -1348,7 +1352,16 @@ pub const EffectSummary = struct {
                     // The ordered occupancy requirement activates just
                     // its own selected member. Other arguments may be
                     // guarded out or fail before reaching their demand.
-                    const active = Opening.forCheck(openings, source, check);
+                    const active = Opening.forCheck(context.openings, source, check);
+                    if (context.shared.len != 0) {
+                        if (check.use == .invalidate) {
+                            for (context.shared) |*group| group.witness = .{ null, null };
+                        } else if ((check.use == .match_if_present or check.use == .predicate) and check.expected and check.other != null) {
+                            const term = source.nodes.items[@intFromEnum(check.operand)];
+                            if (term == .input) for (context.shared) |*group|
+                                group.observe(context.binding.?[term.input], &bound);
+                        }
+                    }
                     if (active) |slot| bound.origin = slot.missing;
                     if (!try builder.recordCheck(allocator, bound)) return false;
                     if (active) |slot| if (!try slot.validate(allocator, builder)) return false;
@@ -2548,7 +2561,7 @@ pub const EffectSummary = struct {
                 } else output.* = try project(&builder, allocator, d.name, d.rank, remaining.items);
             }
             if (!found) return error.InvalidInterface;
-            if (try copy.recordChecks(&builder, allocator, graph, &.{}) and graph.has_normal_exit) {
+            if (try copy.recordChecks(&builder, allocator, graph, .{}) and graph.has_normal_exit) {
                 builder.effect.checks_only = graph.checks_only;
                 for (graph.outputs.items) |id| try builder.effect.outputs.append(allocator, copy.root(id));
             } else builder.stop();
@@ -2815,6 +2828,31 @@ pub const EffectSummary = struct {
             count += 1;
         }
         return .{ .count = count, .entry = null };
+    }
+
+    // Two co-bound roles can produce empty(R) and {x,...} + R.
+    // On the continuation only, fold the proven empty suffix. Keep
+    // the original requirement on R, including on non-returning paths.
+    fn afterExhaustion(allocator: std.mem.Allocator, builder: *Builder, root: Id) !Id {
+        const graph = &builder.effect;
+        const extent = try graph.populationExtent(root);
+        const port = extent.entry orelse return root;
+        if (!graph.requiresEmpty(port)) return root;
+        const prefix = try allocator.alloc(Id, extent.count);
+        defer allocator.free(prefix);
+        var tail = root;
+        for (prefix) |*member| {
+            const row = graph.nodes.items[@intFromEnum(tail)].member;
+            member.* = row[0];
+            tail = row[1];
+        }
+        var result: Id = .no;
+        var i = prefix.len;
+        while (i != 0) {
+            i -= 1;
+            result = try builder.intern(allocator, .{ .member = .{ prefix[i], result } });
+        }
+        return result;
     }
 
     fn memberCount(self: *const EffectSummary) !usize {
@@ -3390,9 +3428,11 @@ pub const EffectSummary = struct {
         positional: bool = false,
         unchanged: bool = false,
         live: ?std.DynamicBitSetUnmanaged = null,
+        shared: std.ArrayList(SharedPopulation) = .empty,
 
         fn deinit(self: *BindingPlan, allocator: std.mem.Allocator) void {
             if (self.live) |*roots| roots.deinit(allocator);
+            self.shared.deinit(allocator);
         }
     };
 
@@ -3426,8 +3466,9 @@ pub const EffectSummary = struct {
         defer regions.deinit(allocator);
         var backing_slots: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer backing_slots.deinit(allocator);
-        const Update = enum { forwarded, exhausted, changed };
-        var independent_slots: std.AutoHashMapUnmanaged(u64, Update) = .empty;
+        var plan: BindingPlan = .{};
+        errdefer plan.deinit(allocator);
+        var independent_slots: std.AutoHashMapUnmanaged(u64, usize) = .empty;
         defer independent_slots.deinit(allocator);
         for (self.ports, binding, 0..) |formal, index, ordinal| {
             if (ordinal < origins.len and origins[ordinal] != null) {
@@ -3496,26 +3537,15 @@ pub const EffectSummary = struct {
                     const result = ordinal >= input_count and (formal.kind == .value_custody or formal.kind == .value_generation);
                     const key = @as(u64, index) | (@as(u64, @intFromBool(result)) << 32);
                     const slot = try independent_slots.getOrPut(allocator, key);
-                    // Exhaustion on a checked role discharges no member. It
-                    // is idempotent on an empty input. Only coalesce two
-                    // such effects; never an opening or a populated result.
-                    const update: Update = if (self.exitEntryCoordinate(ordinal) == @as(u32, @intCast(ordinal)))
-                        .forwarded
-                    else if (formal.kind == .remainder and call.domain_frame and call.openings.len == 0 and
-                        self.has_normal_exit and self.outputs.items[ordinal] == .no and self.requiresEmpty(ordinal) and
-                        ordinal + 1 < input_count and self.ports[ordinal + 1].kind == .local_control and
-                        self.ports[ordinal + 1].region == formal.region and self.exitIsBooleanConstant(ordinal + 1, false))
-                        .exhausted
-                    else
-                        .changed;
-                    if (slot.found_existing) switch (formal.kind) {
+                    if (!slot.found_existing) {
+                        slot.value_ptr.* = ordinal;
+                    } else switch (formal.kind) {
                         .acquisition_receipt, .execution_receipt => return error.ConflictingReceiptBindings,
-                        .remainder => if (update == .changed or slot.value_ptr.* != update) {
-                            return error.UnsupportedOpaquePayload;
-                        },
-                        else => if (update == .changed or slot.value_ptr.* == .changed) return error.UnsupportedProjection,
-                    };
-                    slot.value_ptr.* = update;
+                        .remainder => if (call.domain_frame) {
+                            try self.mergePopulation(allocator, &plan, binding, slot.value_ptr.*, ordinal);
+                        } else if (!self.exitForwardsEntry(ordinal) or !self.exitForwardsEntry(slot.value_ptr.*)) return error.UnsupportedOpaquePayload,
+                        else => if (!self.exitForwardsEntry(ordinal) or !self.exitForwardsEntry(slot.value_ptr.*)) return error.UnsupportedProjection,
+                    }
                 },
                 else => {},
             }
@@ -3550,11 +3580,78 @@ pub const EffectSummary = struct {
             live = try self.checkLocalProjection(allocator, if (partial) input_count else self.ports.len, binding, .{ .origins = origins });
         }
 
-        return .{ .unchanged = self.identity and !has_linear_results, .live = live };
+        plan.unchanged = self.identity and !has_linear_results;
+        plan.live = live;
+        return plan;
+    }
+
+    // A non-injective call binding creates one join per actual
+    // population. All checks still run, including terminal ones. Only
+    // the retained post-state needs a producer on a normal continuation.
+    const SharedPopulation = struct {
+        root: u32,
+        producer: usize,
+        witness: [2]?Id = .{ null, null },
+
+        // bind-if-vacant is directional. After it succeeds a later
+        // access through an alias sees the installed observation. Use
+        // the mapped slot, never equality of two possibly vacant terms.
+        fn observe(self: *SharedPopulation, actual: u32, bound: *Check) void {
+            const start = self.root - PopulationHeader.witnesses;
+            if (actual < start or actual >= start + self.witness.len) return;
+            const installed = &self.witness[actual - start];
+            if (installed.*) |prior| bound.operand = prior;
+            if (bound.use == .match_if_present) installed.* = bound.other;
+        }
+
+        fn frames(self: SharedPopulation, port: u32, formal: usize) bool {
+            const start = self.root - PopulationHeader.endpoints;
+            if (port < start or port > self.root + 1) return false;
+            return formal != self.producer - PopulationHeader.endpoints + (port - start);
+        }
+    };
+
+    const Retention = enum { framed, closed, retained };
+
+    fn retention(self: *const EffectSummary, root: usize) !Retention {
+        if (root < PopulationHeader.endpoints or root + 1 >= self.ports.len or
+            self.ports[root + 1].kind != .local_control or self.ports[root + 1].region != self.ports[root].region)
+            return error.InvalidInterface;
+        if (self.exitForwardsEntry(root) and self.exitForwardsEntry(root + 1)) return .framed;
+        if (self.exitIsBooleanConstant(root + 1, true)) return .retained;
+        if (self.outputs.items[root] == .no and self.requiresEmpty(root) and self.exitIsBooleanConstant(root + 1, false))
+            return .closed;
+        return error.UnsupportedOpaquePayload;
+    }
+
+    // Passing the tail through is neutral. Closing it is idempotent.
+    // A surviving insertion must follow every aliased close on a normal
+    // path: LifetimeFrame.access guards every use during a live interval.
+    // Never choose between competing retained versions by argument order.
+    fn mergePopulation(self: *const EffectSummary, allocator: std.mem.Allocator, plan: *BindingPlan, binding: []const u32, a: usize, b: usize) !void {
+        const root = binding[a];
+        const width = PopulationHeader.witnesses;
+        if (root < width or a < width or b < width or a + 1 >= binding.len or b + 1 >= binding.len)
+            return error.InvalidInterface;
+        for (binding[a - width .. a + 2], binding[b - width .. b + 2], root - width..) |x, y, actual|
+            if (x != actual or y != actual) return error.InvalidInterface;
+        const group = for (plan.shared.items) |*entry| {
+            if (entry.root == root) break entry;
+        } else create: {
+            const entry = try plan.shared.addOne(allocator);
+            entry.* = .{ .root = root, .producer = a };
+            break :create entry;
+        };
+        if (!self.has_normal_exit) return;
+        const left = try self.retention(group.producer);
+        const right = try self.retention(b);
+        if (left == .retained and right == .retained) return error.UnsupportedOpaquePayload;
+        if (left == .framed or right == .retained) group.producer = b;
     }
 
     const CallBinding = struct {
         domain_frame: bool = false,
+        shared: []SharedPopulation = &.{},
         openings: []const Opening = &.{},
         worker: ?FunctionId = null,
         input_count: usize,
@@ -3622,8 +3719,11 @@ pub const EffectSummary = struct {
         _ = try imported.reduce(builder, allocator);
         builder.diagnostic_binding = diagnostics;
         defer builder.diagnostic_binding = null;
-        if (!try imported.recordChecks(builder, allocator, self, if (call) |binding| binding.openings else &.{}))
-            return builder.stop();
+        if (!try imported.recordChecks(builder, allocator, self, .{
+            .openings = if (call) |bound| bound.openings else &.{},
+            .shared = if (call) |bound| bound.shared else &.{},
+            .binding = substitution,
+        })) return builder.stop();
         if (!self.has_normal_exit) {
             if (call) |options| if (options.origins.len != 0) {
                 if (!try self.bindLifetimes(allocator, substitution.?, options, builder, &imported))
@@ -3693,7 +3793,7 @@ pub const EffectSummary = struct {
         // candidates is bounded by the callee interface, even in a wide frame.
         var exits: std.AutoArrayHashMapUnmanaged(u32, Id) = .empty;
         defer exits.deinit(allocator);
-        for (binding, self.outputs.items, 0..) |port, output, formal| {
+        stage: for (binding, self.outputs.items, 0..) |port, output, formal| {
             if (port == absent_input or port == discarded_result or port == symbolic_storage or boundControl(port) != null) continue;
             // A bound entry supplies a view for the callee. Never install
             // that view as the physical region's unchanged post-state.
@@ -3712,7 +3812,12 @@ pub const EffectSummary = struct {
                         return builder.stop();
                 }
             }
-            const candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
+            if (call) |context| for (context.shared) |group| {
+                if (group.frames(port, formal)) continue :stage;
+            };
+            var candidate = try builder.reduceDecisionRoot(allocator, imported.root(output));
+            if (kind == .remainder and call != null and call.?.shared.len != 0)
+                candidate = try afterExhaustion(allocator, builder, candidate);
             // An exact place can still be reached through a bounded
             // observation. Validate its physical post-value only after
             // the caller has resolved the alias decisions.
@@ -5751,7 +5856,7 @@ pub const EffectSummary = struct {
                         slot.* = coordinates.get(.{ .region = temporary, .kind = output.kind }) orelse return error.InvalidInterface;
                 }
             }
-            const binding: CallBinding = .{
+            var binding: CallBinding = .{
                 .input_count = call.input_count,
                 .diagnostic = call.result_vacancy,
                 .openings = openings,
@@ -5761,6 +5866,7 @@ pub const EffectSummary = struct {
             };
             var plan = try callee.planBinding(allocator, prefix.ports, mapping, prefix, binding);
             defer plan.deinit(allocator);
+            binding.shared = plan.shared.items;
             const entry_checks = prefix.checks.items.len;
             const changed = !plan.unchanged and !(plan.positional and callee.identity);
             if (changed) {
@@ -5816,6 +5922,13 @@ pub const EffectSummary = struct {
         }
         return true;
     }
+
+    pub const PopulationHeader = struct {
+        // Endpoint and bound observations travel with the retained version.
+        const endpoints = 4;
+        pub const witnesses = 2 + endpoints;
+        pub const width = witnesses + 2;
+    };
 
     /// Retained observations are ordinary graph roots. The closed interval
     /// starts with the domain witness and ends with the retention predicate.
@@ -5943,9 +6056,10 @@ pub const EffectSummary = struct {
     pub const Opening = struct {
         root: u32,
         destination: elementary.Instruction.Bundle,
-        parameter: ?elementary.Instruction.Bundle = null,
+        parameters: []const elementary.Instruction.Bundle = &.{},
         missing: DiagnosticId,
         requirement: ?usize = null,
+        after_close: bool = false,
         validation: ?elementary.Instruction.ObservationAccess.Validation = null,
 
         // Substitution or a refinement can renumber the ordered roots.
@@ -5990,12 +6104,28 @@ pub const EffectSummary = struct {
 
         // Load the detached value from a caller cut without testing it
         // early. Its availability is checked by the consuming operation.
-        fn detach(self: Opening, allocator: std.mem.Allocator, builder: *Builder, parameter: elementary.Instruction.Bundle) !void {
-            try self.refocus(allocator, builder, parameter);
-            const rest = builder.effect.nodes.items[@intFromEnum(builder.effect.outputs.items[self.root])];
+        fn detach(self: Opening, allocator: std.mem.Allocator, builder: *Builder) !void {
+            const graph = &builder.effect;
+            const ports = graph.ports;
+            // Each detached tuple consumes its own occupancy. The tail
+            // represents exactly what remains after all demanded tuples.
+            // Reuse a restored cut only when the old choice is unobservable.
+            const parameter = for (self.parameters) |candidate| {
+                const end = try candidate.end(ports.len);
+                const occupied = for (ports[candidate.start..end], candidate.start..) |property, i| {
+                    if (property.kind == .value_occupied) break i;
+                } else return error.InvalidInterface;
+                if (graph.outputs.items[occupied] == .no) {
+                    try self.refocus(allocator, builder, candidate);
+                    if (graph.outputs.items[occupied] == .no) continue;
+                }
+                const source = graph.nodes.items[@intFromEnum(graph.outputs.items[occupied])];
+                if (source != .input or source.input != occupied) return error.InvalidInterface;
+                break candidate;
+            } else return error.UnsupportedOpaquePayload;
+            const rest = graph.nodes.items[@intFromEnum(graph.outputs.items[self.root])];
             if (rest != .input or rest.input != self.root) return error.UnsupportedOpaquePayload;
             builder.beginStream();
-            const ports = builder.effect.ports;
             const end = try self.destination.end(ports.len);
             var target = self.destination.start;
             for (ports[parameter.start..try parameter.end(ports.len)], parameter.start..) |property, i| {
@@ -6112,14 +6242,44 @@ pub const EffectSummary = struct {
                 if (!callee.has_normal_exit) return 0;
                 n += try callee.memberCount();
             }
-            for (edge.openings) |slot| if (slot.parameter == null) {
+            for (edge.openings) |slot| if (slot.parameters.len == 0) {
                 n -|= 1;
             };
             return n;
         }
 
-        // Open independent roots in one graph. The subsequent call can
-        // demand any of these choices, so freeze the cut just once.
+        // Bind once, before the edge enters the worklist. A call demands
+        // tuples in check order, independently of parameter order. A draw
+        // following a check on the same empty root must see a vacant slot:
+        // preselecting it could make the earlier exhaustion succeed.
+        pub fn bindOpenings(self: *FlowEdge, slots: []Opening) !void {
+            if (self.call_transition) |call| {
+                const effect = self.effect orelse return error.InvalidInterface;
+                var next: usize = 0;
+                for (effect.checks.items) |check| {
+                    if (next == slots.len) break;
+                    if (check.use == .exhausted) {
+                        const node = effect.nodes.items[@intFromEnum(check.operand)];
+                        if (node != .input or node.input >= call.input_count) return error.InvalidInterface;
+                        for (slots[next..]) |*slot| {
+                            if (slot.root == call.coordinates[node.input]) slot.after_close = true;
+                        }
+                    }
+                    const port = effect.requiredValue(check) orelse continue;
+                    for (slots[next..]) |*slot| {
+                        if (slot.requirement != port) continue;
+                        std.mem.swap(Opening, &slots[next], slot);
+                        next += 1;
+                        break;
+                    }
+                }
+                if (next != slots.len) return error.InvalidInterface;
+            }
+            self.openings = slots;
+        }
+
+        // All selections advance the same reaching graph. For a shared
+        // root the next split sees the previous split's complement.
         fn openPopulations(self: FlowEdge, allocator: std.mem.Allocator, prefix: *const EffectSummary, demand: *?Draw.Request) !EffectSummary {
             var builder = try Builder.open(allocator, prefix);
             defer builder.deinit(allocator);
@@ -6141,9 +6301,8 @@ pub const EffectSummary = struct {
                 if (guard >= call.input_count) return error.InvalidInterface;
                 const actual = call.coordinates[guard];
                 const end = try opening.destination.end(prefix.ports.len);
-                if (actual < opening.destination.start or actual >= end or prefix.ports[actual].kind != .value_occupied or
-                    !self.effect.?.requiresValue(guard)) return error.InvalidInterface;
-                if (prefix.outputs.items[opening.root] == .no) {
+                if (actual < opening.destination.start or actual >= end or prefix.ports[actual].kind != .value_occupied) return error.InvalidInterface;
+                if (opening.after_close or prefix.outputs.items[opening.root] == .no) {
                     if (prefix.outputs.items[actual] != .no) return error.InvalidInterface;
                     return;
                 }
@@ -6151,7 +6310,7 @@ pub const EffectSummary = struct {
             // The reaching version determines the cut. Exhaustion can
             // make a caller-relative population concrete mid-function.
             if ((try prefix.populationExtent(prefix.outputs.items[opening.root])).entry != null) {
-                try opening.detach(allocator, builder, opening.parameter orelse return error.InvalidInterface);
+                try opening.detach(allocator, builder);
             } else {
                 try builder.instructionsFrom(allocator, &.{.{
                     .operation = .{ .population = .{ .root = opening.root, .action = .{ .take = opening.destination } } },
@@ -6351,7 +6510,12 @@ pub const EffectSummary = struct {
 
         fn scan(self: Continuation, allocator: std.mem.Allocator, edges: []const FlowEdge) !void {
             for (edges) |edge| {
-                for (edge.openings) |opening| try self.useBundle(opening.destination);
+                for (edge.openings) |opening| {
+                    try self.useBundle(opening.destination);
+                    for (opening.parameters) |parameter| {
+                        @memset(self.last[parameter.start..try parameter.end(self.last.len)], std.math.maxInt(usize));
+                    }
+                }
                 try self.stream(edge.accesses);
                 if (edge.lifetimes) |life| for (life.ranges) |frame| {
                     const last = if (frame.open) std.math.maxInt(usize) else self.position;
@@ -6555,7 +6719,7 @@ pub const EffectSummary = struct {
             if (edge.target >= edges.len) return error.InvalidInterface;
             for (edge.openings, 0..) |opening, i| {
                 for (edge.openings[0..i]) |earlier| {
-                    if (earlier.root == opening.root) return error.UnsupportedOpaquePayload;
+                    if (earlier.destination.start == opening.destination.start) return error.InvalidInterface;
                 }
                 if (opening.root >= ports.len or ports[opening.root].kind != .remainder) return error.InvalidInterface;
                 _ = try opening.destination.end(ports.len);
@@ -11548,7 +11712,7 @@ test "sparse compositional graph checks a copied caller control before publishin
     var copy = try target.copyTerms(allocator, &callee.effect, null, caller.outputs.items, null, null);
     defer copy.deinit(allocator);
     _ = try copy.reduce(&target, allocator);
-    try std.testing.expect(!try copy.recordChecks(&target, allocator, &callee.effect, &.{}));
+    try std.testing.expect(!try copy.recordChecks(&target, allocator, &callee.effect, .{}));
     const publication = try target.sealTerminal(allocator);
     try std.testing.expectEqual(@as(usize, 1), publication.checks.items.len);
     try std.testing.expectEqual(origin, publication.checks.items[0].origin.?);
@@ -16701,6 +16865,27 @@ test "compositional population quotients only the order of hidden occurrences" {
     const again: S.FlowEdge = .{ .target = 0, .openings = &.{other} };
     var pair = try again.openPopulations(a, &symbolic, &request);
     defer pair.deinit(a);
+    // The same two cuts at one call must produce exactly the serial
+    // permutation and complement, even with reversed formal parameters.
+    const formals = [_]Property{ ports[kinds.len], ports[0] };
+    var demands: I.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = formals[1], .action = .{ .require = true } } }, .diagnostic = site },
+        .{ .operation = .{ .property = .{ .target = formals[0], .action = .{ .require = true } } }, .diagnostic = site },
+    } };
+    var callee = try S.publishInstructions(a, &formals, &demands);
+    defer callee.deinit(a);
+    var call: S.FlowEdge = .{ .target = 0, .effect = &callee, .call_transition = .{
+        .input_count = 2,
+        .coordinates = &.{ kinds.len, 0 },
+        .origins = &.{},
+    } };
+    var slots = [_]S.Opening{ other, opening };
+    slots[0].requirement = 0;
+    slots[1].requirement = 1;
+    try call.bindOpenings(&slots);
+    var joint = try call.openPopulations(a, &seeded, &request);
+    defer joint.deinit(a);
+    try std.testing.expect(request == null and try pair.sameEffect(a, &joint));
     for (0..2) |rank| {
         for (0..kinds.len) |j| {
             const projection = pair.nodes.items[@intFromEnum(pair.outputs.items[rank * kinds.len + j])].draw;
