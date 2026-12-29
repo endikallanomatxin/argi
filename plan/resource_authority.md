@@ -641,8 +641,12 @@ a runtime provider lookup to save a static proof.
 The [current finite implementation](safety_consolidation.md#owner-populations-across-calls)
 exposes at most one incoming selection. A helper can return a guarded
 extension of its input remainder by multiple actual bundles. The closing
-frame still enumerates exact splits. The inductive representation below
-must replace this expansion before accepting arbitrary growth.
+frame uses [correlated draws](sparse_effect_graph.md#a-linear-remainder-in-the-graph)
+for a finite population. Binding one rank preserves the other selections
+and the complement. This removes the need to choose each member at
+extraction, while keeping a term for every actual occurrence. The
+inductive representation below must justify replacing those occurrences
+by a bounded description before accepting arbitrary growth.
 
 A closed domain `D` denotes a finite partial map of logical positions
 to actual value bundles. Compile it as one linear responsibility with a

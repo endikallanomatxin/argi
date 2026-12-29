@@ -418,8 +418,11 @@ representation through `trusted_concurrent_view`.
 > Fresh establishment consumes a grant through a private core operation.
 > A library can use `trusted_opaque_move` to initialize a vacant, tracked
 > owner position. Its captures and remaining cleanup obligations follow
-> the value. Transfer of a nonplain payload into an anonymous population
-> through `trusted_opaque_move_in` remains unsupported.
+> the value. A homogeneous population can also retain owners and
+> observations through `trusted_opaque_move_in`. Taking two distinct
+> members gives no evidence that their references are disjoint.
+> Growth without a finite bound and multiple independently exposed
+> members of an open domain remain outside the supported fragment.
 
 Temporal validity does not prove that an index or offset is inside an object.
 Native array indexing checks bounds and traps on failure. Core collections

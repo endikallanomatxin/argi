@@ -1838,8 +1838,11 @@ committed fixture also checks reversed disposal and an empty outcome.
 
 The [private choice rule](../plan/sparse_effect_graph.md#independent-outcomes-inside-a-frame)
 keeps unrelated decisions out of the path product. The structural
-unit control joins twelve independent private bits into one graph of
-fourteen nodes. Demanding one bit yields two graphs of thirteen nodes
-each. This bounds representation in that control only. The widening
+unit control originally joined twelve independent private bits into
+fourteen nodes. With the shared projection representation the same
+case uses sixteen nodes, including two shared column cells. Demanding
+one bit produces two graphs of fifteen nodes each. Overwriting all
+twelve bits without reading them leaves only the two constants, with
+no refinement. This bounds representation in that control only. The widening
 frame is still copied, and joint demand, distinct earlier failures or
 unresolved aliases can still require many paths.

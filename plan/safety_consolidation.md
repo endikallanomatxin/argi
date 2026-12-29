@@ -689,7 +689,8 @@ tokens, observations and saved control bits travel together. Captures
 can alias. Two occurrences remain distinct even if their payload terms
 are identical. A member term adds one bundle to the multiset. The order
 of links grants no information about positions. A closed extraction
-splits once per possible occurrence and preserves every other occurrence.
+projects one rank of a [private permutation](sparse_effect_graph.md#a-linear-remainder-in-the-graph).
+The selected bundle and the complement share the name of the permutation.
 An empty selection contributes a violation. Check the selected observations
 before use. Keep the origins of the rest reachable for lifetime checks,
 including changes through aliases and on terminal paths.
@@ -719,10 +720,13 @@ N live members in O(NW) product nodes, in addition to the terms referenced
 by their fields. A primitive insertion costs O(W) links and needs one
 reusable private carrier. Ordinary calls substitute the caller's root
 directly. There is no outgoing member register or route per insertion
-site. A split can rebuild O(N) links before the chosen occurrence and
-shares its suffix within the graph. Resolving all N choices can therefore
-take O(N² + NW) link work, apart from graph composition and reduction.
-Holding all results distinct can still expose N! permutations.
+site. A take visits O(NW) fields to project the columns. Identical
+columns share their ordered links across ranks. Keeping K ordinary
+selections alive adds O(KW) projections to O(NW) shared structure.
+This bound excludes derived columns, the rest of the graph and any
+refinements. Each derived column can add O(N) links. Fixing one rank
+touches the matching columns and currently copies the input DAG.
+Exporting all distinguishable results can still expose N! permutations.
 
 For a cyclic flow sum the maximum positive net addition at each block,
 including the additions on each returning callee alternative and the
@@ -753,6 +757,11 @@ retires a capture after the same wrapper while its owner is still hidden.
 In the graph oracle, three bundles carry distinct parent and child tokens. Each of the
 eight assignments of captures to two counters must yield exactly the six
 permutations of complete bundles. Projecting after only two takes fails.
+[456](../tests/feature_tests/ownership/456_opaque_population_joint_cleanup/main.rg)
+keeps seven members alive across a back edge and destroys them out of
+order. The first and last inserted owners share a counter. The oracle
+also binds rank one before rank zero and checks all remaining candidates
+for the earlier projection.
 
 **Remaining boundary.** One homogeneous domain and at most one independently
 observable selection per open invocation are supported. Guarded exits
@@ -830,16 +839,36 @@ reconstruction. Both peaks remain unchanged. Evaluate the remainder
 abstraction against these peaks and the controls above, separately from
 the cost of each graph composition.
 
-**Next representation gate.** Replace the enumeration of all exact
-splits with a guarded split into one actual member and a remainder.
-Keep the member's observation and optional token on the same selection.
-Two simultaneously extracted members consume distinct positions. To
-justify concurrent use of their captures the proof also needs the
-relation between those captures. Challenge an arbitrary other member
-against the selected one, including an aliasing substitution at a later
-call. A unary set of possible targets loses the distinction between 497
-and 499X. A consumed member must leave the remainder exactly once,
-including on paths that immediately transfer it to a new domain.
+**Closed selection.** The [same graph projections](sparse_effect_graph.md#independent-outcomes-inside-a-frame)
+represent private branches and selection without replacement. The
+outgoing-edge demand scan and per-ordinal opening loop are gone. A
+guard, observation or disposition asks its own question. A proof for
+every row suffices. Otherwise refine a single rank and retry at that
+version of the graph. Choosing an occurrence never implies separation
+of captures. A changed grant still needs a definite target. Keep the
+checks for 497 versus 499X and 500 versus 501X through ordinary and
+erased transfer.
+
+**Next representation gate.** Express the demand for a member on the
+path that consumes it. The open layout currently reserves an incoming
+member if any path takes. That can incorrectly require a member for
+`maybe(empty, false)` when only the true path extracts and restores.
+Layout capacity is not evidence that a call selects a value. Compare
+empty and nonempty domains under each guard, both inline and wrapped.
+Also compare two separate wrappers with one wrapper performing both
+selections. Keep failure before divergence, changes through the first
+capture and an outstanding token visible to the second selection.
+Retire the unconditional open-frame balance check only when each
+returning alternative proves transfer or exact preservation. An
+implementation must not learn which index was selected from syntax.
+
+Keep the current division of responsibility. The provider promises
+that a particular slot belongs to the domain and has the stated
+occupancy. The checker conserves the whole bundle, checks access and
+loan conflicts, tracks the residual obligations and rules out a false
+exhaustion claim when a token remains. A new promise of disjoint
+captures would be false for valid uses of the same collection. No
+additional primitive is needed for closed selection.
 
 Require the [finite interface proof](resource_authority.md#finite-interfaces-for-loops-and-recursion)
 before accepting repeated net growth. Fix roles for the entry, named
@@ -852,12 +881,12 @@ group against the same candidate summaries. A missing proof must
 remain explicit. An iteration count, a vacant register or identical
 published entry sizes cannot discharge these checks.
 
-Retire exact splitting only after the replacement preserves 438–453X
-and 497–501X, composes through wrappers without identifying indices and
-avoids enumerating all possible residual subsets in the one-capture
-series. Compare the peak, visits, total time and memory at fixed N
-while varying K. Include the size of any new symbolic constraints to
-detect moving the expansion into a single graph.
+For the [closed workload](sparse_effect_graph.md#measuring-symbolic-selection)
+compare peak graphs, visits, refinements, columns, live projections,
+total time and memory at fixed N while varying simultaneous uses. Keep
+the exact small oracle at publication. Replace that last expansion
+only with a caller-relative binder that freshens at every invocation
+and can represent every exported correlation under late aliasing.
 
 **Acceptance.** In the [two-owner test](#transfer-and-remainder), reverse
 the selection, alias the captures, refuse the transfer and terminate

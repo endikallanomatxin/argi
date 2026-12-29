@@ -396,14 +396,20 @@ identifies which outcome occurred. Inventing an input would expose
 a private decision. Choosing each differing property independently
 would admit combinations such as an occupied payload with no owner.
 
-Use one private binary choice in the same graph for a pair of outcomes.
-A group of roots `(tag, occupied, custody)` can denote either
-`(true, true, fresh)` or `(false, false, vacant)`. Every member names
-the same decision, independently of whether the tag still exists.
-Decisions with different keys are independent only because the two
-paths agree on everything outside the new tuple. The comparison covers
-all ordered checks and all remaining roots with one fresh-name bijection.
-A boundary hash only proposes partners. Missing one keeps both paths.
+Represent local uncertainty by an ordered column and a projection
+`draw(name, rank, column)`. A name binds a permutation of the rows.
+A binary choice uses just rank zero of two rows. For example, project
+`(true, true, fresh)` and `(false, false, vacant)` into three columns
+with the same name and rank. Losing the tag leaves the other two
+columns correlated. Equal columns share their terms and a uniform
+column reduces to its only value.
+
+Two new decisions may be independent only if the paths agree outside
+the new tuple. The comparison covers all ordered checks and all
+remaining roots under one injective renaming, including any previous
+draws. A boundary hash only proposes partners. Missing one keeps both
+paths. Entry conditions and potential aliasing still use their actual
+predicates. They must not be replaced by independent private names.
 
 * Use the role of the root to decide what may differ. Private tags,
   occupancy, custody and detached observations can vary together. Their
@@ -419,33 +425,34 @@ A boundary hash only proposes partners. Missing one keeps both paths.
   has an injective renaming. Sharing a spelling between exclusive arms
   makes no claim that two live resources coincide. Interning identical
   terms keeps an unchanged selection out of the decision.
-* An unrelated edge forwards the group in the ordinary graph. Before
-  an edge can use a member as an operand, specialize all surviving members
-  of that decision together. A single graph can still denote several
-  outcomes, so it too must lose dead registers when a branch bypasses
-  their last use. Resolve every remaining decision before frame exit
-  or transfer into the cyclic remainder. Each specialized graph goes
-  through ordinary reduction and disposal checks.
-* Invalidation of copies is a structural rewrite. Given a consumed
-  selection `s`, invalidate `choice(k, s, t)` to
-  `choice(k, absent, t)` when `t` is an independent selection. Rewrite
-  the origin and snapshot under the same key. Two absent arms collapse
-  to absence. This operation never needs to know which arm was taken.
-  A read or disposal through the choice does need that information.
-* A private decision is neither an alias test nor an entry condition.
-  It cannot feed an expression or a check while unresolved. Never
-  publish it to the caller, use it to settle custody, or reuse it on a
-  back edge. The two specializations must recover the original pair
-  modulo renaming and projection of dead registers.
+* Transport the selection as data. Pointwise reads and structural
+  invalidation map a column once per distinct row term. Invalidating
+  `s` in the column `[s, t]` gives `[absent, t]` for an independent
+  `t`. Origin and snapshot keep the same name and rank.
+* Ask the actual check. Align columns with the same name and rank,
+  broadcasting ordinary operands. Discharge a check only when each
+  row proves it with the existing facts. A relation used as a decision
+  must have the same known answer for every row. Distinct ranks are
+  **not** evidence of different captures. Never install a fact about
+  one row as a fact about all rows.
+* When an answer depends on the selection, bind just the requested
+  rank in the reaching graph and retry that transition. A cursor owns
+  one shared input per outstanding refinement, irrespective of how many
+  candidates it has left. A failed trial publishes neither effects nor
+  obligations. Each retry removes a row from the requested binder.
+* A private cut currently permits projections at transported roots
+  and at the [remainder](#a-linear-remainder-in-the-graph). An unresolved
+  check, nested projection or change to a physical grant needs a
+  refinement. A surviving public result still needs explicit outcomes.
+  A decision made on a previous visit must never identify a new one.
 
-For independent binary groups this can retain a linear number of
-roots while demand stays local. A block demanding `k` independent groups
-can still visit `2^k` combinations. Different obligations or an exposed
-storage identity can still prevent pairing. This exact local reduction
-preserves the set of possible transitions.
+This replaces the outgoing-edge demand scan. Keep the last-use pass for
+discarding dead private registers, including the case of one graph
+denoting several outcomes. Twelve independent Boolean choices need
+twelve projections, two shared column cells and two constants. Asking
+about one of them leaves the other eleven symbolic. A transition that
+really distinguishes all k decisions can still expose 2^k combinations.
 
-The solver reuses one demand stamp per port. It scans outgoing edges
-once for the block, independently of how many paths expand there.
 Pairing attempts at most one pending partner per incoming path.
 Fingerprinting scans the graph and exact comparison visits pairs of
 terms. Checking address exposure can scan the graph per differing
@@ -701,13 +708,31 @@ when they capture the same storage. The root is linear and cannot be
 copied, set or tested as a Boolean. Projection verifies conservation of
 the original tail on every normal return.
 
-The control-flow edge opening a closed member asks the current graph for
-the available splits. Each split moves one complete occurrence, checks
-occupancy and custody, and relinks the prefix above the unchanged suffix.
-A lifetime query visits the origins of the remaining bundles, including
-members without custody. Empty and unreachable terms die with ordinary
-roots. An open tail still forbids an unaccounted external invalidation.
-The compiler adds no field to the runtime container.
+Opening a closed population assigns rank zero of a fresh permutation
+to the selected tuple. The complement is the suffix of that permutation
+starting at rank one, with a column of complete products. Each subsequent
+take advances this cut by one. Exhaustion is exact even when all other
+projections have died. An empty take remains a failing operation.
+
+Binding rank r to occurrence i substitutes the entire selected row,
+deletes i from every other column of that name, and decrements all ranks
+after r, including the start of the suffix. This is a bijection between
+the permutations with that binding and the permutations of the reduced
+domain. It works when the last selection is queried first. A suffix
+starting at zero is just an unordered population again. The binder
+survives disposal of an earlier rank if any other projection needs it.
+
+Reinserting the first member unchanged into its own complement restores
+the original multiset. Reproject the input and compare the entire interned
+product before folding. A saved observation elsewhere can retain the old
+draw. Reopening the restored population creates a new name. A changed
+token, generation or capture prevents this fold.
+
+A lifetime query may walk the union of possible anchors when proving
+that all survive. This includes members without custody. It can be
+conservative for a partially consumed suffix. An open tail still forbids
+an unaccounted external invalidation. The compiler adds no field to
+the runtime container and requires no new trusted promise about indices.
 
 At a join the fingerprint adds one contribution per occurrence to the
 tail fingerprint. Match complete bundles by fingerprint, then prove all
@@ -759,7 +784,7 @@ Build objects with the same temporary counters, Debug, `--no-cache` and
 
 For six members GlobalSafety took 3,965, 197 and 162 ms respectively.
 CLI peak RSS was 198, 138 and 143 MiB. These are individual runs.
-One stored alternative still requires examining all candidate openings.
+This version examined every candidate despite storing one alternative.
 The [returning control](../tests/feature_tests/ownership/454_opaque_population_refocus/main.rg)
 also exercises replacement, exhaustion and cleanup. The paired
 selections in 500 and 501X preserve the successful erased transfer
@@ -795,9 +820,59 @@ counts show what changed. Without register identities, equal captures
 with independent fresh tokens can coincide up to renaming. All six
 permutations must still exist in the three-member oracle with distinct
 **input** tokens, even if every capture aliases. When the observable
-destinations differ, the peak remains high. The next design must keep
-several selections distinct while allowing their captures to coincide.
+destinations differ, the peak remains high. The measurements precede symbolic draws, which keep multiple
+selections distinct while allowing their captures to coincide.
 Measuring only published exits would hide this cost.
+
+#### Measuring symbolic selection
+
+Use the external [opaque row operations](../tests/feature_tests/_support/opaque_row/row.rg)
+with a borrowed allocation. Insert N owners with distinct local counters.
+Take ascending constant indices and destroy in the same order, in batches
+of K, then mark empty and check every counter. Use two invocations on the
+same heap reservation. Keep the 294-port, 100-block helper identical
+across the three seven-owner configurations except for the ordering
+of takes and cleanup. The compiler has no proof connecting index and row.
+
+The left measurements are from `52fbbc98a`. The right measurements use
+symbolic ranks at `813b8d08d`. Debug, Linux x86-64, Zig 0.16.0, one frontend job, fresh
+frontend and object emission. GlobalSafety covers the whole module.
+RSS is the CLI peak in KiB. Times and RSS are single observations,
+separate from temporary instrumentation of the frame.
+
+| N | K | Peak paths | Visits | GlobalSafety ms | RSS KiB | Column cells | Projections |
+|---|---|---|---|---|---|---|---|
+| 5 | 5 | 60 → 1 | 320 → 29 | 409 → 211 | 137580 → 137860 | 20 | 15 |
+| 7 | 1 | 140 → 1 | 593 → 39 | 841 → 193 | 139532 → 138504 | 28 | 4 |
+| 7 | 2 | 280 → 1 | 1132 → 39 | 1474 → 179 | 144024 → 139024 | 28 | 7 |
+| 7 | 7 | 1260 → 1 | 6580 → 39 | 7184 → 177 | 166760 → 138592 | 28 | 21 |
+
+Count columns and projections separately as maxima over input graphs
+to edge operations, including the cut after opening. All four helpers
+needed zero refinements and had one exit. The maximum node count for
+N = 7 was 296 including the initial interface. This measures live
+terms at cuts, not temporary space inside an operation.
+
+[456](../tests/feature_tests/ownership/456_opaque_population_joint_cleanup/main.rg)
+varies the order, aliases two captures and crosses a loop with all
+seven owners still live. The 287-port helper used one path per header,
+52 visits, 28 column cells and 21 projections at peak, with no refinement.
+The 300-port helper in 500 still needed two refinement requests and
+reached six paths. Its negative control 501X must still fail at the
+conflicting read. Selecting a physical loan holder is a different
+question from disposing of any of several local tokens.
+
+A cycle compares the whole graph up to injective renaming. A carried
+draw denotes the same selection until changed. An opening of a new
+population has a new binder, even at the same program point. Each live
+binder needs a root, its rank is bounded by the originating population
+and a private cut forbids projections nested under other terms. These
+facts bound the selection structure for a bounded population and fixed
+set of row values. They prove neither a bound on all underlying terms
+nor closure under net growth. A nested result that cannot be simplified,
+a mixed obligation or a genuinely observable permutation can still
+force many outcomes. In particular public projection currently expands
+surviving draws before checking the exported interface.
 
 ### Linear transport
 
