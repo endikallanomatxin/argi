@@ -639,6 +639,12 @@ feature first.
   Virtual safety summaries are generated from fixed declarations and cached
   independently of the concrete-summary worklist. Implementation lists serve
   runtime reachability and conformance, never dispatch effect inference.
+  Bind an effects_like capture to its declared receiver slot at the
+  erasure step only. A forwarded public projection keeps its path and
+  a later service call starts its own projection. Resolve the saved
+  observation at use. Capture bindings grant no separation or authority.
+  Only complete types with one non-plain slot on each side permit an
+  implicit match. Reduced port order cannot identify the slot.
   Receiver validity captures the actual erased referent and its generations,
   not the local slot holding a virtual handle. Whole-receiver virtual calls also
   validate external dependencies in mapped opaque storage; reconstructing fields

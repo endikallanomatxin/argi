@@ -7487,21 +7487,21 @@ pub const EffectSummary = struct {
             }
             promised.checks.items = aligned.items;
         }
-        // A lexical backing and a scalar result slot both carry local
-        // names. Match each namespace bijectively. The latter is keyed
-        // by a binding ID and must never alias a public storage region.
+        // Boundary positions have already been matched by their typed
+        // roles. Region numbers are graph-local even for formal captures:
+        // reducing an unused sibling can leave holes in one numbering.
+        // Preserve the alias class and the entire partition of properties.
         if (self.ports.len != other.ports.len) return false;
-        var lexical: Renaming = .{};
-        defer lexical.deinit(allocator);
+        var places: Renaming = .{};
+        defer places.deinit(allocator);
         var slots: Renaming = .{};
         defer slots.deinit(allocator);
         for (self.ports, other.ports) |left, right| {
             if (left.kind != right.kind) return false;
             if (left.kind == .local_control) {
                 if (!try slots.match(allocator, left.region, right.region)) return false;
-            } else if (Property.isLexicalRegion(left.region)) {
-                if (!Property.isLexicalRegion(right.region) or !try lexical.match(allocator, left.region, right.region)) return false;
-            } else if (left.region != right.region) return false;
+            } else if (!Property.sameStorageClass(left.region, right.region) or
+                !try places.match(allocator, left.region, right.region)) return false;
         }
         promised.ports = self.ports;
         // Reduction can replace an unchanged port with a value known on
@@ -16017,6 +16017,26 @@ test "compositional Virtual only a structural omission eliminates an alias edge"
     var writer = try EffectSummary.publishInstructions(a, &ports, &stream_write);
     defer writer.deinit(a);
     try std.testing.expectError(error.UnsupportedProjection, writer.rebind(a, ports[1..], &.{ EffectSummary.absent_role, 0 }));
+}
+
+test "compositional Virtual refinement preserves storage partitions across local numbering" {
+    const a = std.testing.allocator;
+    var empty: elementary.Instruction.Cursor = .{ .remaining = &.{} };
+    const original = [_]Property{ .{ .region = 1, .kind = .occupancy }, .{ .region = 1, .kind = .authority } };
+    var model = try EffectSummary.publishInstructions(a, &original, &empty);
+    defer model.deinit(a);
+    for ([_][2]u32{
+        .{ 7, 7 },                                                         .{ 7, 8 },
+        .{ Property.fieldRegion(1, true), Property.fieldRegion(1, true) }, .{ Property.fieldRegion(1, false), Property.fieldRegion(1, false) },
+        .{ Property.lexicalRegion(1), Property.lexicalRegion(1) },
+    }, 0..) |names, i| {
+        var renamed = original;
+        for (&renamed, names) |*port, name| port.region = name;
+        var provider = try EffectSummary.publishInstructions(a, &renamed, &empty);
+        defer provider.deinit(a);
+        try std.testing.expectEqual(i == 0, try provider.refinesContract(a, &model, &.{}));
+        try std.testing.expectEqual(i == 0, try model.refinesContract(a, &provider, &.{}));
+    }
 }
 
 test "compositional Virtual refinement is directional and respects the obligation frontier" {

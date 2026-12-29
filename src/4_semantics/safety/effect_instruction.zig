@@ -24,6 +24,12 @@ pub const Property = struct {
         return isLexicalRegion(region) or (isField(region) and region & 1 != 0);
     }
 
+    /// Binding a formal place may change its number but cannot change
+    /// its alias frontier or turn a projected place into a root.
+    pub fn sameStorageClass(a: u32, b: u32) bool {
+        return isLexicalRegion(a) == isLexicalRegion(b) and isField(a) == isField(b) and isFramePlace(a) == isFramePlace(b);
+    }
+
     /// The spelling of a port describes its layout, not a second store.
     /// Saved generations and by-value tokens have no alias frontier.
     pub fn storageKind(self: Property) ?Kind {

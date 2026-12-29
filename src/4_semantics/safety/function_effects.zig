@@ -464,6 +464,7 @@ pub const FunctionEffects = struct {
         graph: *const Graph.GlobalSemanticGraph,
         flows: std.AutoHashMapUnmanaged(Graph.GlobalFunctionId, FlowEntry) = .empty,
         failure: ?LoweringFailure = null,
+        captures: ?layout_ports.CaptureIndex = null,
         annotations: ?*@import("annotations.zig").Annotations = null,
 
         pub const LoweringFailure = struct {
@@ -521,6 +522,7 @@ pub const FunctionEffects = struct {
                 allocator.destroy(publication);
             }
             self.flows.deinit(allocator);
+            if (self.captures) |*index| index.deinit(allocator);
         }
 
         pub fn inferFlow(self: *Publisher, function: Graph.GlobalFunctionId) !*const FunctionEffects {
@@ -2003,10 +2005,11 @@ pub const FunctionEffects = struct {
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal, borrow);
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
-                                    const capture: CaptureMode = if (saved_receiver == null or formal.projections.len == 0)
-                                        .ordinary
-                                    else if (guarded.effects.items.len != 0) .optional else .required;
-                                    slot.* = try bindReference(graph, allocator, snapshots.arena, ports.items, callee, port_index, reference, capture, &selected_origins);
+                                    const capture: ?ErasedReceiver = if (saved_receiver != null and formal.projections.len != 0) .{
+                                        .contract = @import("../global/contract_evidence.zig").virtualContractType(graph, invocation.capture.?.call) orelse return error.UnsupportedVirtualRole,
+                                        .optional = guarded.effects.items.len != 0,
+                                    } else null;
+                                    slot.* = try self.bindReference(allocator, snapshots.arena, ports.items, callee, port_index, reference, capture, &selected_origins);
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -2321,7 +2324,7 @@ pub const FunctionEffects = struct {
                                     const reference = try storedPath(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
-                                    slot.* = try bindReference(graph, arena, arena, ports.items, callee, ordinal, reference, .ordinary, &origins);
+                                    slot.* = try self.bindReference(arena, arena, ports.items, callee, ordinal, reference, null, &origins);
                                 }
                                 if (!direct) try retirement.appendSlice(arena, &.{
                                     booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
@@ -6715,7 +6718,7 @@ pub const FunctionEffects = struct {
             const lifecycle = signature.flags.is_deinit and
                 self.graph.contract_conformances.items[proof.selection.conformance].declaration ==
                     @import("../global/standard_contracts.zig").standardDefinition(self.graph, "Deinit");
-            const regions = ContractRegions{ .graph = self.graph, .mappings = proof.domains };
+            const regions = ContractRegions{ .graph = self.graph, .mappings = proof.domains, .captures = proof.captures };
             if (proof.effect_model) |model| {
                 // Static selection can precede completion of the model's types.
                 const receiver = proof.receiver_input_index orelse return error.InvalidInterface;
@@ -6735,13 +6738,13 @@ pub const FunctionEffects = struct {
             var roles = regions;
             roles.model = .{ .input = receiver, .provider = self.graph.fields.items[actual.input.start + receiver].ty };
             try self.verifyMethod(spec, model, contract, roles, .retained);
-            try self.verifyModel(publication, actual.input_bindings, spec, model.input_bindings, receiver, contract.access_bounds);
+            try self.verifyModel(publication, actual.input_bindings, spec, model.input_bindings, receiver, contract.access_bounds, regions.captures);
         }
 
         fn verifyMoves(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, formals: Graph.BindingRange, erased_receiver: ?u32) !void {
             var spec = try self.declaredStorageFlow(contract, formals, erased_receiver);
             defer spec.deinit(self.allocator);
-            self.verifyModel(publication, signature.input_bindings, &spec, formals, erased_receiver, &.{}) catch |err| switch (err) {
+            self.verifyModel(publication, signature.input_bindings, &spec, formals, erased_receiver, &.{}, &.{}) catch |err| switch (err) {
                 error.ContractModelNotProven, error.UnsupportedVirtualRole => return error.ContractRelocationNotProven,
                 else => return err,
             };
@@ -6822,7 +6825,7 @@ pub const FunctionEffects = struct {
             const methods = graph.virtual_registry_refs.items[descriptor.safety_methods.start..][0..descriptor.safety_methods.len];
             const implementations = graph.function_refs.items[descriptor.methods.start..][0..descriptor.methods.len];
             if (methods.len != implementations.len) return error.InvalidInterface;
-            const regions = ContractRegions{ .graph = graph, .mappings = descriptor.domains };
+            const regions = ContractRegions{ .graph = graph, .mappings = descriptor.domains, .captures = descriptor.captures };
             for (methods, implementations) |registry, implementation| {
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
@@ -6933,7 +6936,7 @@ pub const FunctionEffects = struct {
 
         // Refinement is inclusion of complete normal and violating effects.
         // Match parameter positions and paths, never local binding names.
-        fn verifyModel(self: *Publisher, actual: *const FunctionEffects, body: Graph.BindingRange, spec: *const FunctionEffects, model: Graph.BindingRange, receiver: ?u32, bounds: []const AccessBound) !void {
+        fn verifyModel(self: *Publisher, actual: *const FunctionEffects, body: Graph.BindingRange, spec: *const FunctionEffects, model: Graph.BindingRange, receiver: ?u32, bounds: []const AccessBound, bindings: []const @import("../primitives/schema.zig").ReceiverCapture) !void {
             const graph = self.graph;
             if (actual.worker != null or spec.worker != null or spec.open_domains.len != 0 or
                 body.len != model.len or actual.results.len != spec.results.len or actual.open_domains.len != 0 or (receiver != null and receiver.? >= body.len))
@@ -6953,16 +6956,34 @@ pub const FunctionEffects = struct {
             if (actual.outputs.len > spec.outputs.len or (omitted == null and actual.outputs.len != spec.outputs.len)) return error.UnsupportedVirtualRole;
             var granted: std.ArrayList(u32) = .empty;
             defer granted.deinit(self.allocator);
+            // Match each public component to its declared private slot.
+            // Rebase the model only if the two reduced layouts disagree.
+            var permutation: std.ArrayList(Property) = .empty;
+            defer permutation.deinit(self.allocator);
             for (actual.inputs, 0..) |left, port| {
-                const right = spec.inputs[if (omitted) |role| role.source(port) else port];
                 const index = std.mem.indexOfScalar(Graph.GlobalBindingId, a, left.binding) orelse return error.ContractModelNotProven;
+                const from = if (omitted) |role| role.source(port) else port;
+                const right = spec.inputs[from];
                 if (index >= b.len or b[index] != right.binding) return error.UnsupportedVirtualRole;
-                if (receiver != null and index == receiver.? and left.projections.len != 0) {
-                    if (!sameProperty(left, right)) return error.UnsupportedVirtualRole;
-                    if (layout_ports.Capture.role(graph, right, spec.inputs)) |capture| {
-                        if (left.projections[0] != .dereference) return error.ContractCaptureNotProven;
+                if (receiver != null and index == receiver.? and right.projections.len != 0) {
+                    if (layout_ports.Capture.role(graph, right, spec.inputs)) |key| {
+                        var capture = key;
+                        capture.mapping = .{ .proof = bindings };
                         const direct = if (omitted) |role| role.direct != null else false;
-                        if (!capture.accepts(left, 1, direct)) return error.ContractCaptureNotProven;
+                        const to = for (actual.inputs, 0..) |candidate, i| {
+                            if (omitted != null and i != port) continue;
+                            if (candidate.binding != left.binding or !sameProperty(candidate, right)) continue;
+                            if (candidate.projections.len == 0 or candidate.projections[0] != .dereference) continue;
+                            if (capture.accepts(candidate, 1, direct)) break i;
+                        } else return error.ContractCaptureNotProven;
+                        if (to != port) {
+                            if (permutation.items.len == 0) {
+                                try permutation.ensureTotalCapacity(self.allocator, spec.inputs.len + spec.outputs.len);
+                                for (spec.inputs) |input| permutation.appendAssumeCapacity(input.property);
+                                for (spec.outputs) |output| permutation.appendAssumeCapacity(output.property);
+                            }
+                            permutation.items[to] = right.property;
+                        }
                     } else if (!samePort(left, right) or
                         !@import("../global/types.zig").equal(graph, try layout_ports.declaredType(graph, left), try layout_ports.declaredType(graph, right))) return error.UnsupportedVirtualRole;
                 } else if (!samePort(left, right)) return error.UnsupportedVirtualRole;
@@ -6982,10 +7003,12 @@ pub const FunctionEffects = struct {
             if (actual.effects.effects.items.len == 0) return;
             var reduced: EffectSummary.Closure = if (omitted) |role|
                 try role.omitted(self.allocator, spec.effects.effects.items, spec.inputCount(), actual.effects.effects.items[0].ports)
+            else if (permutation.items.len != 0)
+                try spec.effects.projectUnusedInputs(self.allocator, permutation.items)
             else
                 .{};
             defer reduced.deinit(self.allocator);
-            const candidates = if (omitted == null) spec.effects.effects.items else reduced.effects.items;
+            const candidates = if (omitted == null and permutation.items.len == 0) spec.effects.effects.items else reduced.effects.items;
             for (actual.effects.effects.items) |*effect| {
                 for (candidates) |*allowed| {
                     if (try effect.refinesContract(self.allocator, allowed, granted.items)) break;
@@ -7504,9 +7527,10 @@ pub const FunctionEffects = struct {
             return EffectSummary.discarded_result;
         }
 
-        const CaptureMode = enum { ordinary, required, optional };
+        const ErasedReceiver = struct { contract: Graph.GlobalTypeId, optional: bool };
 
-        fn bindReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, arena: std.mem.Allocator, ports: []const Property, callee: *const FunctionEffects, ordinal: usize, reference: ReferenceOperand, capture: CaptureMode, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
+        fn bindReference(self: *Publisher, allocator: std.mem.Allocator, arena: std.mem.Allocator, ports: []const Property, callee: *const FunctionEffects, ordinal: usize, reference: ReferenceOperand, capture: ?ErasedReceiver, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
+            const graph = self.graph;
             const inputs = callee.inputs;
             const formal = inputs[ordinal].property;
             if (formal.kind == .authority) {
@@ -7523,14 +7547,19 @@ pub const FunctionEffects = struct {
                 }
             }
             var selected = reference;
-            if (capture != .ordinary or inputs[ordinal].receiver_role != null) {
+            if (capture != null or inputs[ordinal].receiver_role != null) {
                 if (reference.through) |member| {
-                    if (layout_ports.Capture.role(graph, inputs[ordinal], inputs)) |key|
+                    if (layout_ports.Capture.role(graph, inputs[ordinal], inputs)) |role| {
+                        var key = role;
+                        if (capture) |receiver| key.contract = receiver.contract;
+                        if (self.captures == null) self.captures = try layout_ports.CaptureIndex.init(self.allocator, graph);
+                        key.mapping = .{ .dispatch = &self.captures.? };
                         selected.through = try member.withCapture(arena, key);
+                    }
                 }
             }
             const slot = try bindObservation(allocator, ports, inputs, 0, inputs.len, ordinal, selected, origins);
-            if ((capture == .optional or inputs[ordinal].receiver_role != null) and origins.items.len != 0) {
+            if (((capture != null and capture.?.optional) or inputs[ordinal].receiver_role != null) and origins.items.len != 0) {
                 if (origins.items[ordinal]) |*selection| selection.receiver_capture = graph;
             }
             return slot;

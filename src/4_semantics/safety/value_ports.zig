@@ -31,9 +31,56 @@ pub fn sameProjectionPath(left: []const Projection, right: []const Projection) b
     return true;
 }
 
-/// A public capture names a field in the safety shape. Only plain
-/// siblings disappear. In particular two observations of the same type
-/// remain distinct even if one of them reduced out of a publication.
+const types = @import("../global/types.zig");
+const Binding = @import("../primitives/schema.zig").ReceiverCapture;
+
+/// Only records the projection fixed at erasure. No callee, observed
+/// value, permission or result is selected by this index.
+pub const CaptureIndex = struct {
+    const Key = struct { contract: Graph.GlobalTypeId, record: u32, role: u32 };
+    const Context = struct {
+        graph: *const Graph.GlobalSemanticGraph,
+
+        pub fn hash(_: Context, key: Key) u64 {
+            // Different instantiations can share the model and the record.
+            // Compare all associated arguments, even for relocated type IDs.
+            return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u32{ key.record, key.role }));
+        }
+
+        pub fn eql(ctx: Context, a: Key, b: Key) bool {
+            return a.record == b.record and a.role == b.role and types.equal(ctx.graph, a.contract, b.contract);
+        }
+    };
+    projections: std.HashMapUnmanaged(Key, u32, Context, 80) = .empty,
+
+    pub fn deinit(self: *CaptureIndex, allocator: std.mem.Allocator) void {
+        self.projections.deinit(allocator);
+    }
+
+    pub fn init(allocator: std.mem.Allocator, graph: *const Graph.GlobalSemanticGraph) !CaptureIndex {
+        var index: CaptureIndex = .{};
+        errdefer index.deinit(allocator);
+        for (graph.virtualizes.items) |descriptor| {
+            if (descriptor.captures.len == 0) continue;
+            const record = types.fields(graph, descriptor.concrete_type) orelse return error.InvalidInterface;
+            const handle = graph.semanticType(descriptor.virtual_type);
+            if (handle != .virtual) return error.InvalidInterface;
+            for (descriptor.captures) |binding| {
+                const entry = try index.projections.getOrPutContext(allocator, .{
+                    .contract = handle.virtual,
+                    .record = record.start,
+                    .role = binding.role,
+                }, .{ .graph = graph });
+                if (entry.found_existing and entry.value_ptr.* != binding.field) return error.UnsupportedVirtualRole;
+                entry.value_ptr.* = binding.field;
+            }
+        }
+        return index;
+    }
+};
+
+/// The model names the role. Its binding selects a slot, never the
+/// referent or the version currently held in that slot.
 pub const Capture = struct {
     const Port = ValuePort(GlobalBindingId);
     graph: *const Graph.GlobalSemanticGraph,
@@ -41,6 +88,12 @@ pub const Capture = struct {
     fields: []const Projection,
     suffix: []const Projection = &.{},
     terminal: ?Graph.GlobalTypeId = null,
+    contract: ?Graph.GlobalTypeId = null,
+    mapping: union(enum) {
+        proof: []const Binding,
+        region: []const Binding,
+        dispatch: *const CaptureIndex,
+    } = .{ .proof = &.{} },
 
     /// Only the receiver is erased. Beyond its first reference, normal
     /// typed projections resume. Keep that boundary through wrappers.
@@ -48,7 +101,8 @@ pub const Capture = struct {
         const path = port.projections;
         var ty = graph.binding(port.binding).ty;
         for (path, 0..) |step, i| {
-            const erased = step == .dereference and shape.describe(graph, ty) == .virtual;
+            const carrier = shape.describe(graph, ty);
+            const erased = step == .dereference and carrier == .virtual;
             ty = if (erased) port.receiver_role orelse return null else shape.projectedType(graph, ty, step) orelse return null;
             if (step != .dereference or (port.receiver_role != null and !erased)) continue;
             const start = i + 1;
@@ -66,6 +120,7 @@ pub const Capture = struct {
             return .{
                 .graph = graph,
                 .receiver = ty,
+                .contract = if (erased) carrier.virtual else null,
                 .fields = path[start..end],
                 .suffix = path[end..],
                 .terminal = if (terminal) |target| declaredType(graph, target) catch null else null,
@@ -90,16 +145,29 @@ pub const Capture = struct {
         return terminal;
     }
 
-    fn field(self: Capture, ty: *Graph.GlobalTypeId, step: Projection) ?usize {
-        const record = shape.describe(self.graph, ty.*);
-        if (step != .field or record != .record or step.field >= record.record.len) return null;
-        const fields = self.graph.fields.items[record.record.start..][0..record.record.len];
-        ty.* = fields[step.field].ty;
-        var index: usize = 0;
-        for (fields[0..step.field]) |sibling| {
-            if (!shape.isPlainValue(self.graph, sibling.ty)) index += 1;
+    fn onlyRole(graph: *const Graph.GlobalSemanticGraph, record: Graph.FieldRange, selected: u32) bool {
+        for (graph.fields.items[record.start..][0..record.len], 0..) |field, i| {
+            if (i != selected and !shape.isPlainValue(graph, field.ty)) return false;
         }
-        return index;
+        return true;
+    }
+
+    fn corresponds(self: Capture, model: Graph.GlobalTypeId, role_index: u32, actual: Graph.GlobalTypeId, field: u32) bool {
+        const public = types.fields(self.graph, model) orelse return false;
+        const private = types.fields(self.graph, actual) orelse return false;
+        const id = public.start + role_index;
+        switch (self.mapping) {
+            .proof, .region => |bindings| for (bindings) |binding| {
+                if (binding.role == id) return binding.field == field;
+            },
+            .dispatch => |index| {
+                const key: CaptureIndex.Key = .{ .contract = self.contract orelse return false, .record = private.start, .role = id };
+                if (index.projections.getContext(key, .{ .graph = self.graph })) |bound| return bound == field;
+            },
+        }
+        // A singleton has only one possible binding. Inspect the complete
+        // types before publication can discard an unused observation.
+        return onlyRole(self.graph, public, role_index) and onlyRole(self.graph, private, field);
     }
 
     pub fn matches(self: Capture, port: Port, prefix: usize) bool {
@@ -119,13 +187,29 @@ pub const Capture = struct {
         if (port.projections.len != prefix + self.fields.len) return false;
         var base = port;
         base.projections = port.projections[0..prefix];
-        var actual = declaredType(self.graph, base) catch return false;
-        var model = self.receiver;
-        for (self.fields, port.projections[prefix..]) |a, b| {
-            const index = self.field(&model, a) orelse return false;
-            if (index != (self.field(&actual, b) orelse return false)) return false;
+        const target = declaredType(self.graph, base) catch return false;
+        const path = port.projections[prefix..];
+        // Forwarding between public boundaries preserves the public path.
+        // Apply the declaration exactly once, at the concrete receiver.
+        if (port.receiver_role != null and prefix != 0 and base.projections[prefix - 1] == .dereference) {
+            const parent = projectedType(self.graph, base.binding, base.projections[0 .. prefix - 1], base.receiver_role) catch return false;
+            const handle = shape.describe(self.graph, parent);
+            if (handle == .virtual)
+                return mode == .exact and types.equal(self.graph, self.contract orelse return false, handle.virtual) and
+                    types.equal(self.graph, self.receiver, target) and sameProjectionPath(self.fields, path);
         }
-        const types = @import("../global/types.zig");
+        var actual = if (self.mapping == .region) self.receiver else target;
+        var model = if (self.mapping == .region) target else self.receiver;
+        const roles = if (self.mapping == .region) path else self.fields;
+        const fields = if (self.mapping == .region) self.fields else path;
+        for (roles, fields) |a, b| {
+            if (a != .field or b != .field) return false;
+            const expected = shape.projectedType(self.graph, model, a) orelse return false;
+            const supplied = shape.projectedType(self.graph, actual, b) orelse return false;
+            if (!self.corresponds(model, a.field, actual, b.field)) return false;
+            model = expected;
+            actual = supplied;
+        }
         if (mode == .exact) return types.equal(self.graph, model, actual);
         const expected = shape.describe(self.graph, model);
         const supplied = shape.describe(self.graph, actual);
@@ -146,6 +230,7 @@ pub const ContractRegions = struct {
 
     graph: *const Graph.GlobalSemanticGraph,
     mappings: []const Domain,
+    captures: []const Binding = &.{},
     model: ?struct { input: u32, provider: Graph.GlobalTypeId } = null,
 
     const Target = union(enum) {
@@ -209,7 +294,7 @@ pub const ContractRegions = struct {
         if (model) |role| {
             const provider = shape.describe(self.graph, role.provider);
             if (provider != .reference) return error.UnsupportedVirtual;
-            return .{ .capture = .{ .graph = self.graph, .receiver = provider.reference.child, .fields = steps.items[1..] } };
+            return .{ .capture = .{ .graph = self.graph, .receiver = provider.reference.child, .fields = steps.items[1..], .mapping = .{ .region = self.captures } } };
         }
         return .{ .direct = steps.items };
     }

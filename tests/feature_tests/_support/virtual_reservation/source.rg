@@ -21,6 +21,8 @@ PageSource#(.Provider: Type): Contract = (
 
 Gated := (.tag: Int32, .memory: $&Memory, .key: &Int32)
 implement PageSource#(Gated) (
+    .pages = capture(self.memory)
+    .gate = capture(self.key)
     .backing = region(self.memory)
     .permit = region(self.key)
     .reserve = (.self: &Gated) -> (.result: Reservation) {

@@ -6,10 +6,11 @@ const ir_verify = @import("ir_verify.zig");
 const views = @import("../views.zig");
 const verify = @import("../../semantic_verify.zig");
 
-fn verifyDomainMappings(graph: *const graph_mod.ModuleSemanticGraph, mappings: []const parameterized_storage.DomainMapping) !void {
+fn verifyReceiverMappings(graph: *const graph_mod.ModuleSemanticGraph, mappings: []const parameterized_storage.ReceiverMapping) !void {
     for (mappings) |mapping| {
         try require(verify.stringFits(mapping.name, graph.strings.items));
         try require(mapping.paths.len != 0);
+        if (mapping.kind == .capture) try require(mapping.paths.len == 1 and mapping.paths[0].fields.len == 1);
         for (mapping.paths) |path| {
             for (path.fields) |field| try require(verify.stringFits(field, graph.strings.items));
         }
@@ -201,7 +202,7 @@ pub fn verifyParameterizedForms(graph: *const graph_mod.ModuleSemanticGraph) !vo
     }
 
     for (storage.contract_conformances.items) |conformance| {
-        try verifyDomainMappings(graph, conformance.domains);
+        try verifyReceiverMappings(graph, conformance.receiver_mappings);
         try require(verify.rangeFits(conformance.parameters, storage.comptime_parameters.items.len));
         try declarationRef(graph, conformance.contract_ref);
         try require(verify.rangeFits(conformance.participants, storage.ir.generic_arguments.items.len));

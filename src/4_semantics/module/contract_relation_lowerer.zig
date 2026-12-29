@@ -90,9 +90,9 @@ const Context = struct {
         const reference = try self.declarationRef(base_node, name, .contract);
         const participants = try self.lowerConformanceArguments(if (syntax_type == .generic) syntax_type.generic.arguments else null);
         var operations: primitives.Range(parameterized_storage.ContractOperationId) = .{ .start = 0, .len = 0 };
-        var region_mappings: std.ArrayList(parameterized_storage.DomainMapping) = .empty;
-        defer region_mappings.deinit(self.allocator);
-        errdefer for (region_mappings.items) |mapping| mapping.deinit(self.allocator);
+        var receiver_mappings: std.ArrayList(parameterized_storage.ReceiverMapping) = .empty;
+        defer receiver_mappings.deinit(self.allocator);
+        errdefer for (receiver_mappings.items) |mapping| mapping.deinit(self.allocator);
         const associated = blk: {
             var arguments: std.ArrayList(ir.GenericArgument) = .empty;
             defer arguments.deinit(self.allocator);
@@ -105,15 +105,17 @@ const Context = struct {
                 const member_name = self.tree.tokenTextFromSource(self.source, member.name_token);
                 const value = member.default_value orelse return error.InvalidContractArgument;
                 if (self.tree.functionCall(value)) |call| {
+                    const callee = self.tree.tokenTextFromSource(self.source, call.callee_token);
+                    const capture = std.mem.eql(u8, callee, "capture");
                     if (call.module_qualifier == null and call.specialization_arguments == null and
-                        std.mem.eql(u8, self.tree.tokenTextFromSource(self.source, call.callee_token), "region"))
+                        (capture or std.mem.eql(u8, callee, "region")))
                     {
-                        if (member.type_node != null) try self.conformanceError(member_node, "region members use '.name = region(self.path)' without an ordinary type annotation");
-                        for (region_mappings.items) |previous| if (std.mem.eql(u8, self.graph.text(previous.name), member_name))
-                            try self.conformanceError(member_node, "duplicate implementation region member");
-                        const mapping = try self.lowerRegionMapping(member_node, call);
+                        if (member.type_node != null) try self.conformanceError(member_node, if (capture) "capture bindings use '.role = capture(self.field)' without a type annotation" else "region members use '.name = region(self.path)' without an ordinary type annotation");
+                        for (receiver_mappings.items) |previous| if ((previous.kind == .capture) == capture and std.mem.eql(u8, self.graph.text(previous.name), member_name))
+                            try self.conformanceError(member_node, if (capture) "duplicate implementation capture binding" else "duplicate implementation region member");
+                        const mapping = try self.lowerReceiverMapping(member_node, call, capture);
                         errdefer mapping.deinit(self.allocator);
-                        try region_mappings.append(self.allocator, mapping);
+                        try receiver_mappings.append(self.allocator, mapping);
                         continue;
                     }
                 }
@@ -256,7 +258,7 @@ const Context = struct {
             break :blk try self.publishConformanceArguments(arguments.items);
         };
         try self.graph.semantic.parameterized_storage.contract_conformances.ensureUnusedCapacity(self.allocator, 1);
-        const domains = try region_mappings.toOwnedSlice(self.allocator);
+        const mappings = try receiver_mappings.toOwnedSlice(self.allocator);
         self.graph.semantic.parameterized_storage.contract_conformances.appendAssumeCapacity(.{
             .parameters = parameters,
             .operations = operations,
@@ -264,7 +266,7 @@ const Context = struct {
             .participants = participants,
             .associated_arguments = associated,
             .source = self.sourceRef(node),
-            .domains = domains,
+            .receiver_mappings = mappings,
         });
     }
 
@@ -314,24 +316,26 @@ const Context = struct {
         return lowerer.lowerIntExpression(node);
     }
 
-    fn lowerRegionMapping(self: *Context, member: syn.NodeIndex, call: syn.FunctionCall) !parameterized_storage.DomainMapping {
-        var paths: std.ArrayList(parameterized_storage.DomainMapping.Path) = .empty;
+    fn lowerReceiverMapping(self: *Context, member: syn.NodeIndex, call: syn.FunctionCall, capture: bool) !parameterized_storage.ReceiverMapping {
+        var paths: std.ArrayList(parameterized_storage.ReceiverMapping.Path) = .empty;
         defer paths.deinit(self.allocator);
         errdefer for (paths.items) |path| self.allocator.free(path.fields);
         for (self.tree.structValueLiteral(call.input).?.fields) |argument| {
             const field = self.tree.valueField(argument).?;
-            if (field.name_token != null) try self.conformanceError(argument, "region projections require positional storage paths");
+            if (field.name_token != null) try self.conformanceError(argument, if (capture) "capture requires a positional self.field" else "region projections require positional storage paths");
             var names: std.ArrayList(primitives.StringRange) = .empty;
             defer names.deinit(self.allocator);
             self.lowerDomainPath(field.value, &names) catch |err| {
                 if (err != error.InvalidStorageDomainMapping) return err;
-                try self.conformanceError(field.value, "region projections must select symbolic self or its fields");
+                try self.conformanceError(field.value, if (capture) "capture requires one reference field of self" else "region projections must select symbolic self or its fields");
             };
             try paths.ensureUnusedCapacity(self.allocator, 1);
             paths.appendAssumeCapacity(.{ .fields = try names.toOwnedSlice(self.allocator) });
         }
+        if (capture and (paths.items.len != 1 or paths.items[0].fields.len != 1))
+            try self.conformanceError(member, "capture requires one reference field of self");
         if (paths.items.len == 0) try self.conformanceError(member, "region projections require at least one storage path");
-        return .{ .name = try self.writer.addString(self.tree.tokenTextFromSource(self.source, self.tree.mainToken(member))), .paths = try paths.toOwnedSlice(self.allocator) };
+        return .{ .kind = if (capture) .capture else .region, .name = try self.writer.addString(self.tree.tokenTextFromSource(self.source, self.tree.mainToken(member))), .paths = try paths.toOwnedSlice(self.allocator) };
     }
 
     fn lowerDomainPath(self: *Context, node: syn.NodeIndex, names: *std.ArrayList(primitives.StringRange)) anyerror!void {

@@ -233,20 +233,43 @@ or divergence. Ordinary access bounds and ownership clauses still apply.
 
 Use one unconditional `effects_like` clause with a named function in the
 contract's module. Match parameter names, order, types, results and receiver
-permission. The receiver's pointee describes the safety roles. For a
-captured reference, compare the path through the receiver after ignoring
-plain data fields at each record level. Preserve the order of the
-remaining fields and the reference type, including its permission.
-For example, a provider may insert an integer before a captured reference.
-An earlier reference still counts even if the operation never reads it.
-This correspondence selects the actual observation at the call. It does
-not require the model and provider to share a byte layout.
+permission. The receiver's pointee describes the safety roles. A reference field
+of that model names a capture. Bind the name in the implementation
+when the correspondence would be ambiguous. For example, a lookup
+model reads `gate` and can return `item`.
+
+```argi
+Reordered := (.key: &Int32, .unused: &Int32, .source: &Int32)
+implement Lookup#(Reordered) (
+    .item = capture(self.source)
+    .gate = capture(self.key)
+    .lookup = (.self: &Reordered) -> (.result: Outcome) {
+        if self&.key& > 0 { result = ..some self&.source } else { result = ..none }
+    }
+)
+```
+
+* `capture` is a checked implementation member. It binds a public role
+  to one direct reference slot. Its target must be visible to the
+  implementation. Reordering the fields or adding unrelated slots leaves
+  the binding unchanged. A role shared between methods has one binding.
+* Different roles use different slots. Their observations may refer to
+  the same place. Separate `Region` declarations can impose stronger
+  requirements. Binding a role grants no access or separation.
+* When both records have just one non-plain component, their unique
+  correspondence can be implicit. The checker uses the complete types.
+  Discarding an unused reference during reduction cannot establish
+  uniqueness. Ambiguous correspondences need explicit bindings.
+* Check the actual reference type and permission at conformance. At
+  each use, read the slot's stored observation with its saved generation.
+  Copying a handle cannot renew a stale observation. The binding itself
+  emits no code and stores nothing in a handle.
 
 A returned erased receiver may itself be the capability that the model
 reaches through it. For example, an [allocator](35_allocation.md) may hold
 a foreign grant directly where the model borrows a service containing that
-grant. The direct role must occupy the same position in the receiver's
-safety shape, with the exact terminal reference type and permission.
+grant. The direct binding must have the exact terminal reference type
+and permission.
 The intermediate service must be read-only in the transformation and
 its identity must be forwarded into an erased result. This rule cannot
 provide a typed view of a different representation. Both the returned

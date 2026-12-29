@@ -119,13 +119,46 @@ the observations. Two fields can name the same receiver, or share only
 one capture, or have different frame presence. Each complete path gets
 its own demand. Conflicting models at one path still fail closed.
 
-Use the same type projection at conformance, ordinary call binding and
-cleanup. Each reference role uses its ordinal among non-plain siblings
-at each level of its declared path. Use the complete types for this
-comparison. Inferring ordinals from surviving graph inputs would allow
-removing an unused reference to retarget a later one. Only the segment
-inside the receiver uses this correspondence. All enclosing field and
-handle paths keep their ordinary storage identities.
+### Binding a public role to a private slot
+
+Use [capture declarations](../description/134_virtual_types.md#safety-across-implementations)
+to relate two different namespaces. A public role is a field of an
+effect model. A private projection is relative to the selected provider.
+A declaration selects the slot. The graph supplies its observation, its
+saved generation and all access checks at the point of use.
+
+* Follow the selected conformance's exact module template. Resolve the
+  role name and field projection once per proof. Check the same binding
+  forwards for refinement and backwards for mapped region bounds. A
+  region bounds a footprint and can impose separation. A capture only
+  identifies a slot. The singleton shorthand inspects the full types.
+* Match receiver ports by the declared path, property and typed suffix.
+  If reduced port order differs, project the model into provider order
+  using the ordinary graph projection. Preserve the partition of ports by
+  place up to a bijection, including the distinction between root,
+  projected, borrowed and frame-local storage. Comparing numeric region
+  identifiers would make an unused private field observable.
+* A wrapper requesting another wrapper's public projection keeps that
+  exact path. Only the step onto a concrete receiver uses the binding.
+  A subsequent call through a saved release service starts its own
+  projection. No method bodies participate in slot lookup.
+* The publication session indexes explicit projections by the fully
+  bound contract (including associated arguments), receiver record
+  and model field. Building this index visits
+  the erasures once. Each key has one answer. A conflict is unsupported.
+  The index contains neither current observations nor executable targets.
+  Conformance may compare a quadratic number of port pairs, plus path
+  checks and the cost of projecting each model arm if needed. No search
+  over permutations is involved. Dispatch retains the model's original
+  coordinates. It adds no runtime metadata.
+
+Direct reference fields cover the current declaration. A projected
+service reached through another loan requires that intermediate
+observation, its current authority and an independently named lifetime
+for each surviving result. Keep rejecting a missing proof. In particular
+binding a release grant does not authorize use of a delegated source.
+The [reordered provider](../tests/feature_tests/_support/virtual_roles/reordered.rg)
+uses a private slot unrelated to either public observation.
 
 The capture-free proof can use a typed leaf inside an outer
 role. An unresolved origin is insufficient. Conformance requires stable
@@ -225,8 +258,8 @@ runtime test chooses between two safety models.
 2. At conformance, try the ordinary typed correspondence. A direct
    binding may contract one unchanged, read-only outer role onto its
    single nested reference. Require the exact terminal type, the same
-   permission, a plain target and the same ordinal among non-plain
-   siblings. Reject other captures, incompatible paths, typed reference
+   permission, a plain target and the declared slot binding. Reject
+   other captures, incompatible paths, typed reference
    results and writes through the eliminated role. An erased output must
    actually carry the service identity.
 3. For that proof only, project the outer entry demands and bind its

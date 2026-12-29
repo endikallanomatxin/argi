@@ -90,6 +90,7 @@ pub const ContractSafetyConformance = struct {
     contract: primitives.MethodSafetyContract,
     receiver_input_index: ?u32,
     domains: []const primitives.StorageDomainMapping = &.{},
+    captures: []const primitives.ReceiverCapture = &.{},
     source: primitives.SourceRef,
 };
 // Static conformance evidence owns canonical declaration-order arguments. It has no
@@ -111,6 +112,8 @@ pub const ContractOperationBinding = struct {
 pub const ContractConformance = struct {
     // Declaration/signature validation is separate from the later safety proof.
     declaration_validated: bool = false,
+    /// Exact implementation in context. Synthetic evidence has no recipe.
+    template_index: ?u32 = null,
     implementation_arguments: primitives.Range(GlobalGenericArgId) = .{ .start = 0, .len = 0 },
     operation_bindings: primitives.Range(ContractOperationBindingId) = .{ .start = 0, .len = 0 },
     context: GlobalModuleId = @enumFromInt(0),
@@ -573,9 +576,12 @@ pub const GlobalSemanticGraph = struct {
             const arena = try result.safetyAllocator(allocator);
             conformance.contract.outcomes = try copySafetyOutcomes(arena, conformance.contract.outcomes);
             conformance.domains = try copyStorageDomains(arena, conformance.domains);
+            conformance.captures = try arena.dupe(primitives.ReceiverCapture, conformance.captures);
         }
         for (result.virtualizes.items) |*value| {
-            value.domains = try copyStorageDomains(try result.safetyAllocator(allocator), value.domains);
+            const arena = try result.safetyAllocator(allocator);
+            value.domains = try copyStorageDomains(arena, value.domains);
+            value.captures = try arena.dupe(primitives.ReceiverCapture, value.captures);
         }
         inline for (@typeInfo(ConstructionState).@"struct".fields) |field| {
             try @field(result.construction, field.name).appendSlice(allocator, @field(self.construction, field.name).items);
@@ -1870,12 +1876,14 @@ fn cloneSafetySelectors(allocator: std.mem.Allocator) !void {
     const paths = try arena.alloc(primitives.StorageDomainMapping.Path, 1);
     paths[0] = .{ .fields = try arena.dupe(u32, &.{ 2, 5 }), .nested_domain = 3 };
     domains[0] = .{ .domain_index = 1, .paths = paths };
-    try source.virtualizes.append(a, .{ .value = @enumFromInt(0), .concrete_type = @enumFromInt(0), .contract_decl = @enumFromInt(0), .virtual_type = @enumFromInt(0), .methods = .{ .start = 0, .len = 0 }, .safety_methods = .{ .start = 0, .len = 0 }, .source = location, .domains = domains });
+    const captures = try arena.dupe(primitives.ReceiverCapture, &.{.{ .role = 7, .field = 2 }});
+    try source.virtualizes.append(a, .{ .value = @enumFromInt(0), .concrete_type = @enumFromInt(0), .contract_decl = @enumFromInt(0), .virtual_type = @enumFromInt(0), .methods = .{ .start = 0, .len = 0 }, .safety_methods = .{ .start = 0, .len = 0 }, .source = location, .domains = domains, .captures = captures });
     try source.contract_safety_conformances.append(a, .{
         .selection = .{ .conformance = 0, .index = 0 },
         .method = @enumFromInt(0),
         .contract = .{ .output_count = 1, .outcomes = outcomes, .source = location },
         .domains = domains,
+        .captures = captures,
         .receiver_input_index = null,
         .source = location,
     });
@@ -1895,6 +1903,8 @@ fn cloneSafetySelectors(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(u32, 3), copy.contract_safety_conformances.items[0].contract.outcomes[0].parent_variants[0]);
     try std.testing.expectEqual(@as(u32, 3), copy.construction.virtual_completions.items[0].previous.safety_contract.?.outcomes[0].parent_variants[0]);
     try std.testing.expectEqual(@as(u32, 5), copy.contract_safety_conformances.items[0].domains[0].paths[0].fields[1]);
+    try std.testing.expectEqual(@as(u32, 7), copy.virtualizes.items[0].captures[0].role);
+    try std.testing.expectEqual(@as(u32, 2), copy.contract_safety_conformances.items[0].captures[0].field);
     try std.testing.expectEqual(@as(u32, 5), copy.virtualizes.items[0].domains[0].paths[0].fields[1]);
     try std.testing.expectEqual(@as(?u32, 3), copy.virtualizes.items[0].domains[0].paths[0].nested_domain);
     try std.testing.expectEqual(@as(?u32, 3), copy.contract_safety_conformances.items[0].domains[0].paths[0].nested_domain);

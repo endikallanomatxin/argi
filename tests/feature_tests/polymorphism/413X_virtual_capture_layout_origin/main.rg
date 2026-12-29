@@ -6,7 +6,7 @@ Lookup#(.T: Type): Contract = (
         depends_on(result, self)
     }
 )
--- An unused reference is still a distinct role, even if the body never reads it.
+-- Two reference slots require a binding, even when the method uses just one.
 Wrong := (.unused: &Int32, .tag: Int32, .source: &Int32)
 implement Lookup#(Wrong) (
     .lookup = (.self: &Wrong) -> (.result: &Int32) { result = self&.source }

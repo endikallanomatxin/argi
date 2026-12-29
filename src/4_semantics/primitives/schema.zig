@@ -345,6 +345,10 @@ pub const MethodSafetyContract = struct {
     };
 };
 
+/// Global field identity in the public model and a field projection
+/// relative to the provider. Neither field identifies a live observation.
+pub const ReceiverCapture = struct { role: u32, field: u32 };
+
 pub const StorageDomainMapping = struct {
     domain_index: u32,
     paths: []const Path,
@@ -712,6 +716,7 @@ pub fn Virtualize(comptime Ids: type) type {
         safety_methods: Range(Ids.VirtualRegistryId),
         source: SourceRef,
         domains: []const StorageDomainMapping = &.{},
+        captures: []const ReceiverCapture = &.{},
     };
 }
 

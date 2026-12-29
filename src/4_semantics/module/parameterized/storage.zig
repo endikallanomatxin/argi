@@ -90,12 +90,13 @@ pub const ContractDefinition = struct {
     }
 };
 
-pub const DomainMapping = struct {
+pub const ReceiverMapping = struct {
+    kind: enum { region, capture } = .region,
     name: primitives.StringRange,
     paths: []const Path,
     pub const Path = struct { fields: []const primitives.StringRange };
 
-    pub fn deinit(self: DomainMapping, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: ReceiverMapping, allocator: std.mem.Allocator) void {
         for (self.paths) |path| allocator.free(path.fields);
         allocator.free(self.paths);
     }
@@ -123,7 +124,7 @@ pub const ContractConformance = struct {
     participants: primitives.Range(ir.ParameterizedGenericArgId),
     associated_arguments: primitives.Range(ir.ParameterizedGenericArgId),
     source: primitives.SourceRef,
-    domains: []const DomainMapping = &.{},
+    receiver_mappings: []const ReceiverMapping = &.{},
 };
 
 pub const Storage = struct {
@@ -150,8 +151,8 @@ pub const Storage = struct {
         for (self.contract_definitions.items) |definition| allocator.free(definition.domains);
         self.contract_definitions.deinit(allocator);
         for (self.contract_conformances.items) |conformance| {
-            for (conformance.domains) |domain| domain.deinit(allocator);
-            allocator.free(conformance.domains);
+            for (conformance.receiver_mappings) |domain| domain.deinit(allocator);
+            allocator.free(conformance.receiver_mappings);
         }
         self.contract_conformances.deinit(allocator);
         self.contract_operations.deinit(allocator);

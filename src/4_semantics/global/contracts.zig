@@ -382,7 +382,7 @@ pub const Resolver = struct {
             try self.graph.virtual_registry_refs.append(self.allocator, registry);
         }
         const virtual_ty = try self.generics.internType(.{ .virtual = contract_ty });
-        const domains = (try self.resolveStorageDomains(evidence, concrete, located, source)) orelse return null;
+        const bindings = (try self.resolveReceiverBindings(evidence, concrete, located, source)) orelse return null;
         const virtualize: global_sg.GlobalVirtualizeId = @enumFromInt(@as(u32, @intCast(self.graph.virtualizes.items.len)));
         try self.graph.virtualizes.append(self.allocator, .{
             .value = handle,
@@ -392,7 +392,8 @@ pub const Resolver = struct {
             .methods = .{ .start = method_start, .len = @intCast(methods.items.len) },
             .safety_methods = .{ .start = safety_start, .len = @intCast(methods.items.len) },
             .source = source,
-            .domains = domains,
+            .domains = bindings.domains,
+            .captures = bindings.captures,
         });
         return .{
             .source = source,
@@ -505,35 +506,62 @@ pub const Resolver = struct {
         function: global_sg.GlobalFunctionId,
     };
 
-    fn resolveStorageDomains(self: *Resolver, selection: ConformanceSelection, concrete: global_sg.GlobalTypeId, located: LocatedContractDefinition, source: primitives.SourceRef) !?[]const primitives.StorageDomainMapping {
-        if (located.definition.domains.len == 0) return &.{};
-        const evidence = self.graph.contract_conformances.items[selection.tuple];
-        const owner: usize = @intFromEnum(evidence.context);
-        for (self.modules[owner].semantic.parameterized_storage.contract_conformances.items) |template| {
-            if (std.meta.eql(self.sourceFor(owner, template.source), evidence.source))
-                return self.resolveDomainPaths(owner, template.domains, concrete, located, source);
-        }
-        return self.domainFailure(source, "storage domains require an explicit implementation mapping for this contract");
-    }
+    const ReceiverBindings = struct {
+        domains: []const primitives.StorageDomainMapping = &.{},
+        captures: []const primitives.ReceiverCapture = &.{},
+    };
 
-    fn domainFailure(self: *Resolver, source: primitives.SourceRef, message: []const u8) ?[]const primitives.StorageDomainMapping {
+    fn domainFailure(self: *Resolver, source: primitives.SourceRef, message: []const u8) ?ReceiverBindings {
         self.virtual_signature_failure = .{ .source = source, .method_name = "Virtual", .reason = message };
         return null;
     }
 
-    fn resolveDomainPaths(self: *Resolver, module_index: usize, mappings: []const parameterized_storage.DomainMapping, concrete: global_sg.GlobalTypeId, located: LocatedContractDefinition, source: primitives.SourceRef) !?[]const primitives.StorageDomainMapping {
-        if (mappings.len != located.definition.domains.len) return self.domainFailure(source, "every Contract storage domain requires exactly one implementation mapping");
-        if (mappings.len == 0) return &.{};
+    // A name can be shared by several method models. Resolve it against
+    // their declared receiver types, before reducing any method effects.
+    fn bindCapture(self: *Resolver, located: LocatedContractDefinition, name: []const u8, field: u32, captures: *std.ArrayList(primitives.ReceiverCapture)) !?[]const u8 {
+        const requirements = self.modules[located.module_index].semantic.parameterized_storage.contract_requirements.items;
+        const before = captures.items.len;
+        for (requirements[located.definition.requirements.start..][0..located.definition.requirements.len]) |req| {
+            const model = self.effectModel(located, req) orelse continue;
+            const receiver = self.capturePosition(located, req, self.capturesReferenceParticipant(located)) orelse continue;
+            const inputs = self.graph.function(model).input;
+            if (receiver >= inputs.len) continue;
+            const ty = self.graph.semanticType(self.graph.fields.items[inputs.start + receiver].ty);
+            if (ty != .pointer) continue;
+            const role = global_types.findField(self.graph, ty.pointer.child, name) orelse continue;
+            if (self.graph.semanticType(role.field.ty) != .pointer) continue;
+            const id = @intFromEnum(role.id);
+            for (captures.items[before..]) |previous| {
+                if (previous.role == id) break;
+            } else try captures.append(self.allocator, .{ .role = id, .field = field });
+        }
+        if (captures.items.len == before) return "capture must name a reference field of an effects_like receiver";
+        for (captures.items[0..before]) |previous| {
+            if (previous.field == field) return "different capture roles require different reference slots, which may alias";
+        }
+        return null;
+    }
+
+    fn resolveReceiverBindings(self: *Resolver, selection: ConformanceSelection, concrete: global_sg.GlobalTypeId, located: LocatedContractDefinition, source: primitives.SourceRef) !?ReceiverBindings {
+        const evidence = self.graph.contract_conformances.items[selection.tuple];
+        const module_index: usize = @intFromEnum(evidence.context);
+        const mappings = if (evidence.template_index) |index|
+            self.modules[module_index].semantic.parameterized_storage.contract_conformances.items[index].receiver_mappings
+        else
+            &.{};
+        var regions: usize = 0;
+        for (mappings) |mapping| {
+            if (mapping.kind == .region) regions += 1;
+        }
+        if (regions != located.definition.domains.len) return self.domainFailure(source, "every Contract storage domain requires exactly one implementation mapping");
+        if (mappings.len == 0) return .{};
         const arena = try self.graph.safetyAllocator(self.allocator);
+        var captures: std.ArrayList(primitives.ReceiverCapture) = .empty;
+        defer captures.deinit(self.allocator);
         var result: std.ArrayList(primitives.StorageDomainMapping) = .empty;
         defer result.deinit(self.allocator);
         for (mappings) |mapping| {
-            var domain_index: ?u32 = null;
-            for (located.definition.domains, 0..) |domain, index| {
-                if (std.mem.eql(u8, self.modules[module_index].text(mapping.name), self.modules[located.module_index].text(domain.name))) domain_index = @intCast(index);
-            }
-            const index = domain_index orelse return self.domainFailure(source, "implementation mapping names an unknown Contract storage domain");
-            for (result.items) |existing| if (existing.domain_index == index) return self.domainFailure(source, "duplicate implementation storage domain mapping");
+            const name = self.modules[module_index].text(mapping.name);
             var paths: std.ArrayList(primitives.StorageDomainMapping.Path) = .empty;
             defer paths.deinit(self.allocator);
             for (mapping.paths) |path| {
@@ -541,9 +569,9 @@ pub const Resolver = struct {
                 var fields: std.ArrayList(u32) = .empty;
                 defer fields.deinit(self.allocator);
                 var nested_domain: ?u32 = null;
-                for (path.fields, 0..) |name, position| {
+                for (path.fields, 0..) |component, position| {
                     if (self.graph.semanticType(ty) == .pointer) ty = self.graph.semanticType(ty).pointer.child;
-                    const field_name = self.modules[module_index].text(name);
+                    const field_name = self.modules[module_index].text(component);
                     if (self.graph.semanticType(ty) == .virtual) {
                         if (position + 1 != path.fields.len) return self.domainFailure(source, "a nested associated region must be the terminal projection");
                         const use = self.contractUse(self.graph.semanticType(ty).virtual) orelse return self.domainFailure(source, "nested region requires a known virtual contract");
@@ -564,19 +592,24 @@ pub const Resolver = struct {
                                 return self.domainFailure(source, "storage domain mappings cannot access private fields of another module");
                         }
                     }
-                    const range = global_types.fields(self.graph, ty) orelse return self.domainFailure(source, "storage domain paths must select concrete record fields");
-                    var selected: ?u32 = null;
-                    for (self.graph.fields.items[range.start..][0..range.len], 0..) |field, field_index| {
-                        if (std.mem.eql(u8, self.graph.text(field.name), self.modules[module_index].text(name))) {
-                            selected = @intCast(field_index);
-                            ty = field.ty;
-                            break;
-                        }
-                    }
-                    try fields.append(self.allocator, selected orelse return self.domainFailure(source, "storage domain mapping selects an unknown concrete field"));
+                    const selected = global_types.findField(self.graph, ty, field_name) orelse
+                        return self.domainFailure(source, if (mapping.kind == .capture) "capture selects an unknown receiver field" else "storage domain mapping selects an unknown concrete field");
+                    ty = selected.field.ty;
+                    try fields.append(self.allocator, selected.index);
                 }
-                try paths.append(self.allocator, .{ .fields = try arena.dupe(u32, fields.items), .nested_domain = nested_domain });
+                if (mapping.kind == .capture) {
+                    if (mapping.paths.len != 1 or fields.items.len != 1 or nested_domain != null or self.graph.semanticType(ty) != .pointer)
+                        return self.domainFailure(source, "capture must select a reference field");
+                    if (try self.bindCapture(located, name, fields.items[0], &captures)) |reason| return self.domainFailure(source, reason);
+                } else try paths.append(self.allocator, .{ .fields = try arena.dupe(u32, fields.items), .nested_domain = nested_domain });
             }
+            if (mapping.kind == .capture) continue;
+            var domain_index: ?u32 = null;
+            for (located.definition.domains, 0..) |domain, index| {
+                if (std.mem.eql(u8, name, self.modules[located.module_index].text(domain.name))) domain_index = @intCast(index);
+            }
+            const index = domain_index orelse return self.domainFailure(source, "implementation mapping names an unknown Contract storage domain");
+            for (result.items) |existing| if (existing.domain_index == index) return self.domainFailure(source, "duplicate implementation storage domain mapping");
             try result.append(self.allocator, .{ .domain_index = index, .paths = try arena.dupe(primitives.StorageDomainMapping.Path, paths.items) });
         }
         var temporary = std.heap.ArenaAllocator.init(self.allocator);
@@ -594,7 +627,7 @@ pub const Resolver = struct {
             try symbolic.append(scratch, .{ .domain = @enumFromInt(mapping.domain_index), .paths = paths });
         }
         if (@import("../safety/domains.zig").validate(symbolic.items, 0) != null) return self.domainFailure(source, "implementation storage domains overlap or have an invalid mapping");
-        return try arena.dupe(primitives.StorageDomainMapping, result.items);
+        return .{ .domains = try arena.dupe(primitives.StorageDomainMapping, result.items), .captures = try arena.dupe(primitives.ReceiverCapture, captures.items) };
     }
 
     pub fn resolveNestedCall(
@@ -1233,7 +1266,7 @@ pub const Resolver = struct {
 
     fn selectGenericParticipantConformance(self: *Resolver, declaration: global_sg.GlobalFamilyDefinitionId, participants: []const global_sg.GlobalTypeId, target: ?*generic_mod.Resolver.Bindings) anyerror!?ConformanceSelection {
         const located = self.findContractDefinition(declaration) orelse return null;
-        const Candidate = struct { module: usize, template: parameterized_storage.ContractConformance, bindings: generic_mod.Resolver.Bindings };
+        const Candidate = struct { module: usize, index: u32, template: parameterized_storage.ContractConformance, bindings: generic_mod.Resolver.Bindings };
         var candidates: std.ArrayList(Candidate) = .empty;
         defer {
             for (candidates.items) |*candidate| candidate.bindings.deinit(self.allocator);
@@ -1266,7 +1299,7 @@ pub const Resolver = struct {
             }
             if (!matches) continue;
             if (!try self.validateParameterizedImplementationConstraints(module_index, template.parameters, &bindings)) continue;
-            try candidates.append(self.allocator, .{ .module = module_index, .template = template, .bindings = bindings });
+            try candidates.append(self.allocator, .{ .module = module_index, .index = @intCast(reference.index), .template = template, .bindings = bindings });
             keep = true;
         }
         var selected: ?usize = null;
@@ -1312,6 +1345,7 @@ pub const Resolver = struct {
             .participants = try self.publishConformanceArguments(located, located.definition.participants, &contract_bindings),
             .associated_arguments = try self.publishConformanceArguments(located, located.definition.parameters, &contract_bindings),
             .implementation_arguments = implementation,
+            .template_index = candidate.index,
             .operation_bindings = operations,
             .source = failure.source,
         });
@@ -2315,6 +2349,7 @@ pub const Resolver = struct {
         try self.graph.contract_conformances.append(self.allocator, .{
             .context = @enumFromInt(@as(u32, @intCast(module_index))),
             .declaration = declaration,
+            .template_index = @intCast(self.registration.conformance),
             .participants = canonical_participants,
             .associated_arguments = canonical_associated,
             .operation_bindings = operations,
@@ -3335,8 +3370,8 @@ pub const Resolver = struct {
             },
             else => return err,
         };
-        const domains = (try self.resolveStorageDomains(.{ .tuple = selection.conformance }, referent, located, source)) orelse return;
-        try self.graph.contract_safety_conformances.append(self.allocator, .{ .selection = selection, .method = method, .effect_model = model, .contract = contract, .receiver_input_index = receiver, .domains = domains, .source = source });
+        const bindings = (try self.resolveReceiverBindings(.{ .tuple = selection.conformance }, referent, located, source)) orelse return;
+        try self.graph.contract_safety_conformances.append(self.allocator, .{ .selection = selection, .method = method, .effect_model = model, .contract = contract, .receiver_input_index = receiver, .domains = bindings.domains, .captures = bindings.captures, .source = source });
     }
 
     fn contractDefinitionFromType(self: *const Resolver, ty: global_sg.GlobalTypeId) ?global_sg.GlobalFamilyDefinitionId {

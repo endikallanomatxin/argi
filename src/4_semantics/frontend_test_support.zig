@@ -4494,8 +4494,10 @@ test "compositional Virtual distinguishes mapped result sources from entry check
         \\        on result ..none {}
         \\    }
         \\)
-        \\Present := (.reference: &Int32, .tag: Int32, .key: &Int32)
+        \\Present := (.key: &Int32, .tag: Int32, .reference: &Int32)
         \\implement Lookup#(Present) (
+        \\    .item = capture(self.reference)
+        \\    .gate = capture(self.key)
     ;
     const body =
         \\    .lookup = (.self: &Present) -> (.result: Answer) {
@@ -4503,7 +4505,7 @@ test "compositional Virtual distinguishes mapped result sources from entry check
         \\    }
         \\)
         \\run := (.item: &Int32, .key: &Int32) -> () {
-        \\    provider ::= Present(item, 1, key)
+        \\    provider ::= Present(key, 1, item)
         \\    handle ::= Virtual#(Lookup)(&provider)
         \\    _ = lookup(&handle)
         \\}

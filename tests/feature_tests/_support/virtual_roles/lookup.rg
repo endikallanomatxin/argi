@@ -14,6 +14,8 @@ Lookup#(.T: Type): Contract = (
 Present := (.reference: &Int32, .gate: &Int32)
 Empty := (.number: Int32)
 implement Lookup#(Present) (
+    .item = capture(self.reference)
+    .gate = capture(self.gate)
     .lookup = (.self: &Present) -> (.result: Outcome) {
         if self&.gate& > 0 { result = ..some self&.reference } else { result = ..none }
     }

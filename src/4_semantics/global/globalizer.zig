@@ -466,6 +466,11 @@ fn appendBodyTables(allocator: std.mem.Allocator, result: *global_sg.GlobalSeman
         .contract_decl = globalFamilyDefinition(o, value.contract_decl),
         .virtual_type = globalType(o, value.virtual_type),
         .domains = value.domains,
+        .captures = if (value.captures.len == 0) &.{} else captures: {
+            const bindings = try (try result.safetyAllocator(allocator)).dupe(primitives.ReceiverCapture, value.captures);
+            for (bindings) |*binding| binding.role += o.field_base;
+            break :captures bindings;
+        },
         .methods = relocatePoolRange(global_sg.GlobalFunctionId, o.function_ref_base, value.methods),
         .safety_methods = relocatePoolRange(global_sg.GlobalVirtualRegistryId, o.virtual_registry_ref_base, value.safety_methods),
         .source = globalSource(o, value.source),
