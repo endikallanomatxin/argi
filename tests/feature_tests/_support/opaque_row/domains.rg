@@ -11,9 +11,13 @@ round_trip := (.left: $&Allocation, .right: $&Allocation, .a: Item, .b: Item) ->
     trusted_opaque_mark_empty(left)
     trusted_opaque_mark_empty(right)
     deposit(left, right, ~a, ~b)
-    x ::= returned(left, 0).value
+    value = withdraw(left, right).value
     trusted_opaque_mark_empty(left)
-    y ::= take(right, 0).value
     trusted_opaque_mark_empty(right)
+}
+
+withdraw := (.left: $&Allocation, .right: $&Allocation) -> (.value: Pair) {
+    x ::= returned(left, 0).value
+    y ::= take(right, 0).value
     value = Pair(~x, ~y)
 }

@@ -17,6 +17,7 @@ echo "Logs in $out"
 compiled=0 executed=0 rejected=0 blocked_positive=0 blocked_negative=0 failed=0
 probe() {
     local dir=$1 name=${1##*/} log status diagnostic result line
+    local source=${4:-$dir/main.rg}
     local product="$out/$name.o" emit=--just-emit-obj
     if ((run && $# == 1)); then
         product="$out/$name"
@@ -44,8 +45,8 @@ probe() {
     elif ((status != 1)); then result="ERROR($status)"
     elif [[ $diagnostic == *': error: compositional safety does not yet support '* ]]; then result=BLOCKED
     elif (($# > 1)); then
-        line=$(grep -nF -- "$2" "$dir/main.rg" | cut -d: -f1)
-        if [[ $line =~ ^[0-9]+$ && $diagnostic == *"/$dir/main.rg:$line:"* && ${diagnostic#*: error: } =~ ^($3)$ ]]; then
+        line=$(grep -nF -- "$2" "$source" | cut -d: -f1)
+        if [[ $line =~ ^[0-9]+$ && $diagnostic == *"/$source:$line:"* && ${diagnostic#*: error: } =~ ^($3)$ ]]; then
             result=REJECTED
         else result=WRONG_DIAGNOSTIC
         fi
@@ -135,6 +136,12 @@ probe "$t/concurrency/475_execution_delivery_refused"
 probe "$t/concurrency/476X_execution_delivery_inline" 'value = 2' "$pending_write"
 probe "$t/concurrency/477_owner_capture_loan"
 probe "$t/concurrency/478X_owner_capture_alias" 'self&.counter& = self&.counter&' "$pending_read"
+# Storage identity, a selected owner and its captured loan are separate.
+probe "$t/ownership/466_opaque_domains_serial"
+probe "$t/ownership/467X_opaque_domains_overlap" 'seal(right)' 'opaque storage must be drained and marked empty before this effect'
+probe "$t/ownership/468X_opaque_domains_missing_member" 'pair ::= row.withdraw' 'opaque storage has no retained value to extract'
+probe "$t/concurrency/502_opaque_domains_loan"
+probe "$t/concurrency/503X_opaque_domains_conflict" 'self&.counter& = self&.counter&' "$pending_read" "$t/_support/opaque_row/row.rg"
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/03_shared_readers"
 probe "$t/concurrency/05_failed_submit"

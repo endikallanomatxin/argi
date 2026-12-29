@@ -308,14 +308,12 @@ pub const FunctionEffects = struct {
             place: ?u32 = null,
 
             fn rememberPlace(self: *Value, writes: []const effect_instruction.Instruction) void {
-                for (writes) |write| {
-                    if (write.operation != .observe) continue;
-                    const observation = write.operation.observe;
-                    if (observation.mode != .copy or observation.source.through != null or
-                        observation.source.projection != null or observation.source.originProperty() != null) continue;
-                    const origin = self.leaf(&.{}, .reference_origin) orelse return;
-                    if (origin.region == observation.destination) self.place = observation.source.region;
-                }
+                if (writes.len != 1 or writes[0].operation != .observe) return;
+                const observation = writes[0].operation.observe;
+                if (observation.mode != .copy or observation.source.through != null or
+                    observation.source.projection != null or observation.source.originProperty() != null) return;
+                const origin = self.leaf(&.{}, .reference_origin) orelse return;
+                if (origin.region == observation.destination) self.place = observation.source.region;
             }
 
             fn leaf(self: Value, path: []const Projection, kind: Property.Kind) ?Property {
@@ -2044,7 +2042,7 @@ pub const FunctionEffects = struct {
                                 row.transitions.appendAssumeCapacity(.{
                                     .effect = effect,
                                     .call_transition = call_transition,
-                                    .opening = try DomainLayout.opening(allocator, bindings, callee, &effect),
+                                    .openings = try domains.openings(bindings, callee, &effect),
                                     .target = edge.destination,
                                 });
                             }
@@ -2221,7 +2219,7 @@ pub const FunctionEffects = struct {
                                         .effect = try alternative.bindDiagnostics(allocator, .{ .context = &context, .resolve = DiagnosticProjection.resolve }),
                                         .accesses = arguments_ops.items[0..activation_end],
                                         .call_transition = call,
-                                        .opening = try DomainLayout.opening(allocator, bindings, callee, alternative),
+                                        .openings = try domains.openings(bindings, callee, alternative),
                                         .target = edge.destination,
                                     });
                                 }
@@ -2562,7 +2560,7 @@ pub const FunctionEffects = struct {
                                         }
                                         try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                         if (!empty_domain and insert_operand == null)
-                                            row.transitions.items[row.transitions.items.len - 1].opening = .{ .domain = local, .use = .direct };
+                                            row.transitions.items[row.transitions.items.len - 1].openings = try edge_arena.allocator().dupe(DomainOpening, &.{.{ .domain = local, .use = .direct }});
                                         continue;
                                     }
                                     if (payload_result) |result| {
@@ -3063,7 +3061,7 @@ pub const FunctionEffects = struct {
                             .diagnostic = try recordDiagnostic(allocator, &sites, site, DiagnosticSite.member_retained_step),
                         } else null,
                     };
-                    if (transition.opening) |change| try change.domain.connect(&evaluate, edge, change.use, site);
+                    try domains.connect(edge, transition.openings, site);
                 }
             }
             // A nested address or a discarded result must never lose a transition.
@@ -5424,7 +5422,7 @@ pub const FunctionEffects = struct {
         }
 
         const Transition = struct {
-            opening: ?DomainOpening = null,
+            openings: []const DomainOpening = &.{},
             effect: ?EffectSummary = null,
             target: usize,
             call_transition: ?EffectSummary.CallTransition = null,
@@ -6055,17 +6053,47 @@ pub const FunctionEffects = struct {
                 return rows;
             }
 
-            fn opening(allocator: std.mem.Allocator, bindings: []const *Population, callee: *const FunctionEffects, effect: *const EffectSummary) !?DomainOpening {
+            fn openings(self: *DomainLayout, bindings: []const *Population, callee: *const FunctionEffects, effect: *const EffectSummary) ![]const DomainOpening {
                 var start = callee.inputs.len;
-                var result: ?DomainOpening = null;
+                var result: std.ArrayList(DomainOpening) = .empty;
                 for (callee.open_domains, bindings) |role, row| {
-                    if (try role.opening(allocator, effect, start)) |use| {
-                        if (result != null) return error.UnsupportedOpaquePayload;
-                        result = .{ .domain = row, .use = use };
+                    if (try role.opening(self.ev.allocator, effect, start)) |use| {
+                        try result.append(self.ev.snapshots.arena, .{ .domain = row, .use = use });
                     }
                     start += role.inputs();
                 }
-                return result;
+                return result.items;
+            }
+
+            fn connect(self: *DomainLayout, edge: *EffectSummary.FlowEdge, changes: []const DomainOpening, site: ?Site) !void {
+                if (changes.len == 0) return;
+                const ev = self.ev;
+                const slots = try ev.snapshots.arena.alloc(EffectSummary.Opening, changes.len);
+                var suffix: Instructions = .empty;
+                defer suffix.deinit(ev.allocator);
+                for (changes, slots) |change, *slot| {
+                    const row = change.domain;
+                    const taken = row.selected orelse return error.InvalidInterface;
+                    const location = site orelse taken.operand;
+                    slot.* = .{
+                        .root = row.root(),
+                        .destination = Population.bundle(taken),
+                        .parameter = if (row.parameter) |arg| Population.bundle(arg) else null,
+                        .missing = try recordDiagnostic(ev.allocator, ev.sites, location, DiagnosticSite.member_required_step),
+                        .validation = try observationValidation(ev.allocator, location, .read, ev.sites),
+                        .requirement = switch (change.use) {
+                            .direct => null,
+                            .required => |index| index,
+                        },
+                    };
+                    // Only the result and earlier checks retain dependencies
+                    // once the operation consumes this private carrier.
+                    try row.requireConsumed(ev, site, &suffix);
+                    try Population.clearObservations(ev.allocator, ev.ports[taken.target..][0..taken.layout.?.len], &suffix);
+                }
+                edge.openings = slots;
+                const after = if (edge.call_transition) |*call| &call.continuation else &edge.accesses;
+                after.* = try std.mem.concat(ev.snapshots.arena, effect_instruction.Instruction, &.{ after.*, suffix.items });
             }
         };
 
@@ -6210,32 +6238,6 @@ pub const FunctionEffects = struct {
                         slot.* = try propertyCoordinate(ports, (source.get(path, kind) orelse return error.UnsupportedProjection).property);
                     }
                 }
-            }
-
-            fn connect(self: Population, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, change: OpeningUse, site: ?Site) !void {
-                const taken = self.selected orelse return error.InvalidInterface;
-                const location = site orelse taken.operand;
-                const opening = try ev.snapshots.arena.create(EffectSummary.Opening);
-                opening.* = .{
-                    .root = self.root(),
-                    .destination = bundle(taken),
-                    .parameter = if (self.parameter) |arg| bundle(arg) else null,
-                    .missing = try recordDiagnostic(ev.allocator, ev.sites, location, DiagnosticSite.member_required_step),
-                    .validation = try observationValidation(ev.allocator, location, .read, ev.sites),
-                    .requirement = switch (change) {
-                        .direct => null,
-                        .required => |index| index,
-                    },
-                };
-                edge.opening = opening;
-                // The selected operand is local to this edge. Only the
-                // destination and ordered checks may keep its dependencies.
-                var suffix: Instructions = .empty;
-                defer suffix.deinit(ev.allocator);
-                try self.requireConsumed(ev, site, &suffix);
-                try clearObservations(ev.allocator, ev.ports[taken.target..][0..taken.layout.?.len], &suffix);
-                const after = if (edge.call_transition) |*call| &call.continuation else &edge.accesses;
-                after.* = try std.mem.concat(ev.snapshots.arena, effect_instruction.Instruction, &.{ after.*, suffix.items });
             }
         };
 

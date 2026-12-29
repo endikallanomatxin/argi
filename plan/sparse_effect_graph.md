@@ -709,6 +709,17 @@ copied, set or tested as a Boolean. On every normal exit projection
 requires the original tail exactly once, unless an ordered check has
 proved that exact input empty. A private reset cannot supply that proof.
 
+Repeat the interface for each [domain actually used](safety_consolidation.md#independent-domains-in-one-frame).
+An exact copy of a reference carries its place and its evaluated snapshot
+separately. A hidden input need not precede all function-private coordinates.
+Classify it by the publication map and check conservation against the
+original root before renumbering. Prepare the disjoint set of demanded
+roots in one graph and freeze once before applying the call. Each member
+is validated at its own ordered occupancy requirement. A vacant second
+carrier cannot borrow the first one's occupancy. The number of openings
+is independent of the number of possible choices within the roots.
+Refining correlated draws can still distinguish many assignments.
+
 Exhaustion is a partial identity. On an empty root it succeeds. A
 member or nonempty permutation suffix fails immediately, independently
 of the identity of the next element. On an input R, record the

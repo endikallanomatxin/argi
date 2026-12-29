@@ -875,8 +875,14 @@ cannot justify that earlier claim. An unresolved pair of competing
 updates cannot be implemented by retaining the last output.
 
 The [external implementation](../tests/feature_tests/_support/opaque_row/domains.rg)
-returns two populated domains through one ordinary call. A second boundary
-returns the two owners. In [502](../tests/feature_tests/concurrency/502_opaque_domains_loan/main.rg)
+leaves two domains populated on return from `deposit`. In `withdraw` each
+domain supplies a separate member to the same call. The private destination
+of a by-value field cannot already be captured by the caller. A borrowed
+field still can. Neither rule establishes separation of sibling fields.
+[468X](../tests/feature_tests/ownership/468X_opaque_domains_missing_member/main.rg)
+drains only the second input first. The call must report that missing member
+even though the first exists and the program aborts afterwards.
+In [502](../tests/feature_tests/concurrency/502_opaque_domains_loan/main.rg)
 two erased relays preserve the respective captures. One capture is lent
 to a worker while the other destructor runs.
 [503X](../tests/feature_tests/concurrency/503X_opaque_domains_conflict/main.rg)
@@ -884,10 +890,24 @@ shares the counter and must fail at the destructor read. Distinct storage
 does not imply distinct captures. This checks erasure of the transferred
 values. A contract for changing a hidden receiver population remains open.
 
+With these five controls, `bash plan/safety_repros/check.sh --run-positives`
+executed 33 positives and rejected 46 negatives at the intended use.
+The same 14 positives and 5 negatives remained blocked. As a separate
+native control, two `DynamicArray#(UIntNative)` values with initial capacity
+one grew by alternating two pushes each through the same virtual heap
+allocator. This does not establish support for growing populations of
+owners or for arbitrary allocator implementations.
+
 #### Limits of exact populations
 
-Each domain is homogeneous. At most one independently
-observable selection per open invocation is supported. Guarded exits
+Each domain is homogeneous. An invocation can open one independently
+observable member **per distinct root**. If two formal demands resolve
+to the same root, reject the unsupported cut before consuming either.
+Serial reuse after proven exhaustion works. A close through one formal
+followed by insertion through another still needs ordered substitution
+when the formals coincide. Test it with both bindings and keep the new
+member live on the shared path. Do not combine incompatible post-values
+by their output order. Guarded exits
 can add different numbers of members. A union of possible dependencies can still demand
 separation from an infeasible combination of unresolved arms. Exclude open
 changes at erasure, foreign and execution boundaries without
