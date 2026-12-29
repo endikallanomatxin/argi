@@ -10,6 +10,70 @@ The controls and limits below concern the implementations at the cited
 revisions. In particular a successful loan demonstrates neither ownership
 handoff nor a closed proof for an arbitrary population of owners.
 
+## Virtual calls after removing provider selection
+
+The [dispatch rule](virtual_execution_safety.md#dispatch-from-the-declared-transformation)
+supersedes the provider-selection observations below. The checker used to
+select one concrete method if all reachable descriptors agreed and to
+delay some checks until entry validation. Adding an unrelated executor
+could therefore block a previously valid call in `future.rg`. Each
+descriptor now proves conformance at construction. An unrelated provider
+can fail its own proof but cannot change another handle's call graph.
+
+The conformance check matches whole reduced effects, with a limited
+weakening of direct entry demands. Given P provider arms and M model
+arms it can require P times M graph comparisons at construction. It does
+not multiply the caller's alternatives by the number of providers.
+The model is semantized like an ordinary function and composed using its
+published summary. No runtime model object or dispatch is required.
+
+The next abstraction is a verified mapping of capture roles under result
+guards. Recover the refusal-only and two-source cases through the same
+mapping. Keep unauthorized access, stale observations and wrong result
+origins as independent negative controls. Do not equate compatible private
+layouts with a general proof for arbitrary hidden captures.
+
+### Evidence at `ca564ef07`
+
+* The focused Debug program run executed 16 fixtures without a failure or
+  leak. Polymorphism 82, 173, 174X, 178, 181X, 391–395 and 399–402X cover
+  invalidation, relocation, forwarding, outcomes and explicit models.
+  Concurrency 509 and 510X use the same caller with two executors.
+* The focused graph, virtual signature and frontend run passed 205 of
+  211 internal tests. Six stop at unsupported boundaries. Two involve
+  observation or custody under a result guard. Four cover a projected
+  submission domain, refusal, conditional delivery and execution identity.
+  Keep these assertions. A failure at construction does not exercise a
+  later negative control in the same test.
+* The serial [integration matrix](safety_repros/README.md) with
+  `--run-positives` executed 32 programs and rejected 51 at the expected
+  use. 21 positives and 12 negatives were blocked earlier. No negative
+  was accepted. This is a regression relative to the preceding record
+  of 37 executions, 54 intended rejections and 19 blocked cases. All six
+  added controls reached their targets, but seven previously working
+  programs and seven intended rejections now stop earlier.
+* Of the 33 blocked programs, 24 first stop at the construction of
+  `Virtual#(Deallocator)` in `Memory.map_pages`. A hidden FFI capture
+  cannot be derived from an empty public contract. This masks several
+  unrelated uses of `System`. Other blockers include the two-source
+  adapter, the refusal-only executor and two allocation strategies.
+  Do not recover these by picking whichever method happens to be present.
+
+Reproduce the focused internal run separately from the program matrix.
+
+```sh
+zig build test-internal -j1 -Dtest-jobs=1 --summary all \
+  -Dtest-filter=effect_summary -Dtest-filter='compositional Virtual' \
+  -Dtest-filter='compositional safety follows the captured receiver' \
+  -Dtest-filter='compositional safety checks storage preservation before Virtual' \
+  -Dtest-filter='compositional safety checks erased arguments' \
+  -Dtest-filter='compositional safety checks erased receiver' \
+  -Dtest-filter='virtual signature' -Dtest-filter='checks dependencies inside a Virtual receiver' \
+  -Dtest-filter='compositional publications invalidate observed generations' \
+  -Dtest-filter='compositional safety bounds Virtual observations' \
+  -Dtest-filter='compositional safety verifies outcome-dependent Virtual'
+```
+
 ## Separation at handoff
 
 The [inference boundary](resource_authority.md#when-separation-matters)
@@ -426,19 +490,20 @@ cleanup after a transfer.
   [185](../tests/feature_tests/collections/185_dynamic_array_two_heaps/main.rg)
   actually grows the array through the other heap and reads a new view.
   [186X](../tests/feature_tests/collections/186X_dynamic_array_two_heaps_stale/main.rg)
-  rejects the old one. A common method can still supply an implementation
-  proof for an incomplete interface. Its receiver comes from the current
-  handle. These controls use ordinary `match` arms. The corresponding
+  rejects the old one. A common method previously supplied an implementation
+  proof for an incomplete interface. Calls now require a declared relation. These controls use ordinary `match` arms. The corresponding
   `unwrap_or_abort` version stops in the error helper before exercising
   the same operations. Neither case establishes a general allocator contract.
 * **Different acquisition methods.** The [external adapter](../tests/feature_tests/_support/heap_sources/sources.rg)
   selects one of two implementations before establishing storage.
   [396](../tests/feature_tests/polymorphism/396_virtual_acquisition/main.rg)
-  executes in the VM and natively. One source fills the array, the
+  ran in the VM and natively before provider selection was removed. One
+  source fills the array, the
   second refuses growth, the saved observation works and a retry grows
   the array. 397X rejects the old observation after growth. 398X rejects
   cleanup after expiry of the release anchor. All use one implementation
-  of `Allocator` with a known physical release policy.
+  of `Allocator` with a known physical release policy. Their adapter now
+  needs a checked public capture mapping before these checks can run.
 * **Loop control.** The internal [`region_loop` case](../src/4_semantics/frontend_test_support.zig)
   in `compositional safety checks deferred native acquisition outcomes`
   still reports a backing-liveness failure. It acquires a block, establishes
@@ -476,7 +541,7 @@ is lent. This distinction matters at all three boundaries.
 | Structural transfer | A named slot receives a pair. Taking one child preserves the other destructor. A direct read after destruction is rejected | [A second parameter can still read that child](#one-place-seen-through-two-arguments). Staged writes restrict which effects may run between selection and commit. A retargeting or retiring RHS needs a saved selection and revalidation |
 | Dynamic storage | An external owner can establish, fill, lend, empty and retire a plain range. The selection has a backing, a bound and a fresh name | A selection name identifies an evaluation. It cannot identify a retained member across fresh selections of the same bytes. [A finite remainder](#owner-populations-across-calls) now keeps the actual owners and captures. An inductive remainder is still missing |
 | Collections | Heap growth, preserved views on refusal and stale views after successful growth are distinguishable for plain elements | `array_owner_custody` reaches `push_assume_capacity` and stops on a lifetime dependency without a distinct storage target. The ordinary System path to owned strings stops earlier in the allocator. Neither measures convergence of a population |
-| Virtual | Different providers prove an exact transfer under `no_access()` or [construct a self-contained owner on a declared outcome](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg). Both use the saved receiver | An owner with a captured release operation needs a stronger result contract. Open methods still require concrete evidence. General completion and named domains remain limited |
+| Virtual | Different providers prove an exact transfer under `no_access()` or [construct a self-contained owner on a declared outcome](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg). Both use the saved receiver | An owner with a captured release operation needs a stronger result contract. Open methods need a declared model or fail closed. General completion and named domains remain limited |
 | Execution | One worker can exclude a destructor through an alias. Another capture remains usable. Ordinary refusal disposes the selected owner once | Worker ingress lacks the accepted owner's disposal obligation and authority over its captures. 433 stops at the missing verified handoff. Copying bytes or finding a type witness cannot establish either |
 | Cycles | One circulating owner can stabilize. Repeated pure lifetime bounds retain distinct origin and version pairs. A failed transfer keeps earlier checks even on divergence | Distinct retained resources, growing guards or independent selection events can keep adding terms. Recursive inference rejects a pending publication |
 

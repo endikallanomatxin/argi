@@ -1019,10 +1019,10 @@ port allocated at either end. Require one version relation for current
 contents and a separate frozen observation. Moving either decision into
 a helper does not remove a rule.
 
-| Current mechanism | Replace when || Current mechanism | Replace when |
+| Current mechanism | Replace when |
 | --- | --- |
 | [Operand and origin recovery](../src/4_semantics/safety/function_effects.zig), including sentinel matching in `acquisitionGuard` and initializer inspection in `workerTarget` | The authenticated producer returns a guarded value carrying its outcome or callable identity. A copied, reassigned or forwarded value needs no syntax lookup |
-| [Open method selection](safety_consolidation.md#what-to-change-next) in `selectDispatch`, private layout discovery and per-caller candidate scans as proof | Every construction proves conformance and an erased call consumes the same contract with one provider or many. Code generation can still devirtualize |
+| [Positional capture roles](virtual_execution_safety.md#remaining-abstraction-boundary) in model refinement | Prove a public mapping once at construction, including roles absent on refusal. Dispatch must keep using only the public relation and evaluated handle |
 | Consumption by searching for copies of a selection | Copies use the same obligation identity. Reselection still needs a domain premise |
 | Path-counting to reconstruct transfer coverage, pairing alternatives and looking for repeated effects | Each primitive conserves its routes, composition and projection preserve them under aliases, and cyclic claims pass the independent inclusion check |
 | Private runtime knowledge of library layouts | The backend receives the checked destination, physical geometry and conditional cleanup action. Preserve [flags and companions](sparse_effect_graph.md#execution-metadata-inventory) wherever their runtime consumers still need them |

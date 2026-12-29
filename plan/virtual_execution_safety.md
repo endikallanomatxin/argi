@@ -5,6 +5,55 @@ effect. Verify implementations before erasure and retain the evidence for
 the actual captures. Use the same [participant mapping](virtual_capabilities.md)
 for safety and code generation. This document describes the required proof.
 
+## Dispatch from the declared transformation
+
+The safety registry stores the receiver position and the public contract.
+A call can use a closed structural clause, a signature-derived movement
+graph, or a named [effect model](../description/134_virtual_types.md#safety-across-implementations).
+All three depend only on the declaration. Runtime method identities belong
+to the descriptor. There is no search for a unique provider or agreement
+among the implementations reachable in the current program.
+
+* At construction verify each selected method, even for an unused handle.
+  Check the model and implementation against the structural promises. For
+  a model, every implementation arm must refine one complete model arm.
+  A provider may implement fewer outcomes. A matching final state alone
+  loses intermediate violations and cannot prove refinement.
+* Compare inputs by position, projection and property. Preserve shared
+  identities under one injective renaming. Only positive, direct entry
+  requirements may be weakened, up to the first guard, event or computed
+  obligation. A declared write checked at dispatch supplies its own root
+  write permission. Keep the remaining checks ordered, including guards,
+  and compare all observable exits. This is a sufficient proof. A failed
+  proof need not imply an unsafe implementation.
+* At dispatch bind the saved receiver separately from the handle slot.
+  Apply the public access requirements and compose the model's ordinary
+  publication. Signature-only moves use the same transfer as primitive
+  moves. Model reachability for semantic analysis never implies runtime
+  reachability.
+
+[Relay](../tests/feature_tests/polymorphism/399_virtual_effect_model/main.rg)
+uses different providers through one wrapper. Controls 400X–402X distinguish
+wrong origin, incompatible signature and stronger entry demands.
+[Executor](../tests/feature_tests/concurrency/509_virtual_executor_contract/main.rg)
+uses one submission relation for inline and threaded dispatch. 510X checks
+that even executing inline cannot restore authority before synchronization.
+
+### Remaining abstraction boundary
+
+The current proof aligns safety ports structurally, including receiver
+projections. This requires a matching capture even on a provider that
+always refuses. The heap example in 396 has both a source and a release
+capability. It cannot satisfy a role containing only the latter by position.
+A more general mapping needs a checked correspondence from public roles
+to actual captures, with absence guarded by an outcome. Preserve aliases,
+traversal evidence and the original generation at construction. Do not
+silently bind missing roles, discard extra accesses or use the provider's
+body to specialize a caller. The first acceptance checks are refusal with
+no release capture, followed by two physical sources and an expired release
+anchor. Open populations, projected named domains and general execution
+protocols still need separate proofs.
+
 ## Distinct properties
 
 | Property | Question | Does not establish |
@@ -57,10 +106,8 @@ route. The checker verifies the equation, frame and access bounds at
 handle construction, even with one implementation. The call consumes
 the interface directly. This relies on checked construction and entry
 restrictions. An import of an arbitrary handle would need equivalent
-evidence. Retain the candidate checks for open dispatch until conformance
-covers those other construction and import paths. Neither a unique
-descriptor nor proof about one receiver can authorize a different
-receiver's hidden references.
+evidence. Reject an open dispatch without a sufficient declaration. Proof
+about one receiver cannot authorize another receiver's hidden references.
 
 A [factory with distinct implementations](../tests/feature_tests/polymorphism/395_virtual_owned_outcomes/main.rg)
 also closes its result when access is bounded and the entire value is
@@ -78,22 +125,20 @@ transfer of execution authority or a release operation. An ownership
 clause alone gives no such evidence. Check exact forwarding separately
 because the identity of the input must survive.
 
-### When an implementation proof is still needed
+### What crosses the handle
 
 Demand for a handle and for its receiver's contents are distinct.
 Propagate the latter through a wrapper only for a formal path that
 crosses the handle. A closed method can read its receiver under its
 contract without importing the private layout into each caller.
 
-For an open method, selection checks the method, its receiver type,
-permission and mapped domains at every applicable construction. Use
-semantic type identity, since two handles can have different graph
-indices for the same type. This evidence can identify code and paths.
+The public model can name a capture by a path relative to the receiver.
 Only the evaluated handle supplies the actual storage and generation.
 Check that expiring a stored reference in one instance still prevents
-its use with another instance live. Keep the proof of shared code
-separate from the stronger case of different implementations satisfying
-one interface.
+its use with another instance live. Replacing a reference field can
+change the current target. Copying a handle must neither snapshot its
+receiver's old field values nor retarget the handle to a different
+receiver later assigned to the source variable.
 
 ## Separating acquisition from establishment
 

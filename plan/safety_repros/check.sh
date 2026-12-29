@@ -133,6 +133,13 @@ pending_write='reference does not have authority to write this storage during a 
 probe "$t/concurrency/473_execution_delivery"
 probe "$t/concurrency/474X_execution_delivery_other" 'if before&' "$pending_read"
 probe "$t/concurrency/475_execution_delivery_refused"
+# Erasure checks an implementation once. The caller only sees the contract.
+probe "$t/polymorphism/399_virtual_effect_model"
+probe "$t/polymorphism/400X_virtual_model_wrong_origin" 'handle ::= Virtual' 'Virtual implementation does not refine the declared effects_like model'
+probe "$t/polymorphism/401X_virtual_model_signature" 'handle ::= Virtual' "cannot use 'relay' for virtual dispatch: effects_like requires an ordinary function with the method signature, allowing only the receiver type to change"
+probe "$t/polymorphism/402X_virtual_model_hidden_access" 'handle ::= Virtual' 'Virtual implementation does not refine the declared effects_like model'
+probe "$t/concurrency/509_virtual_executor_contract"
+probe "$t/concurrency/510X_virtual_executor_pending" 'value = 2' "$pending_write"
 probe "$t/concurrency/476X_execution_delivery_inline" 'value = 2' "$pending_write"
 probe "$t/concurrency/477_owner_capture_loan"
 probe "$t/concurrency/478X_owner_capture_alias" 'self&.counter& = self&.counter&' "$pending_read"

@@ -26,6 +26,7 @@ a syntax update before the checker can see its original semantics.
 
 | Family | Positive controls | Required rejection |
 | --- | --- | --- |
+| Declared Virtual transformations | 399 routes a returned observation through unrelated providers. 509 submits to inline and threaded providers through the same parameter. | 400X selects an unpromised origin, 401X changes receiver permission, 402X adds an entry demand and 510X writes before synchronization. |
 | Sender authority | 465 completes simultaneous loans in reverse order in a loop. 469 packages a witness in an external library. | 466X and 470X exchange witnesses, 467X reads before completion and 468X spends a witness twice. 471X destroys an unspent witness. 472X lets borrowed storage expire before aborting. |
 | Public handoff without System | 473 joins two workers in reverse order through an ordinary consumer. 475 rejects a request and permits both reads and writes again. | 474X closes another future before reading through an older alias. 476X writes before closing an inline future. |
 | Owners and execution | 477 moves two owners through an external slot and erased calls, lends one capture and destroys the other owner before synchronization | 478X gives the two owners the same capture. The other destructor reads through the pending loan. |
