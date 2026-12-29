@@ -20,6 +20,16 @@ bounds uses `trusted_deallocate_raw` with an explicit FFI capability. The
 adapter must establish that the bounds name a live block in its custody
 and match the provider.
 
+For erased calls, the current reservation and release models use the same
+foreign authorization role. Release requires write access to the receiver.
+A receiver such as `Memory` also needs its captured FFI capability at
+release. A direct FFI receiver has no additional capture. The contract
+does not guarantee isolation or authorize cleanup on a different thread.
+Other providers can have different physical strategies, but erasure
+currently requires proof against this particular public effect. In
+particular, implementing `Deallocator` for `Memory` does not prove that a
+reservation through `PageAllocator` returns the declared release receiver.
+
 The ordinary `allocate_bytes` helper accepts size and optional alignment.
 The unique typed `allocate#(T)` helper accepts an optional count, defaulting
 to one; neither creates initialized values.
