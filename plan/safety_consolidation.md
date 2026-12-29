@@ -681,6 +681,7 @@ still carries its earlier obligations.
 | --- | --- | --- |
 | Insert | R | {v} ⊎ R |
 | Extract | {x} ⊎ R | R |
+| Skip a guarded extraction | D, possibly empty | D |
 | Extract then insert | {x} ⊎ R | {v} ⊎ R |
 | Extend twice, second conditional | R | {a} ⊎ R or {b} ⊎ {a} ⊎ R under the corresponding guard |
 
@@ -700,10 +701,11 @@ current versions of its referents as well as the saved observations.
 The domain, backing and lifetime bound keep their own witnesses. A first
 insertion can bind an absent backing or bound. Subsequent insertions must
 match them, including the observed generation. The one-way implication
-“absent or equal” cannot establish an unconditional alias. A callee must
-consume its exposed member on every normal return. A put before a take
-could select the new member instead. Reject this order across an open
-boundary until both possible sources are represented.
+“absent or equal” cannot establish an unconditional alias. A returning
+arm that demands a member must discharge its incoming occupancy and
+custody. An arm without that demand must frame those inputs. A put
+before a take could select the new member instead. Reject this order
+across an open boundary until both possible sources are represented.
 
 **Repeated selection.** An open function can select again after proving
 that it restored the entire input multiset and that its other effects
@@ -855,18 +857,28 @@ of captures. A changed grant still needs a definite target. Keep the
 checks for 497 versus 499X and 500 versus 501X through ordinary and
 erased transfer.
 
-**Next representation gate.** Express the demand for a member on the
-path that consumes it. The open layout currently reserves an incoming
-member if any path takes. That can incorrectly require a member for
-`maybe(empty, false)` when only the true path extracts and restores.
-Layout capacity is not evidence that a call selects a value. Compare
-empty and nonempty domains under each guard, both inline and wrapped.
-Also compare two separate wrappers with one wrapper performing both
-selections. Keep failure before divergence, changes through the first
-capture and an outstanding token visible to the second selection.
-Retire the unconditional open-frame balance check only when each
-returning alternative proves transfer or exact preservation. An
-implementation must not learn which index was selected from syntax.
+**Guarded extraction.** The incoming layout reserves space once. The
+[ordered use](sparse_effect_graph.md#demand-at-an-open-boundary) in the
+graph determines whether to supply a member. This replaces unconditional
+entry and exit checks on that space. In external code,
+[459](../tests/feature_tests/ownership/459_opaque_population_guard/main.rg)
+skips a refresh on empty and populated storage, refreshes through two
+calls, and checks destruction counts across both arms of a conditional
+drain. An actual extraction after drainage must still fail before abort
+([460X](../tests/feature_tests/ownership/460X_opaque_population_guard_missing/main.rg)).
+Skipping a drain leaves the token outstanding
+([461X](../tests/feature_tests/ownership/461X_opaque_population_guard_retained/main.rg)).
+The native inline and helper versions agree for an empty domain with
+the guard off and a populated domain with either guard. Before this
+change both calls with the guard off failed during safety analysis.
+
+**Next representation gate.** Compare two separate wrappers with one
+wrapper performing both selections while the first result is still live.
+The current open input exposes one arbitrary member. Reopening an
+unchanged domain cannot model a second draw from a proper remainder.
+Keep changes through the first capture and its outstanding token visible
+to the second selection. Do not recover a physical index from syntax or
+enumerate ordered pairs at publication.
 
 Keep the current division of responsibility. The provider promises
 that a particular slot belongs to the domain and has the stated

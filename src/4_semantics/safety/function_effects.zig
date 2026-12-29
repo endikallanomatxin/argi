@@ -22,7 +22,7 @@ pub const FunctionEffects = struct {
     const OperandPort = layout_ports.ValuePort(Site);
 
     const Membership = struct {
-        takes: bool = false,
+        take: union(enum) { none, direct, required: usize } = .none,
         puts: bool = false,
     };
 
@@ -36,6 +36,27 @@ pub const FunctionEffects = struct {
         const witnesses = 6;
         fn inputs(self: OpenDomain) usize {
             return witnesses + 1 + self.incoming.len;
+        }
+
+        // Layout reserves space for any arm. Only an ordered requirement
+        // on this arm can open a caller's population.
+        fn membership(self: OpenDomain, allocator: std.mem.Allocator, effect: *const EffectSummary, base: usize) !Membership {
+            const tail = base + witnesses;
+            const requirement = for (self.incoming, tail + 1..) |port, i| {
+                if (port.property.kind == .value_occupied and effect.requiresValue(i)) break i;
+            } else null;
+            if (effect.has_normal_exit) {
+                for (self.incoming, tail + 1..) |port, i| {
+                    const kind = port.property.kind;
+                    if (kind != .value_occupied and kind != .value_custody) continue;
+                    if (requirement == null) {
+                        if (!effect.exitPreservesEntry(i)) return error.UnsupportedOpaquePayload;
+                    } else if (kind == .value_occupied) {
+                        if (!effect.exitIsBooleanConstant(i, false)) return error.UnsupportedOpaquePayload;
+                    } else if (!try effect.exitProvesVacantCustody(allocator, i, null)) return error.UnsupportedOpaquePayload;
+                }
+            }
+            return .{ .take = if (requirement) |index| .{ .required = index } else .none, .puts = effect.has_normal_exit and !effect.exitPreservesEntry(tail) };
         }
     };
     // The native ABI erases both buffer types. Preserve them even when
@@ -2009,10 +2030,7 @@ pub const FunctionEffects = struct {
                                 row.transitions.appendAssumeCapacity(.{
                                     .effect = effect,
                                     .call_transition = call_transition,
-                                    .member_transfer = if (callee.open_domain) |domain| .{
-                                        .takes = domain.incoming.len != 0,
-                                        .puts = effect.has_normal_exit and !effect.exitPreservesEntry(formal_inputs.len + OpenDomain.witnesses),
-                                    } else null,
+                                    .member_transfer = if (callee.open_domain) |domain| try domain.membership(allocator, &effect, formal_inputs.len) else null,
                                     .target = edge.destination,
                                 });
                             }
@@ -2522,7 +2540,7 @@ pub const FunctionEffects = struct {
                                         try appendInstructions(allocator, edge_arena.allocator(), reads.items, edge.destination, &row.transitions);
                                         row.transitions.items[row.transitions.items.len - 1].member_transfer = .{
                                             .puts = insert_operand != null,
-                                            .takes = !empty_domain and insert_operand == null,
+                                            .take = if (!empty_domain and insert_operand == null) .direct else .none,
                                         };
                                         continue;
                                     }
@@ -5813,7 +5831,8 @@ pub const FunctionEffects = struct {
         const PopulationShape = struct {
             key: ?Site = null,
             payload: Graph.GlobalTypeId = undefined,
-            change: Membership = .{},
+            needs_input: bool = false,
+            needs_staging: bool = false,
             closes: bool = false,
 
             fn include(self: *PopulationShape, publisher: *Publisher, id: Graph.GlobalFunctionId, site: Site) !void {
@@ -5829,21 +5848,21 @@ pub const FunctionEffects = struct {
                     if (move.storage == null) return;
                     const ty = try opaquePayload(graph, f, move);
                     if (!value_shape.transport(graph, ty).carriesState()) return;
-                    return self.add(graph, site, ty, .{ .puts = move.source == .value, .takes = move.source != .value });
+                    return self.add(graph, site, ty, move.source != .value, move.source == .value);
                 }
                 if (primitive != .none or f.flags.is_deinit) return;
                 const callee = try publisher.discoverFlow(id) orelse return;
                 const open_domain = callee.open_domain orelse return;
-                try self.add(graph, site, open_domain.payload, .{ .takes = open_domain.incoming.len != 0 });
+                try self.add(graph, site, open_domain.payload, open_domain.incoming.len != 0, false);
             }
 
-            fn add(self: *PopulationShape, graph: *const Graph.GlobalSemanticGraph, site: Site, ty: Graph.GlobalTypeId, change: Membership) !void {
+            fn add(self: *PopulationShape, graph: *const Graph.GlobalSemanticGraph, site: Site, ty: Graph.GlobalTypeId, needs_input: bool, needs_staging: bool) !void {
                 if (self.key != null and !@import("../global/types.zig").equal(graph, self.payload, ty))
                     return error.UnsupportedOpaquePayload;
                 self.payload = ty;
                 self.key = site;
-                self.change.takes = self.change.takes or change.takes;
-                self.change.puts = self.change.puts or change.puts;
+                self.needs_input = self.needs_input or needs_input;
+                self.needs_staging = self.needs_staging or needs_staging;
             }
 
             fn member(self: PopulationShape, side: ReferenceBoundary, graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, arena: std.mem.Allocator, next: *usize, ports: *std.ArrayList(Property)) !ValueWrite {
@@ -5879,11 +5898,11 @@ pub const FunctionEffects = struct {
                 try ports.append(allocator, .{ .region = domain, .kind = .remainder });
                 // Only a primitive insertion needs a local value carrier.
                 // Ordinary calls substitute the tail in the published DAG.
-                const incoming = if (self.change.takes)
+                const incoming = if (self.needs_input)
                     try self.member(if (self.closes) .result else .input, graph, allocator, if (self.closes) arena else paths, next, ports)
                 else
                     null;
-                const staging = if (self.change.puts) try self.member(.result, graph, allocator, arena, next, ports) else null;
+                const staging = if (self.needs_staging) try self.member(.result, graph, allocator, arena, next, ports) else null;
                 const active: u32 = @intCast(ports.items.len);
                 try ports.append(allocator, .{ .region = domain, .kind = .local_control });
                 return .{
@@ -5964,11 +5983,6 @@ pub const FunctionEffects = struct {
                 }
                 try entry.append(ev.allocator, booleanWrite(self.retained(), self.open_domain != null));
                 if (self.open_domain == null) return self.requireClosed(ev, null, post);
-                // A selected member must leave its incoming carrier exactly once.
-                if (self.incoming) |taken| {
-                    try appendAccessCheck(ev.allocator, ev.sites, entry, null, DiagnosticSite.member_balance_step, booleanCheck(occupied(taken).region, .value_occupied));
-                    try self.requireConsumed(ev, null, post);
-                }
             }
 
             fn requireConsumed(self: Population, ev: *const Evaluation, site: ?Site, ops: *Instructions) !void {
@@ -6006,7 +6020,13 @@ pub const FunctionEffects = struct {
                 }
                 const taken = self.incoming orelse return error.UnsupportedOpaquePayload;
                 const destination = write orelse return error.UnsupportedOpaquePayload;
-                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_balance_step, booleanCheck(occupied(taken).region, .value_occupied));
+                try appendAccessCheck(ev.allocator, ev.sites, ops, site, DiagnosticSite.member_required_step, booleanCheck(occupied(taken).region, .value_occupied));
+                if (self.open_domain == null) {
+                    for (taken.layout.?) |leaf| {
+                        if (leaf.property.kind == .reference_origin)
+                            try requireLiveObservation(ev.allocator, .stored(leaf.property.region), site, ev.sites, ops);
+                    }
+                }
                 try destination.moveFrom(ev.allocator, ev.snapshots.aggregate_ports, view(taken), .value, site, ev.sites, ops);
             }
 
@@ -6040,7 +6060,7 @@ pub const FunctionEffects = struct {
             fn connect(self: Population, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, change: Membership, site: ?Site) !void {
                 var prefix: Instructions = .empty;
                 defer prefix.deinit(ev.allocator);
-                if (change.takes) {
+                if (change.take != .none) {
                     const taken = self.incoming orelse return error.InvalidInterface;
                     const location = site orelse taken.operand;
                     const opening = try ev.snapshots.arena.create(EffectSummary.Opening);
@@ -6051,9 +6071,11 @@ pub const FunctionEffects = struct {
                     };
                     edge.opening = opening;
                     if (self.open_domain == null) {
-                        for (taken.layout.?) |leaf| {
-                            if (leaf.property.kind == .reference_origin)
-                                try requireLiveObservation(ev.allocator, .stored(leaf.property.region), location, ev.sites, &prefix);
+                        if (change.take == .required) {
+                            opening.requirement = .{
+                                .input = change.take.required,
+                                .validation = try observationValidation(ev.allocator, location, .read, ev.sites),
+                            };
                         }
                         // A closed frame lends the selected value to this
                         // edge only. After the move, its captures survive
@@ -6068,7 +6090,7 @@ pub const FunctionEffects = struct {
                 }
                 if (self.open_domain == null) {
                     if (change.puts) try prefix.append(ev.allocator, booleanWrite(self.retained(), true));
-                } else if (change.puts and !change.takes and self.incoming != null) {
+                } else if (change.puts and change.take == .none and self.incoming != null) {
                     // Insertion before a selection may change its candidates.
                     try self.requireConsumed(ev, site, &prefix);
                 }

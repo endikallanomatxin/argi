@@ -75,3 +75,18 @@ extend := (.owner: $&Allocation, .first: Item, .counter: $&Int32, .extra: Bool) 
         forward(owner, 2, ~second)
     }
 }
+
+refresh_if := (.owner: $&Allocation, .enabled: Bool) -> () {
+    if enabled { refresh(owner, 0) }
+}
+
+relay_refresh := (.owner: $&Allocation, .enabled: Bool) -> () {
+    refresh_if(owner, enabled)
+}
+
+drop_if := (.owner: $&Allocation, .enabled: Bool) -> () {
+    if enabled {
+        current ::= returned(owner, 0).value
+        deinit($&current)
+    }
+}

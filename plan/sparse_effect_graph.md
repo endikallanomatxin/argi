@@ -743,6 +743,34 @@ ordinal or local node number suffices to discard an alternative. Sorting
 is confined to scratch space during comparison. The stored form still
 uses two indexed edges per extension.
 
+#### Demand at an open boundary
+
+The signature reserves a bundle if any arm can take a member. Its
+occupancy is an ordinary input of the graph. The extraction emits a
+diagnosed requirement on that input at the point of use. Earlier
+guards and failures keep their original order through forwarding.
+Match the property in the callee's coordinates. Check numbers and
+diagnostic sites can change under projection and substitution. A silent
+assumption never requests a member.
+
+* With no demand, leave the population in the caller. A normal return
+  must forward occupancy and tokens unchanged. An absent referent has
+  no readable custody, even if an unchanged port can be omitted.
+* With demand, a closed caller can supply a selection and its complement.
+  Bind a vacant carrier when the population is empty. A preceding guard
+  can exclude that path. Reaching the unmet demand is a violation, even
+  on a path without normal return. Check the selected observations at
+  that boundary before handing over the bundle. Domain and backing
+  checks remain independent and can fail earlier.
+* Require vacancy of the exposed carrier and its custody on every
+  normal return that took the member. Surviving owners travel through
+  ordinary results or the new remainder. A graph that cannot establish
+  the applicable frame or transfer is unsupported.
+
+This removes a demand invented by the layout. Distinct ordered checks
+or physical transfers can still require distinct control arms. The
+rule alone gives no bound on their number.
+
 #### Selecting again from a restored domain
 
 Opening D binds an arbitrary member x and remainder R with D = {x} ⊎ R.
