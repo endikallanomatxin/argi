@@ -75,6 +75,85 @@ pub const Capture = struct {
     }
 };
 
+// A region declaration belongs to the provider. When checking
+// effects_like, compare it in the same typed capture coordinates
+// as refinement and dispatch. Physical field numbers stay private.
+pub const ContractRegions = struct {
+    const Domain = @import("../primitives/schema.zig").StorageDomainMapping;
+    const MethodContract = @import("../primitives/schema.zig").MethodSafetyContract;
+    const Port = ValuePort(GlobalBindingId);
+
+    graph: *const Graph.GlobalSemanticGraph,
+    mappings: []const Domain,
+    model: ?struct { input: u32, provider: Graph.GlobalTypeId } = null,
+
+    const Target = union(enum) {
+        direct: []const Projection,
+        capture: Capture,
+
+        pub fn matches(target: Target, port: Port) bool {
+            return switch (target) {
+                .direct => |path| sameProjectionPath(port.projections, path),
+                .capture => |role| port.projections.len != 0 and port.projections[0] == .dereference and role.matches(port, 1),
+            };
+        }
+    };
+
+    pub fn paths(self: ContractRegions, selected: ?u32) ![]const Domain.Path {
+        const index = selected orelse return &.{.{ .fields = &.{} }};
+        for (self.mappings) |domain| {
+            if (domain.domain_index == index and domain.paths.len != 0) return domain.paths;
+        }
+        return error.UnsupportedVirtual;
+    }
+
+    // An input reference names its referent at the empty path. A
+    // reference field names its referent at the field path. Resolve
+    // both declaration spellings once, independently of which ports
+    // survived reduction. Intermediate loads need their own evidence.
+    pub fn referenceTarget(
+        self: ContractRegions,
+        allocator: std.mem.Allocator,
+        input: u32,
+        binding: GlobalBindingId,
+        path: Domain.Path,
+        direct: []const MethodContract.AccessProjection,
+        write: bool,
+        steps: *std.ArrayList(Projection),
+    ) !Target {
+        steps.clearRetainingCapacity();
+        if (path.nested_domain != null) return error.UnsupportedVirtual;
+        if (direct.len != 0 and (direct.len < 2 or direct[direct.len - 1] != .dereference))
+            return error.UnsupportedVirtual;
+        const count = if (direct.len == 0) path.fields.len else direct.len - 1;
+        const model = if (path.fields.len == 0) null else self.model;
+        if (model) |role| if (input != role.input) return error.UnsupportedVirtual;
+        var target = if (model) |role| role.provider else self.graph.binding(binding).ty;
+        if (count != 0 and shape.describe(self.graph, target) == .reference) {
+            try steps.append(allocator, .dereference);
+            target = shape.projectedType(self.graph, target, .dereference) orelse return error.UnsupportedVirtual;
+        }
+        for (0..count) |i| {
+            const field = if (direct.len == 0) path.fields[i] else switch (direct[i]) {
+                .field => |index| index,
+                .dereference => return error.UnsupportedVirtual,
+            };
+            const step = Projection{ .field = field };
+            target = shape.projectedType(self.graph, target, step) orelse return error.UnsupportedVirtual;
+            try steps.append(allocator, step);
+        }
+        const leaf = shape.describe(self.graph, target);
+        if (leaf != .reference) return error.UnsupportedVirtual;
+        if (write and leaf.reference.mutability != .read_write) return error.ContractAccessNotProven;
+        if (model) |role| {
+            const provider = shape.describe(self.graph, role.provider);
+            if (provider != .reference) return error.UnsupportedVirtual;
+            return .{ .capture = .{ .graph = self.graph, .receiver = provider.reference.child, .fields = steps.items[1..] } };
+        }
+        return .{ .direct = steps.items };
+    }
+};
+
 // A payload shares custody with its choice. A field within that
 // payload has its own obligation and keeps the variant in its path.
 pub fn custodyPath(path: []const Projection) []const Projection {

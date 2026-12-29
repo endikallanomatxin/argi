@@ -4437,7 +4437,7 @@ test "compositional contract separates the mapped access from the retained relea
             const role = if (mapped) ".backing: Region#(T)" else "";
             const access = if (mapped) "reads(self.backing)" else "reads(self) reads(self." ++ field ++ ")";
             const mapping = if (mapped) ".backing = region(self." ++ field ++ ")" else "";
-            const dependency = if (check == .dependency) "gate" else "self";
+            const dependency = if (check == .dependency) "gate" else if (mapped) "self.backing" else "self";
             const success = "on result ..ok { owns(result) depends_on(result, " ++ dependency ++ ") }";
             const move = if (check == .expired)
                 \\            moved :: ForeignFunctionInterface
@@ -4461,6 +4461,76 @@ test "compositional contract separates the mapped access from the retained relea
                 },
             });
         }
+    }
+}
+
+test "compositional Virtual distinguishes mapped result sources from entry checks" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+
+    const prefix =
+        \\Role := (.item: &Int32, .gate: &Int32)
+        \\Answer: Type = (..some &Int32, ..none)
+        \\model := (.self: &Role) -> (.result: Answer) {
+        \\    if self&.gate& > 0 { result = ..some self&.item } else { result = ..none }
+        \\}
+        \\Lookup#(.T: Type): Contract = (
+        \\    .source: Region#(T)
+    ;
+    const method =
+        \\    .lookup: (.self: &T) -> (.result: Answer) where {
+        \\        effects_like(model)
+    ;
+    const implementation =
+        \\        on result ..none {}
+        \\    }
+        \\)
+        \\Present := (.reference: &Int32, .tag: Int32, .key: &Int32)
+        \\implement Lookup#(Present) (
+    ;
+    const body =
+        \\    .lookup = (.self: &Present) -> (.result: Answer) {
+        \\        if self&.key& > 0 { result = ..some self&.reference } else { result = ..none }
+        \\    }
+        \\)
+        \\run := (.item: &Int32, .key: &Int32) -> () {
+        \\    provider ::= Present(item, 1, key)
+        \\    handle ::= Virtual#(Lookup)(&provider)
+        \\    _ = lookup(&handle)
+        \\}
+        \\main := () -> () {
+        \\    value :: Int32 = 7
+        \\    gate :: Int32 = 1
+    ;
+    // Separation depends on the caller's substitution. Capturing the
+    // same input twice is legal only within one named domain.
+    const Check = enum { valid, wrong_source, missing_check, alias, grouped };
+    inline for (comptime std.meta.tags(Check)) |case| {
+        const permit = if (case == .grouped) "" else ".permit: Region#(T)\n";
+        const access = switch (case) {
+            .missing_check => "reads(self.permit) reads(self.source)\n",
+            .grouped => "",
+            else => "reads(self.permit)\n",
+        };
+        const role = if (case == .wrong_source) "permit" else "source";
+        const mapping = if (case == .grouped)
+            ".source = region(self.reference, self.key)"
+        else
+            ".source = region(self.reference)\n.permit = region(self.key)";
+        const key = if (case == .alias or case == .grouped) "value" else "gate";
+        const code = prefix ++ "\n" ++ permit ++ method ++ "\n" ++ access ++ "on result ..some { depends_on(result, self." ++ role ++ ") }\n" ++
+            implementation ++ "\n" ++ mapping ++ "\n" ++ body ++ "\nrun(&value, &" ++ key ++ ")\n}";
+        _ = try environment.check(.{
+            .name = "mapped_virtual_" ++ @tagName(case),
+            .files = &.{.{ .path = "main.rg", .code = code }},
+            .diagnostic = switch (case) {
+                .valid, .grouped => null,
+                .alias => .{ .marker = "Virtual#(Lookup)", .message = "storage domains share a storage generation" },
+                .wrong_source => .{ .marker = "Virtual#(Lookup)", .message = "returns a dependency outside the declared output contract" },
+                .missing_check => .{ .marker = "Virtual#(Lookup)", .message = "checks the declared region on entry for every outcome" },
+            },
+        });
     }
 }
 

@@ -382,6 +382,22 @@ handle, including copies and wrappers; create a new handle after retargeting.
 Unknown symbolic intermediate targets remain unsupported. Lifetime validity alone
 does not prove that a captured path still reaches the same storage.
 
+An access bound and a result dependency answer different questions. For
+example, a method can declare `reads(self.permit)` and `reads(self.backing)`
+but only `depends_on(result, self.backing)` on success. A caller must be able
+to supply both reads even if the request fails. Once the call returns, the
+permit can expire without invalidating the result. The result still carries
+the actual release observation and its dependencies. Reading a region does
+not by itself allow returning it. Naming a dependency grants no read access.
+
+The [reservation example](../tests/feature_tests/_support/virtual_reservation/source.rg)
+uses `effects_like` to enforce the mapped reads on every outcome. The current
+compositional checker supports these mappings through fields of a directly
+borrowed local record ending in a reference. It rejects unsupported intermediate
+loads and mutable aliases to the receiver. Rewriting a mapped slot currently
+expires the old handle even if the same reference is stored again. Updating
+an unrelated scalar leaves the handle usable.
+
 Region identity survives ordinary handle copies, returns and wrappers. The
 receiver's region remains distinct from the local handle slot: copying a handle
 does not access its receiver. Unknown captured regions may alias other unknown

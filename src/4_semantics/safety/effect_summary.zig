@@ -7257,6 +7257,27 @@ pub const EffectSummary = struct {
         };
     }
 
+    /// A named capture bound must be enforced by the dispatch graph
+    /// itself. Only unconditional checks on the same entry observation
+    /// qualify. A logical grant alone cannot authorize a physical access.
+    pub fn checksEntryAccess(self: *const EffectSummary, region: u32, write: bool) bool {
+        var current = false;
+        var required = std.EnumSet(Property.Kind).initMany(&.{ .backing_valid, .occupancy, .read_authority });
+        if (write) required.insert(.authority);
+        for (self.checks.items) |check| {
+            const demand = self.entryDemand(check) orelse break;
+            const port = self.ports[demand[0]];
+            if (check.use != .predicate or port.region != region) continue;
+            if (demand[1]) |i| {
+                const peer = self.ports[i];
+                if (peer.region == region and ((port.kind == .generation and peer.kind == .generation_snapshot) or
+                    (peer.kind == .generation and port.kind == .generation_snapshot))) current = true;
+            } else required.remove(port.kind);
+            if (current and required.count() == 0) return true;
+        }
+        return false;
+    }
+
     /// An erased receiver can implement a complete outcome without
     /// any captures. The layout admits either the entire declared
     /// reference frame or none of it. One identity witnesses that
