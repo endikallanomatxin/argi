@@ -33,3 +33,14 @@ take_both := (.right: $&Allocation, .source: $&Allocation) -> (.value: Pair) {
 drain_pair := (.owner: $&Allocation) -> (.value: Pair) {
     value = take_both(owner, owner).value
 }
+
+-- The caller may already have owners in this domain. The index is a
+-- library decision and supplies no static proof of which owner returns.
+insert_take := (.owner: $&Allocation, .fresh: Item, .index: UIntNative) -> (.value: Item) {
+    put(owner, 1, ~fresh)
+    value = take(owner, index).value
+}
+
+relay_insert_take := (.owner: $&Allocation, .fresh: Item, .index: UIntNative) -> (.value: Item) {
+    value = insert_take(owner, ~fresh, index).value
+}

@@ -149,6 +149,13 @@ probe "$t/ownership/471X_opaque_domains_early_close" 'trusted_opaque_mark_empty(
 probe "$t/ownership/472X_opaque_domains_shared_remainder" 'trusted_opaque_mark_empty(source)' 'opaque storage still contains a live value' "$t/_support/opaque_row/domains.rg"
 probe "$t/concurrency/504_opaque_domains_shared_loan"
 probe "$t/concurrency/505X_opaque_domains_shared_conflict" 'self&.counter& = self&.counter&' "$pending_read" "$t/_support/opaque_row/row.rg"
+# An open selection sees both the entry population and prior insertions.
+probe "$t/ownership/474_opaque_population_mixed"
+probe "$t/ownership/475X_opaque_population_mixed_remainder" 'trusted_opaque_mark_empty(.storage = $&owner)' 'opaque storage still contains a live value'
+probe "$t/ownership/476X_opaque_population_mixed_expired" 'if selected.counter&' 'reference observes an expired storage generation'
+probe "$t/concurrency/506_opaque_population_mixed_loan"
+probe "$t/concurrency/507X_opaque_population_mixed_entry" 'self&.counter& = self&.counter&' "$pending_read" "$t/_support/opaque_row/row.rg"
+probe "$t/concurrency/508X_opaque_population_mixed_insert" 'self&.counter& = self&.counter&' "$pending_read" "$t/_support/opaque_row/row.rg"
 probe "$t/concurrency/01_mutation_await"
 probe "$t/concurrency/03_shared_readers"
 probe "$t/concurrency/05_failed_submit"

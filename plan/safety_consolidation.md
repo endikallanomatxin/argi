@@ -927,15 +927,75 @@ rejected 50 negatives at the intended use. The 14 blocked positives
 and 5 blocked negatives were unchanged from `80273d94e`. The separate
 program run exercised 473 both natively and in the VM.
 
+#### Insertions before an open selection
+
+The [external helper](../tests/feature_tests/_support/opaque_row/domains.rg)
+inserts one owner and then extracts an arbitrary member. The input may
+be empty. With existing owners the result can carry any of their tokens
+or the new token. The [binding equation](sparse_effect_graph.md#a-linear-remainder-in-the-graph)
+keeps the complete product at the demand. A wrapper forwards the
+equation until the actual population can supply one selection and its
+complement. The library remains responsible for slot occupancy and
+membership. The compiler neither reads the index nor asks for a new
+promise of separation.
+
+The graph control inserts two members into an arbitrary tail and
+reverses the argument mapping. For zero through four existing members,
+it fixes each possible selection in turn. It checks every token,
+reference origin and saved generation against the input coordinates.
+The selected row and residual must partition the input occurrences
+exactly once.
+
+* [474](../tests/feature_tests/ownership/474_opaque_population_mixed/main.rg)
+  uses the helper first on empty storage, then with an existing owner.
+  The second insertion in the latter call takes its capture from the
+  first selection. Check the cleanup writes on native and VM.
+* [475X](../tests/feature_tests/ownership/475X_opaque_population_mixed_remainder/main.rg)
+  closes with one obligation left.
+  [476X](../tests/feature_tests/ownership/476X_opaque_population_mixed_expired/main.rg)
+  drains, retires a capture and then reads the selected view.
+* [506](../tests/feature_tests/concurrency/506_opaque_population_mixed_loan/main.rg)
+  passes both owners through erased relays and lends the selected
+  counter while the other destructor runs.
+  [507X](../tests/feature_tests/concurrency/507X_opaque_population_mixed_entry/main.rg)
+  lends the entry counter and
+  [508X](../tests/feature_tests/concurrency/508X_opaque_population_mixed_insert/main.rg)
+  lends the inserted counter. Both must fail at the destructor read.
+
+With these controls the serial safety matrix executed 37 positives and
+rejected 54 negatives at the intended use. The 14 blocked positives and
+5 blocked negatives and all prior outcomes matched `067ddd1af`.
+
+Repeat the six-owner control above with distinct counters. Insert
+indices 0 and 2 through 5, then insert index 1 and take index 0 either
+inline or through `relay_insert_take`. Extract indices 1 through 5.
+Begin and immediately complete six exclusive loans, all on the first
+capture or one on each successive capture. Destroy all six owners and
+check the counters. Median of three Debug invocations per cell, one
+frontend worker, no cache, object emission. RSS is the largest CLI
+process in each group.
+
+| Targets | Inline GlobalSafety ms | Wrapped GlobalSafety ms | Peak RSS MiB inline / wrapped |
+| --- | ---: | ---: | ---: |
+| Same selected capture | 319 | 317 | 138 / 138 |
+| Six distinct selections | 2,783 | 2,794 | 156 / 151 |
+
+These samples show similar cost at this width. They do not establish
+an asymptotic bound. Each supply walks its dependency cone and currently
+indexes a translation vector the size of the callee. Refining several
+physical grant targets can still distinguish permutations. Keep this
+cost separate from binding a mixed population.
+
 #### Limits of exact populations
 
 Each domain is homogeneous. Private tuple carriers can be reused across
 edges. The working frame can reserve an input per potential demand,
 while the published boundary retains only observed tuples. The number of
 demands is finite per summary. It provides no induction rule for growth
-on a back edge. A fresh insertion mixed with an arbitrary incoming tail
-cannot be sampled by drawing only from that tail. Competing retained
-versions of the same root remain unsupported. Guarded exits
+on a back edge. Competing retained versions of the same root remain
+unsupported. In particular, when a different formal closes a co-bound
+root, an extended demand cannot use the post-close version until that
+earlier checkpoint has its own operand. Guarded exits
 can add different numbers of members. A union of possible dependencies can still demand
 separation from an infeasible combination of unresolved arms. Exclude open
 changes at erasure, foreign and execution boundaries without
@@ -1035,13 +1095,13 @@ The native inline and helper versions agree for an empty domain with
 the guard off and a populated domain with either guard. Before this
 change both calls with the guard off failed during safety analysis.
 
-**Next representation gate.** Compare two separate wrappers with one
-wrapper performing both selections while the first result is still live.
-The current open input exposes one arbitrary member. Reopening an
-unchanged domain cannot model a second draw from a proper remainder.
-Keep changes through the first capture and its outstanding token visible
-to the second selection. Do not recover a physical index from syntax or
-enumerate ordered pairs at publication.
+**Representation gate.** The [shared](#shared-populations-at-a-call)
+and [mixed](#insertions-before-an-open-selection) cases now keep
+successive demands and their proper residuals. The next comparison is
+two modifying roles on one actual root versus the same operations on
+two independent roots. Every check must observe its reaching version,
+including on an early failure. A merge of the final populations loses
+that order.
 
 Keep the current division of responsibility. The provider promises
 that a particular slot belongs to the domain and has the stated
