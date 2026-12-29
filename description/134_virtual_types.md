@@ -222,8 +222,10 @@ Relay#(.T: Type): Contract = (
 ```
 
 Here either argument is an allowed dependency. The model additionally fixes
-the returned observation to `a`. A provider returning `b` fails at handle
-construction, even if a particular caller passes the same reference twice.
+the returned observation to `a`. A provider returning `b` fails at static
+selection or handle construction, even if a particular caller passes the
+same reference twice. Direct calls keep their own checked effects. An
+erased call uses the declared transformation.
 The model describes safety effects only. A provider can compute different
 scalar values and need fewer entry permissions. Every possible provider
 transition must fit a declared transition, including checks before failure

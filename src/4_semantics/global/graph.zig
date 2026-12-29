@@ -86,6 +86,7 @@ pub const VirtualCall = primitives.VirtualCall(Ids);
 pub const ContractSafetyConformance = struct {
     selection: primitives.ContractOperationIdentity,
     method: GlobalFunctionId,
+    effect_model: ?GlobalFunctionId = null,
     contract: primitives.MethodSafetyContract,
     receiver_input_index: ?u32,
     domains: []const primitives.StorageDomainMapping = &.{},

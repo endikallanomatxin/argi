@@ -180,6 +180,12 @@ pub fn expandFor(allocator: std.mem.Allocator, graph: *const graph_mod.GlobalSem
         const function_id: graph_mod.GlobalFunctionId = @enumFromInt(@as(u32, @intCast(cursor)));
         if (functions.contains(function_id)) try state.walkFunction(function_id);
     }
+    // A selected operation promises its model even when no handle
+    // is constructed. Keep proof dependencies out of runtime reachability.
+    if (state.include_models) for (graph.contract_safety_conformances.items) |proof| {
+        const model = proof.effect_model orelse continue;
+        if (functions.requiresConformance(graph, proof)) try state.includeFunction(model);
+    };
     return state.changed;
 }
 

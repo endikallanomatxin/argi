@@ -6684,7 +6684,7 @@ pub const FunctionEffects = struct {
 
         pub fn verifySelected(self: *Publisher, publication: *const FunctionEffects, proof: Graph.ContractSafetyConformance) !void {
             const signature = self.graph.function(proof.method);
-            if (proof.contract.relocations.len != 0) {
+            if (proof.contract.relocations.len != 0 and proof.effect_model == null) {
                 return self.verifyMoves(publication, signature, proof.contract, signature.input_bindings, null);
             }
             // The selected lifecycle wrapper consumes self at the cleanup
@@ -6692,7 +6692,27 @@ pub const FunctionEffects = struct {
             const lifecycle = signature.flags.is_deinit and
                 self.graph.contract_conformances.items[proof.selection.conformance].declaration ==
                     @import("../global/standard_contracts.zig").standardDefinition(self.graph, "Deinit");
-            try self.verifyMethod(publication, signature, proof.contract, .{ .graph = self.graph, .mappings = proof.domains }, if (lifecycle) .cleanup else .retained);
+            const regions = ContractRegions{ .graph = self.graph, .mappings = proof.domains };
+            if (proof.effect_model) |model| {
+                // Static selection can precede completion of the model's types.
+                const receiver = proof.receiver_input_index orelse return error.InvalidInterface;
+                if (!@import("../global/types.zig").modelMatches(self.graph, model, signature.input, signature.output, receiver))
+                    return error.ContractModelSignature;
+                try self.verifySpecification(publication, signature, proof.contract, regions, receiver, model);
+            }
+            try self.verifyMethod(publication, signature, proof.contract, regions, if (lifecycle) .cleanup else .retained);
+        }
+
+        // A selected implementation and its erased descriptor make the
+        // same promise. Only erased callers execute the public relation.
+        fn verifySpecification(self: *Publisher, publication: *const FunctionEffects, actual: Graph.Function, contract: MethodContract, regions: ContractRegions, receiver: u32, id: Graph.GlobalFunctionId) !void {
+            if (receiver >= actual.input.len) return error.InvalidInterface;
+            const model = self.graph.function(id);
+            const spec = try self.inferFlow(id);
+            var roles = regions;
+            roles.model = .{ .input = receiver, .provider = self.graph.fields.items[actual.input.start + receiver].ty };
+            try self.verifyMethod(spec, model, contract, roles, .retained);
+            try self.verifyModel(publication, actual.input_bindings, spec, model.input_bindings, receiver, contract.access_bounds);
         }
 
         fn verifyMoves(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, formals: Graph.BindingRange, erased_receiver: ?u32) !void {
@@ -6802,16 +6822,8 @@ pub const FunctionEffects = struct {
                     try self.verifyMoves(publication, actual, contract, method.effect_inputs, method.receiver_input_index);
                     continue;
                 }
-                if (method.effect_model) |id| {
-                    const model = graph.function(id);
-                    const spec = try self.inferFlow(id);
-                    const index = method.receiver_input_index;
-                    if (index >= actual.input.len) return error.InvalidInterface;
-                    var roles = regions;
-                    roles.model = .{ .input = index, .provider = graph.fields.items[actual.input.start + index].ty };
-                    try self.verifyMethod(spec, model, contract, roles, .retained);
-                    try self.verifyModel(publication, actual.input_bindings, spec, model.input_bindings, method.receiver_input_index, contract.access_bounds);
-                }
+                if (method.effect_model) |id|
+                    try self.verifySpecification(publication, actual, contract, regions, method.receiver_input_index, id);
                 try self.verifyMethod(publication, actual, contract, regions, if (method.effect_model == null) .erased else .retained);
             }
         }

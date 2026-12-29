@@ -308,6 +308,23 @@ pub fn operationInputsCompatible(graph: *const graph_mod.GlobalSemanticGraph, re
     return true;
 }
 
+pub fn modelMatches(graph: *const graph_mod.GlobalSemanticGraph, id: graph_mod.GlobalFunctionId, inputs: graph_mod.FieldRange, outputs: graph_mod.FieldRange, receiver: u32) bool {
+    const model = graph.function(id);
+    if (model.body == null or model.flags.is_c_abi or model.flags.is_once or model.safety_primitive != .none or
+        model.input.len != inputs.len or !operationFieldsEqual(graph, outputs, model.output)) return false;
+    for (0..inputs.len) |i| {
+        const field = graph.fields.items[inputs.start + i];
+        const role = graph.fields.items[model.input.start + i];
+        if (!std.mem.eql(u8, graph.text(field.name), graph.text(role.name))) return false;
+        if (i == receiver) {
+            const expected = graph.semanticType(field.ty);
+            const actual = graph.semanticType(role.ty);
+            if (expected != .pointer or actual != .pointer or expected.pointer.mutability != actual.pointer.mutability) return false;
+        } else if (!equal(graph, field.ty, role.ty)) return false;
+    }
+    return true;
+}
+
 pub fn operationFieldsEqual(graph: *const graph_mod.GlobalSemanticGraph, required: graph_mod.FieldRange, implementation: graph_mod.FieldRange) bool {
     if (required.len != implementation.len) return false;
     for (graph.fields.items[required.start..][0..required.len], graph.fields.items[implementation.start..][0..implementation.len]) |expected, actual| {

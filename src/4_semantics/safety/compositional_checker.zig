@@ -137,6 +137,7 @@ pub const Checker = struct {
             error.ContractExecutionNotProven => "cannot prove carries_execution moves the input receipts to the declared result",
             error.ContractRegionNotChecked => "needs an effects_like model that checks the declared region on entry for every outcome",
             error.ContractCaptureNotProven => "cannot bind the declared observation to the same receiver role",
+            error.ContractModelSignature => "requires an ordinary effects_like function with the method signature, allowing only the receiver type to change",
             error.ContractModelNotProven => "does not refine the declared effects_like model",
             error.ContractTransferNotProven => "cannot prove transfers(output, input) preserves the input owner and its dependencies",
             error.ContractAcquisitionUndeclared => "requires acquires(output) on the selected outcome for a fresh acquisition receipt",

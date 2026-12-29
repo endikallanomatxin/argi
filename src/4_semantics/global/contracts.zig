@@ -953,24 +953,6 @@ pub const Resolver = struct {
         return self.graph.declaration(globalizer.globalDecl(self.offsets[located.module_index], id)).function_id;
     }
 
-    fn modelMatches(self: *const Resolver, id: global_sg.GlobalFunctionId, inputs: global_sg.FieldRange, outputs: global_sg.FieldRange, receiver: u32) bool {
-        const graph = self.graph;
-        const model = graph.function(id);
-        if (model.body == null or model.flags.is_c_abi or model.flags.is_once or model.safety_primitive != .none or
-            model.input.len != inputs.len or !global_types.operationFieldsEqual(graph, outputs, model.output)) return false;
-        for (0..inputs.len) |i| {
-            const field = graph.fields.items[inputs.start + i];
-            const role = graph.fields.items[model.input.start + i];
-            if (!std.mem.eql(u8, graph.text(field.name), graph.text(role.name))) return false;
-            if (i == receiver) {
-                const expected = graph.semanticType(field.ty);
-                const actual = graph.semanticType(role.ty);
-                if (expected != .pointer or actual != .pointer or expected.pointer.mutability != actual.pointer.mutability) return false;
-            } else if (!global_types.equal(graph, field.ty, role.ty)) return false;
-        }
-        return true;
-    }
-
     fn validateVirtualContract(self: *Resolver, contract_ty: global_sg.GlobalTypeId, located: LocatedContractDefinition, source: primitives.SourceRef, conversion_permission: ?primitives.PointerMutability) !bool {
         const module = &self.modules[located.module_index];
         const storage = &module.semantic.parameterized_storage;
@@ -1017,7 +999,7 @@ pub const Resolver = struct {
             if (reason == null and requirement.effect_model != null) {
                 const model = self.effectModel(located, requirement);
                 const receiver = self.resolvedCapturePosition(located, requirement, contract_ty, inputs);
-                if (model == null or receiver == null or !self.modelMatches(model.?, inputs, outputs, receiver.?))
+                if (model == null or receiver == null or !global_types.modelMatches(self.graph, model.?, inputs, outputs, receiver.?))
                     reason = "effects_like requires an ordinary function with the method signature, allowing only the receiver type to change";
             }
             if (reason == null) if (requirement.safety_contract) |contract| {
@@ -3312,6 +3294,17 @@ pub const Resolver = struct {
     fn recordStaticSafetyContract(self: *Resolver, located: LocatedContractDefinition, requirement: parameterized_storage.ContractRequirement, concrete: global_sg.GlobalTypeId, method: global_sg.GlobalFunctionId, output: global_sg.GlobalTypeId, source: primitives.SourceRef, selection: primitives.ContractOperationIdentity) !void {
         const declared = requirement.safety_contract orelse return;
         const function = self.graph.function(method);
+        const receiver = self.capturePosition(located, requirement, self.capturesReferenceParticipant(located));
+        const model = self.effectModel(located, requirement);
+        if (requirement.effect_model != null and (model == null or receiver == null)) {
+            self.virtual_signature_failure = .{
+                .source = source,
+                .static_contract = true,
+                .method_name = self.modules[located.module_index].text(requirement.name),
+                .reason = "effects_like requires an ordinary function with the method signature, allowing only the receiver type to change",
+            };
+            return;
+        }
         const participant_type = self.graph.semanticType(concrete);
         const referent = if (self.capturesReferenceParticipant(located) and participant_type == .pointer)
             participant_type.pointer.child
@@ -3343,8 +3336,7 @@ pub const Resolver = struct {
             else => return err,
         };
         const domains = (try self.resolveStorageDomains(.{ .tuple = selection.conformance }, referent, located, source)) orelse return;
-        const receiver = self.capturePosition(located, requirement, self.capturesReferenceParticipant(located));
-        try self.graph.contract_safety_conformances.append(self.allocator, .{ .selection = selection, .method = method, .contract = contract, .receiver_input_index = receiver, .domains = domains, .source = source });
+        try self.graph.contract_safety_conformances.append(self.allocator, .{ .selection = selection, .method = method, .effect_model = model, .contract = contract, .receiver_input_index = receiver, .domains = domains, .source = source });
     }
 
     fn contractDefinitionFromType(self: *const Resolver, ty: global_sg.GlobalTypeId) ?global_sg.GlobalFamilyDefinitionId {

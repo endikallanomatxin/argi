@@ -121,6 +121,9 @@ pub fn verifyUnit(graph: *const graph_mod.GlobalSemanticGraph, unit: ?*const @im
         try require(value.selection.index < selected.operation_bindings.len);
         try require((@import("contract_evidence.zig").operationInConformance(graph, selected, value.selection.index) orelse return error.InvalidGlobalSemanticGraph).acceptsFunction(graph, value.method));
         try require(verify.idFits(value.method, graph.functions.items.len));
+        if (value.effect_model) |model| {
+            try require(value.receiver_input_index != null and verify.idFits(model, graph.functions.items.len));
+        }
         try require(verify.sourceFits(value.source, graph.files.items.len));
         try require(verify.sourceFits(value.contract.source, graph.files.items.len));
         const method = graph.function(value.method);
