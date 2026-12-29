@@ -150,6 +150,13 @@ probe "$t/polymorphism/410X_virtual_capture_pending_cleanup" 'if self&.gate& > 0
 probe "$t/polymorphism/411_virtual_capture_layout"
 probe "$t/polymorphism/412X_virtual_capture_layout_expired" 'if self&.gate& > 0 { result = ..some self&.item' 'reference observes an expired storage generation' "$lookup"
 probe "$t/polymorphism/413X_virtual_capture_layout_origin" 'handle ::= Virtual' 'Virtual implementation cannot bind the declared observation to the same receiver role'
+reservation="$t/_support/virtual_reservation/source.rg"
+probe "$t/polymorphism/414_virtual_reservation_providers"
+probe "$t/polymorphism/415_virtual_transient_region"
+probe "$t/polymorphism/416X_virtual_region_retarget" 'result = PageSource#().reserve' 'reference observes an expired storage generation' "$reservation"
+probe "$t/polymorphism/417X_virtual_expired_permit" 'permission ::= self&.gate&' 'reference observes an expired storage generation' "$reservation"
+probe "$t/polymorphism/418X_virtual_expired_release" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
+probe "$t/polymorphism/419X_virtual_suspended_permit" 'permission ::= self&.gate&' "$pending_read" "$reservation"
 probe "$t/c_interop/405_page_release_capture"
 probe "$t/c_interop/406X_page_release_stale" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
 probe "$t/concurrency/509_virtual_executor_contract"

@@ -65,28 +65,53 @@ contents, with the ordinary checks on any handle it calls. Changing the
 order of private scalars does not change the receiver's reference roles.
 Changing their relative order, nesting or permissions can change the proof.
 
+### Mapped entry access and retained result sources
+
 The [access and result controls](virtual_execution_safety.md#separating-uses-from-retained-roles)
-give two distinct obligations for the next change.
+now use the same named region mapping at static selection and erasure.
+The `effects_like` model has to check mapped accesses on every arm.
+Only the sources allowed by the corresponding result clause may survive
+in the result. Membership in an access bound grants no right to export
+the permission. Losing the permit after the call is harmless only if
+the result's own dependencies stay live.
 
-1. The selected `Allocator` implementation for pages reads `Memory` through
-   a stored reference. The external two-source heap calls a stored handle.
-   Both previously passed direct selection without a contract proof. Both
-   now fail the bound `writes(self)`. A declared region can describe the
-   first read statically. It still needs a stable binding at dispatch,
-   including how the receiver was reached. A delegated handle also needs
-   a bound on its own receiver, separate from reading the handle field.
-2. The reservation model still returns an FFI-based release and lifetime
-   pair. Even a complete transient footprint cannot substitute that pair
-   for the actual release receiver and anchor. Compare these roles on the
-   same successful outcome. Keep them attached to the owner rather than
-   adding a destructor or private runtime fields to the borrowed handle.
+* Polymorphism 414 calls a page provider and an external implementation
+  through one erased parameter. Both use the same release policy.
+  Polymorphism 415 rebuilds the handle after a slot change, updates an
+  unrelated scalar, lends the new target, synchronizes, reserves, rewrites
+  the slot and retires the temporary target before release.
+* 416X–419X reject a stale traversal, an expired permission, an expired
+  authorization at release and a permission still on loan. The internal
+  selection also checks wrong result sources and missing entry demands.
+  Distinct domains cannot observe the same generation. Grouping aliases
+  in one domain is legal. The parameter paths used by liveness and by
+  dispatch must agree even when private scalars shift physical offsets.
+* The focused Debug selection passed 35 program fixtures with no reported
+  leaks. The expanded internal selection passed 212 of 218. Its six
+  failures match the static-selection baseline below. The full suite
+  was not run.
+* In the serial [matrix](safety_repros/README.md), 43 programs ran and
+  63 failed at the intended check. All 130 earlier cases kept their
+  classification, including 18 blocked positives and 12 blocked negatives.
+  There were no unexpected outcomes. Compilation, linking and execution
+  took 97.80 s with peak RSS of 128276 KiB. LLVM for 414 contains two
+  concrete reservation methods and their single-entry vtables. Handles
+  still contain two pointers. The model has no runtime entry.
 
-Do not widen root writes to include arbitrary referents. Before changing
-the public allocator interface, demonstrate a common declared transformation
-for an external provider and a page provider. Require proof of the capture
-at use, including a retargeted field, refusal, and release after a temporary
-dependency has expired. Keep the two-source controls and the System entry
-blocked until those proofs exist.
+**Next boundary.** Keep the general `Allocator` proof separate. Its
+`writes(self)` permits neither a stored `Memory` read nor delegation through
+a stored handle. Prove the latter's receiver and footprint independently
+of its slot. Recover 396–398X without retaining that temporary source in
+the owner. The page and C heap release policies still need a result role
+that preserves the actual release receiver and lifetime witness on
+success. Never substitute one concrete provider for another.
+
+### Static selection at `6c8ce6e36`
+
+The selected `Allocator` implementation for pages reads `Memory` through
+a stored reference. The external two-source heap calls a stored handle.
+Both previously passed direct selection without a contract proof. Both
+now fail the bound `writes(self)`.
 
 Validation against the receiver-path baseline below, with one worker:
 

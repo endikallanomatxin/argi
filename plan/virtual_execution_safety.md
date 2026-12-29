@@ -175,33 +175,56 @@ twice. Changing the allowed result dependency to the gate fails too.
 This tests both spellings of the transient bound. It does not erase the
 provider or infer a new lifetime for the release operation.
 
-**Remaining boundary.** Bind temporary accesses explicitly at
-implementation checking with the existing named region vocabulary where
-possible. Carry the actual erased release operation and a separate
-lifetime witness through the [result role](#checking-a-result-role).
-Check both under the same success guard as storage and custody. Their
-identities can coincide but neither implies the other. The public model
-should constrain their behavior while hiding the private type. A method
-needing a delegated source must prove its receiver and traversal, even
-on refusal. An access bound grants no right to export a source, and
-`depends_on` alone cannot manufacture a release operation.
+**Checked at erasure.** [414](../tests/feature_tests/polymorphism/414_virtual_reservation_providers/main.rg)
+passes a page provider and an independent external record to the same
+erased caller. Both release through `Memory`. The external
+[reservation contract](../tests/feature_tests/_support/virtual_reservation/source.rg)
+used in 415–419X also reads a permission through a second receiver field.
+The implementation can refuse before reserving. The public model must
+check each mapped access on entry in every arm, including refusal. It
+has to demand the selected generation, backing, occupancy and physical
+access. A logical grant or a check in just the successful arm is insufficient.
 
-This is a proposed generalization. The current proof accepts a matching
-structural frame or its complete absence. It cannot yet bind a subset
-of independently named roles or an arbitrary result witness. Avoid a
-search over subsets, field types or providers. Keeping a concrete model
-per layout would instead split a common library interface. Extending
-`writes(self)` transitively would hide undeclared access and still give
-no provenance for a result.
+* Resolve a named region against the provider type. Match the same typed
+  path against the model, even when private scalars move the field. Use
+  that resolution both to bound accesses and to select the permitted
+  result sources. Apply outcome clauses under their corresponding tag.
+  Check the implementation and the model separately. Only the public
+  effects participate in an erased call.
+* When forming a handle, compare the observed generations of distinct
+  domains. Several paths in one domain may alias. Use an ordinary
+  inequality obligation so the comparison survives substitution.
+  Ordinary references require no new separation proof.
+* Restrict the receiver observation by each mapped reference slot's
+  version. Updating a slot or an enclosing value renews that version.
+  Changing a sibling scalar cannot expire it. A slot supplies neither
+  authority over the target nor a new dependency of an already returned
+  owner. The next call through an old handle fails. Rebuild the handle
+  after retargeting. The current proof accepts a direct lexical record
+  with tracked writes, without a writable alias to the receiver. It
+  conservatively expires the handle on any mapped slot rewrite.
+* These are graph effects. The slot requires a generation and a backing
+  bit per distinct mapped path during lowering. Path lookup scans local
+  ports. For M paths there are at most M(M−1)/2 comparisons at construction,
+  only across domains, with O(M) temporary snapshots. No new runtime
+  fields, destructor on the borrowed handle or dispatch tests are needed.
 
-**Decision gate.** First express the same transient access bound and
-retained role in an external implementation. Require 396–398X to reach
-the actual use, release after source expiry to succeed, an unavailable
-source to fail even on refusal and a changed traversal to require fresh
-evidence. Contrast page release with an independent arena anchor. Only
-add syntax if existing region and result mappings cannot express that
-correspondence. Keep a single result relation across providers. No grant
-for isolation, synchronization or population exhaustion follows from it.
+**Remaining boundary.** A named dependency bounds the sources a result
+may retain. It cannot manufacture a release operation or express a
+choice of private release protocols by itself. The public model still
+needs the same structural reference frame or its complete absence.
+`Allocator` currently permits a root write and models an FFI-based release.
+Neither the page provider's `Memory` observation nor access through the
+two-source provider's stored handle follows from that contract.
+
+Before extending it, require a delegated call to check its own receiver
+and traversal on entry, including refusal. Keep that temporary identity
+out of the returned owner. Preserve the release operation and lifetime
+witness on the same successful outcome as custody, even if those witnesses
+differ. Validate 396–398X and contrast page release with an independent
+arena anchor. Do not recover concrete providers, search field permutations
+or give a root write transitive access. Introduce syntax only if the
+existing region and result mappings cannot express the correspondence.
 
 ## Distinct properties
 
