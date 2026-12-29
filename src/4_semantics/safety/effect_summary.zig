@@ -225,6 +225,9 @@ pub const EffectSummary = struct {
         // A previously bound observation must agree. Absence allows
         // the first binding, never a proof of equality for later uses.
         match_if_present,
+        // The reaching remainder must have no occurrences. This check
+        // belongs to the domain version, independently of its element type.
+        exhausted,
         // A caller may retain this storage in its hidden frame. Keep
         // its identity even when no generation survives on normal exit.
         invalidate,
@@ -396,12 +399,15 @@ pub const EffectSummary = struct {
             self.streaming = false;
         }
 
+        fn beginStream(self: *Builder) void {
+            if (self.streaming) return;
+            self.advance();
+            self.streaming = true;
+        }
+
         fn extend(self: *Builder, allocator: std.mem.Allocator, instructions: anytype) !void {
             if (!self.effect.has_normal_exit) return;
-            if (!self.streaming) {
-                self.advance();
-                self.streaming = true;
-            }
+            self.beginStream();
             const coordinates = try self.effect.portIndex(allocator, &self.scratch_index);
             if (!try applyStream(self, allocator, coordinates, instructions)) self.stop();
         }
@@ -738,6 +744,23 @@ pub const EffectSummary = struct {
 
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, incoming: Check) !bool {
+            if (incoming.use == .exhausted) {
+                if (incoming.origin == null or incoming.other != null or incoming.expected) return error.InvalidInterface;
+                if (incoming.operand == .no) return true;
+                switch (self.effect.nodes.items[@intFromEnum(incoming.operand)]) {
+                    .input => |i| {
+                        if (self.effect.ports[i].kind != .remainder) return error.InvalidInterface;
+                        try self.appendCheck(allocator, incoming);
+                        return true;
+                    },
+                    .draw => |draw| if (!draw.tail) return error.InvalidInterface,
+                    .member => {},
+                    else => return error.InvalidInterface,
+                }
+                // A nonempty suffix owes at least one member regardless
+                // of its permutation. No selection is needed to fail here.
+                return self.recordAtomicCheck(allocator, .{ .operand = .yes, .expected = false, .origin = incoming.origin });
+            }
             if (self.drawOperand(incoming.operand, incoming.other)) |draw| return draw.checkRows(self, allocator, incoming);
             if (incoming.use == .invalidate) {
                 try self.invalidate(allocator, incoming.operand);
@@ -2763,7 +2786,7 @@ pub const EffectSummary = struct {
 
     // A population is a linear tail with a finite prefix of actual bundles.
     // Order is a construction detail. A take ranges over every occurrence.
-    // An open summary may prepend to its caller's tail but cannot inspect it.
+    // The unknown tail stays symbolic until checked exhaustion or binding.
     fn populationExtent(self: *const EffectSummary, root: Id) !struct { count: usize, entry: ?usize } {
         var tail = root;
         var count: usize = 0;
@@ -2850,11 +2873,15 @@ pub const EffectSummary = struct {
                 if (entry != .input or entry.input != step.root) return error.InvalidInterface;
                 break :blk .no;
             },
-            .require_empty => return builder.recordCheck(allocator, .{
-                .operand = if (prior == .no) .no else .yes,
-                .expected = false,
-                .origin = origin orelse return error.InvalidInterface,
-            }),
+            .require_empty => blk: {
+                if (!try builder.recordCheck(allocator, .{
+                    .operand = prior,
+                    .use = .exhausted,
+                    .expected = false,
+                    .origin = origin orelse return error.InvalidInterface,
+                })) return false;
+                break :blk .no;
+            },
             .insert => |source| blk: {
                 const payload = (try transferBundle(builder, allocator, source, null, origin orelse return error.InvalidInterface)) orelse return false;
                 break :blk try builder.intern(allocator, .{ .member = .{ payload, prior } });
@@ -5268,10 +5295,20 @@ pub const EffectSummary = struct {
         defer pending.deinit(allocator);
         if (self.has_normal_exit) {
             for (self.ports, binding, self.outputs.items, 0..) |property, to, output, port| {
-                // Only a private domain can start empty. An open function
-                // must return the very tail supplied on entry, exactly once.
-                if (port < input_count and property.kind == .remainder and
-                    (try self.populationExtent(output)).entry != port) return error.OutstandingCustody;
+                // Preserve the exact input tail unless this path requires
+                // that very input to be empty. A private reset cannot serve
+                // as evidence and a different tail is never interchangeable.
+                if (port < input_count and property.kind == .remainder) {
+                    const tail = (try self.populationExtent(output)).entry;
+                    if (tail != port) {
+                        if (tail != null) return error.OutstandingCustody;
+                        for (self.checks.items) |check| {
+                            if (check.use != .exhausted) continue;
+                            const node = self.nodes.items[@intFromEnum(check.operand)];
+                            if (node == .input and node.input == port) break;
+                        } else return error.OutstandingCustody;
+                    }
+                }
                 if (to == discarded_result) {
                     if (port < input_count and (property.kind.isCustody() or property.kind.isGrant()) and self.framedBySelection(port, binding)) continue;
                     if (self.outstandingDisposition(port)) |err| return err;
@@ -5812,39 +5849,82 @@ pub const EffectSummary = struct {
     pub const Opening = struct {
         root: u32,
         destination: elementary.Instruction.Bundle,
+        parameter: ?elementary.Instruction.Bundle = null,
         missing: DiagnosticId,
-        requirement: ?struct {
-            input: usize,
-            validation: elementary.Instruction.ObservationAccess.Validation,
-        } = null,
+        requirement: ?usize = null,
+        validation: ?elementary.Instruction.ObservationAccess.Validation = null,
 
         // Substitution or a refinement can renumber the ordered roots.
         // Match the consumed input, never a diagnostic or check index.
         fn activates(self: Opening, source: *const EffectSummary, check: Check) bool {
             const guard = self.requirement orelse return false;
-            return (source.requiredValue(check) orelse return false) == guard.input;
+            return (source.requiredValue(check) orelse return false) == guard;
         }
 
         // A selected value is validated at its first demand. The
         // preceding checks can still fail or exclude this alternative.
         fn validate(self: Opening, allocator: std.mem.Allocator, builder: *Builder) !bool {
+            // The input of an open cut is arbitrary. Its ordered
+            // availability requirement will validate the selected value
+            // once, at the boundary that supplies the actual occurrence.
+            const rest = try builder.read(allocator, self.root, builder.effect.ports);
+            if (builder.effect.nodes.items[@intFromEnum(rest)] == .input) return true;
             const coordinates = try builder.effect.portIndex(allocator, &builder.scratch_index);
             const end = try self.destination.end(builder.effect.ports.len);
             for (builder.effect.ports[self.destination.start..end]) |port| {
                 if (port.kind != .reference_origin) continue;
                 if (!try applyObservation(builder, allocator, coordinates, .{
                     .source = .stored(port.region),
-                    .use = .{ .observe = self.requirement.?.validation },
+                    .use = .{ .observe = self.validation orelse return error.InvalidInterface },
                 })) return false;
             }
             return true;
+        }
+
+        // A stored reference carries an identity and its saved version.
+        // Occupancy and permissions on its referent stay at the caller.
+        fn detachedKind(kind: Property.Kind) !?Property.Kind {
+            return switch (kind) {
+                .generation => .reference_origin,
+                .value_occupied, .value_custody, .generation_snapshot, .backing_valid => kind,
+                .occupancy, .authority, .read_authority, .custody => null,
+                else => error.UnsupportedOpaquePayload,
+            };
+        }
+
+        // Load the detached value from a caller cut without testing it
+        // early. Its availability is checked by the consuming operation.
+        fn detach(self: Opening, allocator: std.mem.Allocator, builder: *Builder, parameter: elementary.Instruction.Bundle) !void {
+            try self.refocus(allocator, builder, parameter);
+            const rest = builder.effect.nodes.items[@intFromEnum(builder.effect.outputs.items[self.root])];
+            if (rest != .input or rest.input != self.root) return error.UnsupportedOpaquePayload;
+            builder.beginStream();
+            const ports = builder.effect.ports;
+            const end = try self.destination.end(ports.len);
+            var target = self.destination.start;
+            for (ports[parameter.start..try parameter.end(ports.len)], parameter.start..) |property, i| {
+                const kind = try detachedKind(property.kind) orelse continue;
+                if (target >= end or ports[target].kind != kind) return error.UnsupportedOpaquePayload;
+                const value = if (kind == .reference_origin)
+                    try builder.intern(allocator, .{ .storage_identity = @intCast(i) })
+                else
+                    try builder.read(allocator, @intCast(i), ports);
+                if (kind == .value_occupied or kind == .value_custody) {
+                    const empty = if (kind == .value_occupied) Id.no else try builder.intern(allocator, .vacant_custody);
+                    if (try builder.read(allocator, target, ports) != empty) return error.OutstandingCustody;
+                    try builder.write(allocator, @intCast(i), kind, empty);
+                }
+                try builder.write(allocator, target, kind, value);
+                target += 1;
+            }
+            if (target != end) return error.UnsupportedOpaquePayload;
         }
 
         // An open cut denotes an arbitrary x and R with D = {x} + R.
         // We may choose again from D only if folding x restored the
         // complete input and nothing else still distinguishes x. Otherwise
         // leave its carrier empty: the ordinary availability check must fail.
-        fn refocus(self: Opening, allocator: std.mem.Allocator, builder: *Builder) !void {
+        fn refocus(self: Opening, allocator: std.mem.Allocator, builder: *Builder, parameter: elementary.Instruction.Bundle) !void {
             const graph = &builder.effect;
             if (!graph.has_normal_exit) return;
             const outputs = graph.outputs.items;
@@ -5854,8 +5934,8 @@ pub const EffectSummary = struct {
             const tail = nodes[@intFromEnum(head.member[1])];
             if (tail != .input or tail.input != self.root) return;
 
-            const start = self.destination.start;
-            const end = try self.destination.end(outputs.len);
+            const start = parameter.start;
+            const end = try parameter.end(outputs.len);
             var cursor = head.member[0];
             for (graph.ports[start..end], start..) |property, i| {
                 const kind = property.kind;
@@ -5865,14 +5945,7 @@ pub const EffectSummary = struct {
                     .value_custody => if (output != .vacant_custody) return,
                     else => if (!graph.exitForwardsEntry(i)) return,
                 }
-                // A reference crosses an open boundary as its referent
-                // and saved version. Only its observation is stored.
-                const field: Property.Kind = switch (kind) {
-                    .generation => .reference_origin,
-                    .value_occupied, .value_custody, .generation_snapshot, .backing_valid => kind,
-                    .occupancy, .authority, .read_authority, .custody => continue,
-                    else => return,
-                };
+                const field = try detachedKind(kind) orelse continue;
                 const part = nodes[@intFromEnum(cursor)];
                 if (part != .product or part.product.kind != field) return;
                 const term = nodes[@intFromEnum(part.product.parts[0])];
@@ -5956,11 +6029,11 @@ pub const EffectSummary = struct {
             // the callee. Earlier guards can still disable this path.
             if (opening.requirement) |guard| {
                 const call = self.call_transition orelse return error.InvalidInterface;
-                if (guard.input >= call.input_count) return error.InvalidInterface;
-                const actual = call.coordinates[guard.input];
+                if (guard >= call.input_count) return error.InvalidInterface;
+                const actual = call.coordinates[guard];
                 const end = try opening.destination.end(prefix.ports.len);
                 if (actual < opening.destination.start or actual >= end or prefix.ports[actual].kind != .value_occupied or
-                    !self.effect.?.requiresValue(guard.input)) return error.InvalidInterface;
+                    !self.effect.?.requiresValue(guard)) return error.InvalidInterface;
                 if (prefix.outputs.items[opening.root] == .no) {
                     if (prefix.outputs.items[actual] != .no) return error.InvalidInterface;
                     return prefix.share();
@@ -5969,10 +6042,18 @@ pub const EffectSummary = struct {
             var builder = try Builder.open(allocator, prefix);
             defer builder.deinit(allocator);
             builder.demand = demand;
-            if (self.openDomain()) try opening.refocus(allocator, &builder) else try builder.instructionsFrom(allocator, &.{.{
-                .operation = .{ .population = .{ .root = opening.root, .action = .{ .take = opening.destination } } },
-                .diagnostic = opening.missing,
-            }});
+            // The reaching version determines the cut. Exhaustion can
+            // make a caller-relative population concrete mid-function.
+            if ((try prefix.populationExtent(prefix.outputs.items[opening.root])).entry != null) {
+                try opening.detach(allocator, &builder, opening.parameter orelse return error.InvalidInterface);
+            } else {
+                try builder.instructionsFrom(allocator, &.{.{
+                    .operation = .{ .population = .{ .root = opening.root, .action = .{ .take = opening.destination } } },
+                    .diagnostic = opening.missing,
+                }});
+                if (builder.effect.has_normal_exit and opening.requirement == null and opening.validation != null and
+                    !try opening.validate(allocator, &builder)) builder.stop();
+            }
             return builder.freeze(allocator);
         }
 
@@ -16343,6 +16424,47 @@ test "compositional population splits preserve every bijection of bundles throug
     }
 }
 
+test "compositional exhaustion is an ordered requirement on one linear tail" {
+    const S = EffectSummary;
+    const I = elementary.Instruction;
+    const a = std.testing.allocator;
+    const failure: DiagnosticId = @enumFromInt(31);
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .remainder },
+        .{ .region = 1, .kind = .remainder },
+        .{ .region = 2, .kind = .value_occupied },
+    };
+    const close: I = .{ .operation = .{ .population = .{ .root = 0, .action = .require_empty } }, .diagnostic = failure };
+    var cursor: I.Cursor = .{ .remaining = &.{close} };
+    var seal = try S.publishInstructions(a, ports[0..1], &cursor);
+    defer seal.deinit(a);
+    try std.testing.expectEqual(1, seal.checks.items.len);
+    try std.testing.expectEqual(.exhausted, seal.checks.items[0].use);
+    var twice = try seal.then(a, &seal);
+    defer twice.deinit(a);
+    try std.testing.expect(try seal.sameEffect(a, &twice));
+
+    // The checked path may normalize this tail. It cannot reset a sibling.
+    const reset: I = .{ .operation = .{ .population = .{ .root = 1, .action = .begin } } };
+    var forged = try S.closeFlow(a, &ports, &.{ &.{.{ .target = 1, .accesses = &.{ close, reset } }}, &.{} }, 0, 1);
+    defer forged.deinit(a);
+    try std.testing.expectError(error.OutstandingCustody, forged.projectLocals(a, &ports, ports.len));
+
+    // Substitute the same summary on two different roots of the same graph.
+    const insert: I = .{ .operation = .{ .population = .{ .root = 0, .action = .{ .insert = .{ .start = 2, .width = 1 } } } }, .diagnostic = @enumFromInt(32) };
+    const fill: I = .{ .operation = .{ .property = .{ .target = ports[2], .action = .{ .set = true } } } };
+    cursor.remaining = &.{ close, reset, fill, insert };
+    var before = try S.publishInstructions(a, &ports, &cursor);
+    defer before.deinit(a);
+    var unrelated = try before.thenBound(a, &twice, &.{1});
+    defer unrelated.deinit(a);
+    try std.testing.expect(try before.sameEffect(a, &unrelated));
+    var rejected = try unrelated.thenBound(a, &twice, &.{0});
+    defer rejected.deinit(a);
+    try std.testing.expect(!rejected.has_normal_exit);
+    try std.testing.expectEqual(failure, rejected.checks.items[rejected.checks.items.len - 1].origin.?);
+}
+
 test "compositional population may only start empty behind a private boundary" {
     const S = EffectSummary;
     const a = std.testing.allocator;
@@ -16579,7 +16701,7 @@ test "compositional population may reopen only an unobserved, unchanged cut" {
         const domain = try b.intern(a, .{ .member = .{ bundle, if (case == .other_tail) .no else entry[0] } });
         try b.effect.outputs.appendSlice(a, &.{ domain, .no, vacant, entry[3], entry[4], entry[5], if (case == .escaped) origin else entry[6] });
         const checks = b.effect.checks.items.len;
-        try opening.refocus(a, &b);
+        try opening.refocus(a, &b, opening.destination);
         try std.testing.expectEqual(checks, b.effect.checks.items.len);
         if (case == .intact) {
             try std.testing.expectEqualSlices(S.Id, &entry, b.effect.outputs.items);
