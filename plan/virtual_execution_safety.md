@@ -7,6 +7,28 @@ for safety and code generation. This document describes the required proof.
 
 ## Dispatch from the declared transformation
 
+Selection and dispatch are separate proofs. The semantic unit selects
+an operation identity together with its specialized function. Check
+that pair's clauses against the ordinary publication, including static
+calls, cleanup and closed evaluations. An alias of the same function in
+another conformance cannot supply or require its promises. A concrete
+call keeps the body's obligations. Erasure additionally requires a
+closed public transformation that preserves those obligations.
+
+On every normal exit, ordinary consumption requires a vacant owner,
+empty storage and a new generation. The selected lifecycle wrapper
+performs its retirement at the cleanup edge. Its body can dispose of
+owned children and release private backing. A stored observation goes
+away with the owner, but its referent remains outside the destruction
+boundary. An unchanged input can reflect a write through another input
+only when the graph proves the complete alias chain and the producer
+is itself checked.
+
+Keep unsupported contracts distinct from failed proofs. In particular
+an operation following a stored pointer needs a bound on the external
+access. A previous successful static build that skipped conformance
+cannot justify granting that access in a virtual call.
+
 The safety registry stores the receiver position and the public contract.
 A call can use a closed structural clause, a signature-derived movement
 graph, or a named [effect model](../description/134_virtual_types.md#safety-across-implementations).

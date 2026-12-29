@@ -8141,6 +8141,14 @@ pub const EffectSummary = struct {
         return self.reflections(port) != null;
     }
 
+    /// Conformance checks every input producer separately. A private
+    /// result or backing port is outside that proof.
+    pub fn reflectsInputWrites(self: *const EffectSummary, port: usize, input_count: usize) bool {
+        var writes = self.reflections(port) orelse return false;
+        while (writes.next()) |producer| if (producer >= input_count) return false;
+        return true;
+    }
+
     fn framedBySelection(self: *const EffectSummary, port: usize, binding: []const u32) bool {
         if (self.exitForwardsEntry(port)) return true;
         var writes = self.reflections(port) orelse return false;

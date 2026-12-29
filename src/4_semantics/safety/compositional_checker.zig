@@ -53,10 +53,10 @@ pub const Checker = struct {
 
     pub fn analyzeEvaluation(self: *Checker, root: Graph.GlobalFunctionId, decisions: []const ?bool) !void {
         if (decisions.len != self.graph.function(root).input.len) return error.InvalidInterface;
-        try self.analyzeUnit(&.{root}, .{ .frozen = decisions });
+        try self.analyzeUnit(&.{root}, .{ .frozen = decisions }, null);
     }
 
-    fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry) !void {
+    fn analyzeUnit(self: *Checker, roots: []const Graph.GlobalFunctionId, execution: Entry, selected: ?*const reachability.FunctionSet) !void {
         self.publisher.annotations = &self.annotations;
         defer self.publisher.annotations = null;
         var repeated = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.graph.nodes.items.len);
@@ -108,6 +108,45 @@ pub const Checker = struct {
                 try self.checkEntries(&.{id}, .isolated);
         }
         try self.checkEntries(roots, execution);
+
+        // A function can implement several operations with different promises.
+        // Selection is by operation instance, never by body reachability alone.
+        // An exhaustive program has no selection filter. Evaluation, in
+        // contrast, must not inherit unrelated proofs from the retained graph.
+        const proofs = if (execution == .frozen) &unit else selected;
+        for (self.graph.contract_safety_conformances.items) |proof| {
+            if (proofs) |scope| if (!scope.requiresConformance(self.graph, proof)) continue;
+            const publication = try self.infer(proof.method);
+            self.publisher.verifySelected(publication, proof) catch |err| {
+                if (try self.reportContractFailure(err, proof.source, false)) return error.Reported;
+                if (FunctionEffects.unsupportedFlow(err) != null)
+                    return self.reject(proof.source, "this statically selected safety contract");
+                return err;
+            };
+        }
+    }
+
+    fn reportContractFailure(self: *Checker, err: anyerror, source: @import("../primitives/schema.zig").SourceRef, erased: bool) !bool {
+        const reason: []const u8 = switch (err) {
+            error.ContractReferentNotProven => "cannot prove refers_to for the returned observation",
+            error.ContractDependencyNotProven => if (erased) "returns a dependency outside the declared output contract" else "returns an undeclared output dependency",
+            error.ContractRelocationNotProven => "cannot prove relocates(destination, source)",
+            error.ContractAccessNotProven => "cannot prove its declared access bounds",
+            error.ContractInputNotPreserved => "does not preserve input storage as required by the contract",
+            error.ContractCompletionNotProven => "cannot prove completes_execution returns the grants for this input",
+            error.ContractExecutionNotProven => "cannot prove carries_execution moves the input receipts to the declared result",
+            error.ContractModelNotProven => "does not refine the declared effects_like model",
+            error.ContractTransferNotProven => "cannot prove transfers(output, input) preserves the input owner and its dependencies",
+            error.ContractAcquisitionUndeclared => "requires acquires(output) on the selected outcome for a fresh acquisition receipt",
+            error.ContractAcquisitionNotProven => "must prove acquires(output) returns one fresh acquisition receipt on the declared outcome",
+            error.ContractOwnershipNotProven => "does not prove the declared output ownership",
+            error.ContractConsumptionNotProven => "cannot prove consumes for the declared input on every normal return",
+            else => return false,
+        };
+        const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, source);
+        const subject: []const u8 = if (erased) "Virtual implementation" else "implementation of the selected safety contract";
+        try self.diagnostics.add(location, .semantic, "{s} {s}", .{ subject, reason });
+        return true;
     }
 
     fn infer(self: *Checker, id: Graph.GlobalFunctionId) !*const FunctionEffects {
@@ -143,66 +182,7 @@ pub const Checker = struct {
                 try self.diagnostics.add(location, .semantic, "storage may still have outstanding destruction obligations at this boundary", .{});
                 return error.Reported;
             }
-            if (err == error.VirtualReferentNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove refers_to for the returned observation", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualDependencyNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation returns a dependency outside the declared output contract", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualRelocationNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove relocates(destination, source)", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualAccessNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove its declared access bounds", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualInputNotPreserved) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation does not preserve input storage as required by the contract", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualCompletionNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove completes_execution returns the grants for this input", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualExecutionNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove carries_execution moves the input receipts to the declared result", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualModelNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation does not refine the declared effects_like model", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualTransferNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation cannot prove transfers(output, input) preserves the input owner and its dependencies", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualAcquisitionUndeclared) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "returning a fresh acquisition receipt through Virtual requires acquires(output) on the selected outcome", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualAcquisitionNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation must prove acquires(output) returns one fresh acquisition receipt on the declared outcome", .{});
-                return error.Reported;
-            }
-            if (err == error.VirtualOwnershipNotProven) {
-                const location = @import("../global/source_location.zig").location(self.graph, self.diagnostics, failure_source);
-                try self.diagnostics.add(location, .semantic, "Virtual implementation does not prove the declared output ownership", .{});
-                return error.Reported;
-            }
+            if (try self.reportContractFailure(err, failure_source, true)) return error.Reported;
             const reason = FunctionEffects.unsupportedFlow(err) orelse return err;
             return self.reject(failure_source, switch (reason) {
                 error.UnsupportedBody => "the effects in this function body",
@@ -443,6 +423,6 @@ pub const Checker = struct {
                     try roots.append(self.allocator, id);
             }
         }
-        try self.analyzeUnit(roots.items, .sequential);
+        try self.analyzeUnit(roots.items, .sequential, unit);
     }
 };

@@ -170,33 +170,33 @@ pub const FunctionEffects = struct {
                 // Its enclosing tags must follow from the declared outcome.
                 for (input.projections, 0..) |step, depth| {
                     if (step != .variant) continue;
-                    const tag = active orelse return error.VirtualExecutionNotProven;
+                    const tag = active orelse return error.ContractExecutionNotProven;
                     for (self.inputs, 0..) |candidate, index| {
                         if (candidate.binding == source and candidate.property.kind == .variant_tag and
                             sameProjectionPath(candidate.projections, input.projections[0 .. depth + 1]) and
                             effect.exitPreservesEntryControl(tag, index)) break;
-                    } else return error.VirtualExecutionNotProven;
+                    } else return error.ContractExecutionNotProven;
                 }
-                if (!effect.exitHasNoReceipt(ordinal)) return error.VirtualExecutionNotProven;
+                if (!effect.exitHasNoReceipt(ordinal)) return error.ContractExecutionNotProven;
                 var found = false;
                 for (self.outputs, self.inputs.len..) |output, coordinate| {
                     if (output.property.kind != .execution_receipt) continue;
                     switch (try effect.exitEntryRelation(allocator, coordinate, active, ordinal)) {
                         .unreachable_exit => continue :effects,
                         .never => continue,
-                        .mixed => return error.VirtualExecutionNotProven,
+                        .mixed => return error.ContractExecutionNotProven,
                         .always => {},
                     }
-                    if (found or output.binding != result) return error.VirtualExecutionNotProven;
+                    if (found or output.binding != result) return error.ContractExecutionNotProven;
                     for (output.projections, 0..) |step, depth| {
-                        if (step == .variant and (depth != 0 or variant != step.variant)) return error.VirtualExecutionNotProven;
+                        if (step == .variant and (depth != 0 or variant != step.variant)) return error.ContractExecutionNotProven;
                     }
                     found = true;
                 }
-                if (!found) return error.VirtualExecutionNotProven;
+                if (!found) return error.ContractExecutionNotProven;
             }
         }
-        if (!represented) return error.VirtualExecutionNotProven;
+        if (!represented) return error.ContractExecutionNotProven;
     }
 
     fn proveExecutionCompletion(self: *const FunctionEffects, allocator: std.mem.Allocator, source: Graph.GlobalBindingId, active: ?usize) !void {
@@ -208,10 +208,10 @@ pub const FunctionEffects = struct {
                 if (!effect.has_normal_exit) continue;
                 if (active) |tag| if (effect.exitIsBooleanConstant(tag, false)) continue;
                 if (!effect.exitHasNoReceipt(entry) or !try effect.exitReturnsGrant(allocator, active, entry, .completed))
-                    return error.VirtualCompletionNotProven;
+                    return error.ContractCompletionNotProven;
             }
         }
-        if (!represented) return error.VirtualCompletionNotProven;
+        if (!represented) return error.ContractCompletionNotProven;
     }
 
     fn provesForwardedResult(self: *const FunctionEffects, result: Graph.GlobalBindingId, source: Graph.GlobalBindingId) bool {
@@ -642,6 +642,10 @@ pub const FunctionEffects = struct {
 
         fn declaredFlow(self: *Publisher, method: Graph.VirtualMethodRegistry) !FunctionEffects {
             const contract = method.safety_contract orelse return error.UnsupportedVirtual;
+            return self.declaredStorageFlow(contract, method.effect_inputs, method.receiver_input_index);
+        }
+
+        fn declaredStorageFlow(self: *Publisher, contract: MethodContract, formals: Graph.BindingRange, erased_receiver: ?u32) !FunctionEffects {
             // A relocation is an exact transfer. An invalidation is a
             // conservative postcondition, even for an empty method body.
             const moves = contract.relocations.len != 0;
@@ -654,10 +658,9 @@ pub const FunctionEffects = struct {
                 }
             }
             for (contract.relocations) |move| {
-                if (move.source == method.receiver_input_index or move.destination == method.receiver_input_index)
+                if (move.source == erased_receiver or move.destination == erased_receiver)
                     return error.UnsupportedVirtual;
             }
-            const formals = method.effect_inputs;
             return self.publishMoves(self.graph.binding_refs.items[formals.start..][0..formals.len], contract.relocations);
         }
 
@@ -868,9 +871,9 @@ pub const FunctionEffects = struct {
                     try self.demandForwardedPointees(graph, traversal_arena, call.input, null, &traversed);
                     if (try self.discoverTarget(site.*)) |model| {
                         const fields = graph.function(model).input;
-                        if (call.self_input_index >= fields.len) return error.VirtualModelNotProven;
+                        if (call.self_input_index >= fields.len) return error.ContractModelNotProven;
                         const role = graph.semanticType(graph.fields.items[fields.start + call.self_input_index].ty);
-                        if (role != .pointer or role.pointer.mutability != call.self_permission) return error.VirtualModelNotProven;
+                        if (role != .pointer or role.pointer.mutability != call.self_permission) return error.ContractModelNotProven;
                         try requestReceiver(graph, traversal_arena, &traversed, call.handle, &.{.dereference}, role.pointer.child);
                     }
                 }
@@ -3355,16 +3358,12 @@ pub const FunctionEffects = struct {
                 // generation simplified under a successful dispatch guard.
                 if (port.property.kind == .generation_snapshot and (!port.stored_observation or port.receiver_role != null)) {
                     slot.* = .private_snapshot;
-                } else if (signature.flags.is_deinit and port.projections[0] == .dereference and !port.stored_observation) {
+                } else if (signature.flags.is_deinit and port.projections[0] == .dereference) {
                     // Destroying the receiver may empty its children or
                     // retire owned storage. It must frame borrowed referents,
                     // including conditional aliases of an indirect write.
-                    switch (port.property.kind) {
-                        .value_custody, .value_generation, .execution_receipt => {},
-                        else => if (!try isAddressPort(graph, port)) {
-                            slot.* = .{ .preserve = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step) };
-                        },
-                    }
+                    if (!try retiredWithOwner(graph, port))
+                        slot.* = .{ .preserve = try recordDiagnostic(allocator, &sites, null, DiagnosticSite.separation_step) };
                 }
                 project = project or slot.* != .publish;
             }
@@ -4493,7 +4492,7 @@ pub const FunctionEffects = struct {
                         .custody, .value_custody => if (shape.hasToken(ev.graph, tag, path))
                             try ev.claim(leaf.property, site, operations),
                         .acquisition_receipt => if (shape.hasToken(ev.graph, tag, path)) {
-                            if (role == null or !role.?.acquisition) return error.VirtualAcquisitionUndeclared;
+                            if (role == null or !role.?.acquisition) return error.ContractAcquisitionUndeclared;
                             try appendAccessCheck(ev.allocator, ev.sites, operations, site, DiagnosticSite.result_vacancy_step, .{
                                 .target = leaf.property,
                                 .action = .fresh,
@@ -6535,7 +6534,7 @@ pub const FunctionEffects = struct {
             if (receiver != .reference) return error.UnsupportedVirtual;
             const access: Access = if (write) .write else .read;
             if (path.fields.len == 0) {
-                if (write and receiver.reference.mutability != .read_write) return error.VirtualAccessNotProven;
+                if (write and receiver.reference.mutability != .read_write) return error.ContractAccessNotProven;
                 return if (port.projections.len == 0) access else .none;
             }
             var part = receiver.reference.child;
@@ -6544,7 +6543,7 @@ pub const FunctionEffects = struct {
             }
             const leaf = value_shape.describe(graph, part);
             if (leaf != .reference) return error.UnsupportedVirtual;
-            if (write and leaf.reference.mutability != .read_write) return error.VirtualAccessNotProven;
+            if (write and leaf.reference.mutability != .read_write) return error.ContractAccessNotProven;
             if (port.projections.len == 0) return .read;
             if (port.projections.len != path.fields.len + 1 or port.projections[0] != .dereference) return .none;
             for (path.fields, port.projections[1..]) |field, step| {
@@ -6620,7 +6619,7 @@ pub const FunctionEffects = struct {
             }
             for (publication.effects.effects.items) |*effect| {
                 if (!effect.requiresOnlyAccess(.{ .readable = &readable, .writable = &writable, .linear = &transferred, .retains_checks = !erased }))
-                    return if (contract.bounded_access) error.VirtualAccessNotProven else error.UnsupportedVirtualRequirements;
+                    return if (contract.bounded_access) error.ContractAccessNotProven else error.UnsupportedVirtualRequirements;
             }
         }
 
@@ -6647,6 +6646,38 @@ pub const FunctionEffects = struct {
             return false;
         }
 
+        // A consuming edge retires owned subobjects and their private
+        // backing. A reference field does not confer ownership of its target.
+        fn retiredWithOwner(graph: *const Graph.GlobalSemanticGraph, port: Port) !bool {
+            if (port.stored_observation) return true;
+            return switch (port.property.kind) {
+                .value_custody, .value_generation, .execution_receipt => true,
+                else => try isAddressPort(graph, port),
+            };
+        }
+
+        pub fn verifySelected(self: *Publisher, publication: *const FunctionEffects, proof: Graph.ContractSafetyConformance) !void {
+            const signature = self.graph.function(proof.method);
+            if (proof.contract.relocations.len != 0) {
+                return self.verifyMoves(publication, signature, proof.contract, signature.input_bindings, null);
+            }
+            // The selected lifecycle wrapper consumes self at the cleanup
+            // edge, after its body. A reused ordinary body has no such edge.
+            const lifecycle = signature.flags.is_deinit and
+                self.graph.contract_conformances.items[proof.selection.conformance].declaration ==
+                    @import("../global/standard_contracts.zig").standardDefinition(self.graph, "Deinit");
+            try self.verifyMethod(publication, signature, proof.contract, proof.domains, if (lifecycle) .cleanup else .retained);
+        }
+
+        fn verifyMoves(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, formals: Graph.BindingRange, erased_receiver: ?u32) !void {
+            var spec = try self.declaredStorageFlow(contract, formals, erased_receiver);
+            defer spec.deinit(self.allocator);
+            self.verifyModel(publication, signature.input_bindings, &spec, formals, erased_receiver, &.{}) catch |err| switch (err) {
+                error.ContractModelNotProven, error.UnsupportedVirtualRole => return error.ContractRelocationNotProven,
+                else => return err,
+            };
+        }
+
         fn verifyVirtualDescriptor(self: *Publisher, descriptor: Graph.Virtualize) !void {
             const graph = self.graph;
             const methods = graph.virtual_registry_refs.items[descriptor.safety_methods.start..][0..descriptor.safety_methods.len];
@@ -6666,21 +6697,16 @@ pub const FunctionEffects = struct {
                 }
                 const actual = graph.function(implementation);
                 if (method.effect_inputs.len != 0 and contract.relocations.len != 0) {
-                    var spec = try self.declaredFlow(method);
-                    defer spec.deinit(self.allocator);
-                    self.verifyModel(publication, actual.input_bindings, &spec, method.effect_inputs, method.receiver_input_index, &.{}) catch |err| switch (err) {
-                        error.VirtualModelNotProven, error.UnsupportedVirtualRole => return error.VirtualRelocationNotProven,
-                        else => return err,
-                    };
+                    try self.verifyMoves(publication, actual, contract, method.effect_inputs, method.receiver_input_index);
                     continue;
                 }
                 if (method.effect_model) |id| {
                     const model = graph.function(id);
                     const spec = try self.inferFlow(id);
-                    try self.verifyMethod(spec, model, contract, descriptor.domains, false);
+                    try self.verifyMethod(spec, model, contract, descriptor.domains, .retained);
                     try self.verifyModel(publication, actual.input_bindings, spec, model.input_bindings, method.receiver_input_index, contract.access_bounds);
                 }
-                try self.verifyMethod(publication, actual, contract, descriptor.domains, method.effect_model == null);
+                try self.verifyMethod(publication, actual, contract, descriptor.domains, if (method.effect_model == null) .erased else .retained);
             }
         }
 
@@ -6711,17 +6737,18 @@ pub const FunctionEffects = struct {
 
         // Refinement is inclusion of complete normal and violating effects.
         // Match parameter positions and paths, never local binding names.
-        fn verifyModel(self: *Publisher, actual: *const FunctionEffects, body: Graph.BindingRange, spec: *const FunctionEffects, model: Graph.BindingRange, receiver: u32, bounds: []const AccessBound) !void {
+        fn verifyModel(self: *Publisher, actual: *const FunctionEffects, body: Graph.BindingRange, spec: *const FunctionEffects, model: Graph.BindingRange, receiver: ?u32, bounds: []const AccessBound) !void {
             const graph = self.graph;
             if (actual.worker != null or spec.worker != null or spec.open_domains.len != 0 or
-                body.len != model.len or actual.results.len != spec.results.len or actual.open_domains.len != 0 or receiver >= body.len)
+                body.len != model.len or actual.results.len != spec.results.len or actual.open_domains.len != 0 or (receiver != null and receiver.? >= body.len))
                 return error.UnsupportedVirtual;
             const a = graph.binding_refs.items[body.start..][0..body.len];
             const b = graph.binding_refs.items[model.start..][0..model.len];
             const omitted: ?EffectSummary.CaptureFrame = if (actual.inputs.len == spec.inputs.len) null else blk: {
-                const ty = value_shape.describe(graph, graph.binding(a[receiver]).ty);
+                const index = receiver orelse return error.UnsupportedVirtualRole;
+                const ty = value_shape.describe(graph, graph.binding(a[index]).ty);
                 if (ty != .reference or !value_shape.isPlainValue(graph, ty.reference.child)) return error.UnsupportedVirtualRole;
-                const role = receiverRole(graph, spec.inputs, b[receiver]) orelse return error.UnsupportedVirtualRole;
+                const role = receiverRole(graph, spec.inputs, b[index]) orelse return error.UnsupportedVirtualRole;
                 if (role.source(actual.inputs.len) != spec.inputs.len) return error.UnsupportedVirtualRole;
                 break :blk role;
             };
@@ -6730,7 +6757,7 @@ pub const FunctionEffects = struct {
             defer granted.deinit(self.allocator);
             for (actual.inputs, 0..) |left, port| {
                 const right = spec.inputs[if (omitted) |role| role.source(port) else port];
-                const index = std.mem.indexOfScalar(Graph.GlobalBindingId, a, left.binding) orelse return error.VirtualModelNotProven;
+                const index = std.mem.indexOfScalar(Graph.GlobalBindingId, a, left.binding) orelse return error.ContractModelNotProven;
                 if (index >= b.len or b[index] != right.binding or !samePort(left, right)) return error.UnsupportedVirtualRole;
                 // Only an explicit write at dispatch guarantees this predicate.
                 // A mutable type alone says nothing about suspended authority.
@@ -6740,12 +6767,12 @@ pub const FunctionEffects = struct {
                             try granted.append(self.allocator, @intCast(port));
                     }
                 }
-                if (index == receiver and left.projections.len != 0 and
+                if (receiver != null and index == receiver.? and left.projections.len != 0 and
                     !@import("../global/types.zig").equal(graph, try layout_ports.declaredType(graph, left), try layout_ports.declaredType(graph, right))) return error.UnsupportedVirtualRole;
             }
             for (actual.outputs, spec.outputs[0..actual.outputs.len]) |left, right| {
-                const index = std.mem.indexOfScalar(Graph.GlobalBindingId, actual.results, left.binding) orelse return error.VirtualModelNotProven;
-                if (index >= spec.results.len or spec.results[index] != right.binding or !samePort(left, right)) return error.VirtualModelNotProven;
+                const index = std.mem.indexOfScalar(Graph.GlobalBindingId, actual.results, left.binding) orelse return error.ContractModelNotProven;
+                if (index >= spec.results.len or spec.results[index] != right.binding or !samePort(left, right)) return error.ContractModelNotProven;
             }
             if (actual.effects.effects.items.len == 0) return;
             var reduced: EffectSummary.Closure = if (omitted) |role|
@@ -6757,7 +6784,7 @@ pub const FunctionEffects = struct {
             for (actual.effects.effects.items) |*effect| {
                 for (candidates) |*allowed| {
                     if (try effect.refinesContract(self.allocator, allowed, granted.items)) break;
-                } else return error.VirtualModelNotProven;
+                } else return error.ContractModelNotProven;
             }
         }
 
@@ -6766,15 +6793,18 @@ pub const FunctionEffects = struct {
                 a.receiver_role == b.receiver_role and layout_ports.sameProjectionPath(a.projections, b.projections);
         }
 
-        fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, erased: bool) !void {
+        const Proof = enum { retained, erased, cleanup };
+
+        fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, proof: Proof) !void {
             const graph = self.graph;
+            const erased = proof == .erased;
             if (publication.open_domains.len != 0) return error.UnsupportedVirtual;
             const rule = ResultRule.resolve(graph, contract, signature.output);
             if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
             inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
                 if (comptime @typeInfo(field.type) == .pointer and
                     !std.mem.eql(u8, field.name, "access_bounds") and !std.mem.eql(u8, field.name, "outcomes") and !std.mem.eql(u8, field.name, "owned_outputs") and !std.mem.eql(u8, field.name, "dependencies") and !std.mem.eql(u8, field.name, "referents") and
-                    !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions"))
+                    !std.mem.eql(u8, field.name, "consumed_inputs") and !std.mem.eql(u8, field.name, "relocations") and !std.mem.eql(u8, field.name, "invalidates") and !std.mem.eql(u8, field.name, "transfers") and !std.mem.eql(u8, field.name, "execution_transfers") and !std.mem.eql(u8, field.name, "completed_executions"))
                 {
                     if (@field(contract, field.name).len != 0) return error.UnsupportedVirtual;
                 }
@@ -6785,10 +6815,19 @@ pub const FunctionEffects = struct {
                 try self.verifyAccess(publication, signature, contract, domains, erased);
             } else if (contract.access_bounds.len != 0 or domains.len != 0) return error.UnsupportedVirtual;
             const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
+            for (contract.consumed_inputs) |ordinal| {
+                if (ordinal >= inputs.len) return error.InvalidInterface;
+                if (erased) return error.UnsupportedVirtual;
+                if (proof == .cleanup and ordinal == 0) continue;
+                const owner = findValuePort(publication.inputs, inputs[ordinal], &.{}, .custody) orelse return error.ContractConsumptionNotProven;
+                for (publication.effects.effects.items) |*effect| {
+                    if (effect.has_normal_exit and !effect.vacatesOwner(owner.property.region)) return error.ContractConsumptionNotProven;
+                }
+            }
             for (contract.referents) |ref| {
                 if (ref.input_index >= inputs.len or ref.output_index >= publication.results.len) return error.InvalidInterface;
                 if (!publication.provesExactReference(publication.results[ref.output_index], inputs[ref.input_index]))
-                    return error.VirtualReferentNotProven;
+                    return error.ContractReferentNotProven;
             }
             const allocator = self.allocator;
             // A transfer preserves the complete result, including each
@@ -6798,7 +6837,7 @@ pub const FunctionEffects = struct {
                 const result = publication.results[transfer.output_index];
                 if (!value_shape.transport(graph, graph.binding(result).ty).movesOwner()) return error.UnsupportedVirtual;
                 if (!publication.provesForwardedResult(result, inputs[transfer.input_index]))
-                    return error.VirtualTransferNotProven;
+                    return error.ContractTransferNotProven;
             }
             if (erased and !contract.bounded_access)
                 try self.verifyAccess(publication, signature, contract, domains, true);
@@ -6823,23 +6862,32 @@ pub const FunctionEffects = struct {
                             if (kind.isReceipt() and effect.exitHasNoReceipt(coordinate)) continue;
                             if (kind == .value_occupied and effect.exitIsBooleanConstant(coordinate, false)) continue;
                             if (kind == .value_custody and try effect.exitProvesVacantCustody(allocator, coordinate, null)) continue;
-                            return error.VirtualTransferNotProven;
+                            return error.ContractTransferNotProven;
                         }
                     }
                     if (effect.exitPreservesEntry(coordinate)) continue;
-                    if (erased and kind != .occupancy) return error.VirtualInputNotPreserved;
+                    if (contract.consumed_inputs.len != 0) {
+                        const ordinal = std.mem.indexOfScalar(Graph.GlobalBindingId, inputs, port.binding) orelse return error.InvalidInterface;
+                        if (std.mem.indexOfScalar(u32, contract.consumed_inputs, @intCast(ordinal)) != null) {
+                            if (port.projections.len == 0) switch (kind) {
+                                .occupancy, .custody, .generation, .generation_snapshot => continue,
+                                else => {},
+                            } else if (proof == .cleanup and try retiredWithOwner(graph, port)) continue;
+                        }
+                    }
+                    if (erased and kind != .occupancy) return error.ContractInputNotPreserved;
                     if (kind.isControl()) continue;
                     // An alias reflection grants no permission of its own.
                     // Every actual writer must pass this same loop.
-                    if (kind == .occupancy and effect.reflectsWrites(coordinate)) continue;
+                    if (effect.reflectsInputWrites(coordinate, publication.inputs.len)) continue;
                     if (kind == .occupancy and port.projections.len == 0 and effect.exitIsBooleanConstant(coordinate, true)) {
                         for (contract.invalidates) |ordinal| {
                             if (ordinal >= inputs.len) return error.InvalidInterface;
                             if (inputs[ordinal] == port.binding) break;
-                        } else return error.VirtualInputNotPreserved;
+                        } else return error.ContractInputNotPreserved;
                         continue;
                     }
-                    return error.VirtualInputNotPreserved;
+                    return error.ContractInputNotPreserved;
                 }
             }
             try self.proveVirtualOwnership(publication, contract.owned_outputs, null);
@@ -6937,7 +6985,7 @@ pub const FunctionEffects = struct {
                             .variant_tag => if (port.projections.len != 1) return error.UnsupportedVirtual,
                             .value_occupied, .value_custody => {},
                             .acquisition_receipt => if (live) {
-                                if (!acquired) return error.VirtualAcquisitionUndeclared;
+                                if (!acquired) return error.ContractAcquisitionUndeclared;
                                 receipts += 1;
                             },
                             else => return error.UnsupportedVirtual,
@@ -6945,18 +6993,18 @@ pub const FunctionEffects = struct {
                         for (publication.effects.effects.items) |*effect| {
                             switch (port.property.kind) {
                                 .acquisition_receipt => if (construction != null and !try effect.exitProvesAcquisition(allocator, coordinate, active, live))
-                                    return error.VirtualAcquisitionNotProven,
+                                    return error.ContractAcquisitionNotProven,
                                 .value_occupied => if (construction != null and effect.has_normal_exit and !effect.exitIsBooleanConstant(coordinate, true))
                                     return error.UnsupportedVirtual,
                                 .reference_origin, .generation_snapshot => if (!try effect.exitUsesOnly(allocator, coordinate, active, allowed))
-                                    return error.VirtualDependencyNotProven,
+                                    return error.ContractDependencyNotProven,
                                 .value_custody, .custody => {
                                     if (construction == null and owns) continue;
                                     if (live) {
                                         if (!owns or !try effect.exitProvesFreshCustody(allocator, coordinate, active))
-                                            return error.VirtualOwnershipNotProven;
+                                            return error.ContractOwnershipNotProven;
                                     } else if (!try effect.exitProvesVacantCustody(allocator, coordinate, active))
-                                        return error.VirtualOwnershipNotProven;
+                                        return error.ContractOwnershipNotProven;
                                 },
                                 else => {},
                             }
@@ -6964,7 +7012,7 @@ pub const FunctionEffects = struct {
                     }
                     // A single role identifies one authority. Splitting it
                     // across several outputs would require distinctness proof.
-                    if (acquired and receipts != 1) return error.VirtualAcquisitionNotProven;
+                    if (acquired and receipts != 1) return error.ContractAcquisitionNotProven;
                 }
             }
         }
@@ -6976,10 +7024,10 @@ pub const FunctionEffects = struct {
                 const binding = publication.results[output];
                 const coordinate = for (publication.outputs, publication.inputs.len..) |port, index| {
                     if (port.binding == binding and port.property.kind == .value_custody) break index;
-                } else return error.VirtualOwnershipNotProven;
+                } else return error.ContractOwnershipNotProven;
                 for (publication.effects.effects.items) |*effect| {
                     if (!try effect.exitProvesFreshCustody(self.allocator, coordinate, active))
-                        return error.VirtualOwnershipNotProven;
+                        return error.ContractOwnershipNotProven;
                 }
             }
         }

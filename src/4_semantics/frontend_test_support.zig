@@ -4322,6 +4322,77 @@ test "production compositional safety composes a nested reference erasure" {
     });
 }
 
+test "compositional contract access bounds hold under static selection and erasure" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.value: Int32)
+        \\load := (.input: &Int32) -> (.n: Int32) { n = input& }
+        \\Reader#(.T: Type): Contract = (
+        \\    .sample: (.self: &T, .input: &Int32) -> (.n: Int32) where {
+    ;
+    const body =
+        \\    }
+        \\)
+        \\implement Reader#(Cell) (
+        \\    .sample = (.self: &Cell, .input: &Int32) -> (.n: Int32) { n = load(input) }
+        \\)
+        \\main := () -> () {
+        \\    cell ::= Cell(1)
+        \\    x :: Int32 = 44
+    ;
+    inline for (.{ false, true }) |erased| {
+        const call = if (erased)
+            \\    reader ::= Virtual#(Reader)(&cell)
+            \\    if Reader#().sample(&reader, &x) != 44 { abort }
+        else
+            \\    if Reader#(Cell).sample(&cell, &x) != 44 { abort }
+        ;
+        inline for (.{ false, true }) |allowed| {
+            const bound = if (allowed) "reads(input)" else "no_access()";
+            _ = try environment.check(.{
+                .name = (if (erased) "erased_" else "direct_") ++ (if (allowed) "allowed_read" else "hidden_read"),
+                .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ bound ++ "\n" ++ body ++ "\n" ++ call ++ "\n}" }},
+                .diagnostic = if (allowed) null else .{ .message = "cannot prove its declared access bounds" },
+            });
+        }
+    }
+}
+
+test "compositional contract proves consumption on the selected body including alias reflections" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Resource := (.n: Int32)
+        \\implement Deinit#(Resource) (.deinit = (.self: $&Resource) -> () {})
+        \\Releaser#(.T: Type): Contract = (
+        \\    .release: (.self: &T, .item: $&Resource) -> () where consumes(item)
+        \\)
+        \\Manager := (.n: Int32)
+        \\implement Releaser#(Manager) (
+        \\    .release = (.self: &Manager, .item: $&Resource) -> () {
+    ;
+    const suffix =
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    m ::= Manager(0)
+        \\    resource ::= Resource(0)
+        \\    Releaser#(Manager).release(&m, $&resource)
+        \\}
+    ;
+    inline for (.{ false, true }) |destroys| {
+        const action = if (destroys) "deinit(.self = item)" else "";
+        _ = try environment.check(.{
+            .name = if (destroys) "selected_consumption" else "missing_consumption",
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ action ++ "\n" ++ suffix }},
+            .diagnostic = if (destroys) null else .{ .message = "cannot prove consumes" },
+        });
+    }
+}
+
 test "production compositional safety checks storage preservation before Virtual erasure" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);
