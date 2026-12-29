@@ -817,7 +817,15 @@ test "compositional Virtual acquisition rejects a receipt spent on one returning
         \\    source ::= Virtual#(Source)(&producer)
     ;
     const suffix = start ++ "\n}";
-    const first_use = prefix ++ "\n        acquires(result)\n" ++ method ++ "false" ++ start ++ "\n" ++
+    // A signature-only operation needs an explicit bound for the
+    // grant. The erased caller has no body from which to recover it.
+    _ = try environment.check(.{
+        .name = "virtual_acquisition_missing_grant",
+        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        acquires(result)\n" ++ method ++ "false" ++ suffix }},
+        .diagnostic = .{ .message = "cannot prove its declared access bounds" },
+    });
+    const bounded = prefix ++ "\n        writes(ffi)";
+    const first_use = bounded ++ "\n        acquires(result)\n" ++ method ++ "false" ++ start ++ "\n" ++
         \\    ffi ::= ForeignFunctionInterface()
         \\    root ::= erase_reference#(ForeignFunctionInterface)(.base = &ffi).reference
         \\    storage ::= produce(&source, $&ffi, root, false)
@@ -835,13 +843,13 @@ test "compositional Virtual acquisition rejects a receipt spent on one returning
     });
     _ = try environment.check(.{
         .name = "virtual_acquisition_ownership_only",
-        .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        owns(result)\n" ++ method ++ "false" ++ suffix }},
+        .files = &.{.{ .path = "main.rg", .code = bounded ++ "\n        owns(result)\n" ++ method ++ "false" ++ suffix }},
         .diagnostic = .{ .message = "requires acquires(output) on the selected outcome" },
     });
     inline for (.{ "false", "spend" }) |condition| {
         _ = try environment.check(.{
             .name = "virtual_acquisition_" ++ condition,
-            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n        acquires(result)\n" ++ method ++ condition ++ suffix }},
+            .files = &.{.{ .path = "main.rg", .code = bounded ++ "\n        acquires(result)\n" ++ method ++ condition ++ suffix }},
             .diagnostic = if (comptime std.mem.eql(u8, condition, "spend"))
                 .{ .message = "must prove acquires(output) returns one fresh acquisition receipt" }
             else

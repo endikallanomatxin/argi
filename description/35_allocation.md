@@ -20,15 +20,29 @@ bounds uses `trusted_deallocate_raw` with an explicit FFI capability. The
 adapter must establish that the bounds name a live block in its custody
 and match the provider.
 
-For erased calls, the current reservation and release models use the same
-foreign authorization role. Release requires write access to the receiver.
-A receiver such as `Memory` also needs its captured FFI capability at
-release. A direct FFI receiver has no additional capture. The contract
-does not guarantee isolation or authorize cleanup on a different thread.
-Other providers can have different physical strategies, but erasure
-currently requires proof against this particular public effect. In
-particular, implementing `Deallocator` for `Memory` does not prove that a
-reservation through `PageAllocator` returns the declared release receiver.
+An allocator may keep private counters and use a borrowed service.
+On success the service can supply both the lifetime anchor and the
+receiver of the saved release operation. The allocator itself can then
+go out of scope. The service must outlive its use. A failed reservation
+returns no such dependency.
+
+| Provider | Required for acquisition | Saved for release |
+| --- | --- | --- |
+| C heap | FFI authorization | The same FFI capability |
+| Page mapping | Page size from `Memory` and its FFI authorization | The observed `Memory` receiver, which needs its FFI authorization on release |
+
+Both satisfy the [same effect model](134_virtual_types.md#safety-across-implementations).
+A single caller can use either through `Virtual#(Allocator)`. A collection
+may grow with a different provider. Each old allocation keeps its own
+release operation and bounds until cleanup. Changing a provider field
+cannot redirect an outstanding allocation. Release requires write access
+to its saved receiver. Neither acquisition nor release establishes isolation
+or permission to transfer the owner to another thread.
+
+The model covers a direct capability or a service holding that capability.
+It does not describe an arbitrary delegated call or a separate lifetime
+that expires on an arena reset. The provider remains responsible for
+pairing a physical acquisition with a compatible release strategy.
 
 The ordinary `allocate_bytes` helper accepts size and optional alignment.
 The unique typed `allocate#(T)` helper accepts an optional count, defaulting
@@ -131,7 +145,9 @@ retains the acquisition's original extent and alignment.
 of any temporal owner or initialized `T`. Its address, size, and alignment are
 private to bundled core. `acquire_heap_storage(size, alignment, ffi)` and
 `acquire_page_storage(memory, size, alignment)` return `Errable#(AcquiredStorage)`.
-Neither publishes a receipt on failure. A zero-size request is valid and grants
+The foreign grant must be live and authorized at acquisition, even on a
+path that fails or never reaches cleanup. Neither function publishes a
+receipt on failure. A zero-size request is valid and grants
 no readable bytes, even when acquisition reserves heap or page padding.
 
 An erased provider can return the same authorization under a checked

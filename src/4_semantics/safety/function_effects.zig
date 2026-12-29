@@ -892,6 +892,16 @@ pub const FunctionEffects = struct {
                         const role = graph.semanticType(graph.fields.items[fields.start + call.self_input_index].ty);
                         if (role != .pointer or role.pointer.mutability != call.self_permission) return error.ContractModelNotProven;
                         try requestReceiver(graph, traversal_arena, &traversed, call.handle, &.{.dereference}, role.pointer.child);
+                        const spec = try self.inferFlow(model);
+                        const formals = graph.function(model).input_bindings;
+                        const receiver = graph.binding_refs.items[formals.start + call.self_input_index];
+                        for (spec.inputs) |port| {
+                            if (port.binding != receiver or port.property.kind != .generation) continue;
+                            const depth = traversalDepth(port.projections);
+                            if (depth <= 1) continue;
+                            const path = try std.mem.concat(traversal_arena, Projection, &.{ &.{.dereference}, port.projections[0 .. depth - 1] });
+                            try requestReceiver(graph, traversal_arena, &traversed, call.handle, path, role.pointer.child);
+                        }
                     }
                 }
                 if (node.content != .struct_field_access and node.content != .dereference) continue;
@@ -913,7 +923,8 @@ pub const FunctionEffects = struct {
                 const binding = demand.root;
                 const initializer = graph.binding(binding).initialization orelse continue;
                 if (!body_nodes.contains(initializer) or std.mem.indexOfScalar(Graph.GlobalBindingId, input, binding) != null) continue;
-                if (traversed.values()[traversal_index]) |role| {
+                if (demand.projections.len != 0) {
+                    const role = traversed.values()[traversal_index];
                     try requestReceiver(graph, traversal_arena, &traversed, initializer, demand.projections[0 .. demand.projections.len - 1], role);
                     continue;
                 }
@@ -958,11 +969,12 @@ pub const FunctionEffects = struct {
                 const shape = value_shape.describe(graph, ty);
                 for (traversed.keys(), traversed.values()) |place, role| {
                     if (place.root != binding) continue;
-                    const receiver = role orelse continue;
+                    if (place.projections.len == 0) continue;
+                    const receiver = try layout_ports.projectedType(graph, binding, place.projections, role);
                     if (value_shape.describe(graph, receiver) != .record) continue;
                     const first = boundary.items.len;
                     try appendValuePorts(graph, allocator, paths.allocator(), binding, receiver, &next_region, &ports, &boundary, .{ .through = place.projections });
-                    for (boundary.items[first..]) |*port| port.receiver_role = receiver;
+                    for (boundary.items[first..]) |*port| port.receiver_role = role;
                 }
                 if (traversed.contains(.{ .root = binding }) and (shape == .reference or shape == .virtual)) {
                     const target = if (shape == .reference) shape.reference.child else ty;
@@ -1671,8 +1683,19 @@ pub const FunctionEffects = struct {
                                 if (producer) |native| {
                                     const callee = graph.function(native.call.callee);
                                     const arguments = try selectedCallArguments(graph, native.call.input, callee.input);
-                                    for (arguments) |argument|
-                                        try evaluate.readArgument(argument.value, &operations);
+                                    // The registered acquisition primitives take
+                                    // scalar extents and an FFI reference. Check
+                                    // the grant before either receipt outcome.
+                                    for (arguments) |argument| {
+                                        const ty = graph.node(argument.value).ty orelse return error.UnsupportedAcquisition;
+                                        if (value_shape.describe(graph, ty) != .reference) {
+                                            try evaluate.readArgument(argument.value, &operations);
+                                            continue;
+                                        }
+                                        const grant = try resolveReadReference(graph, allocator, boundary.items, &snapshots, argument.value, &sites, &operations);
+                                        if (grant.originProperty() != null or grant.observation.kind != .generation_snapshot) return error.UnsupportedAcquisition;
+                                        try requireCapability(allocator, grant.region, &sites, &operations);
+                                    }
                                 } else {
                                     const value = graph.node(site).content;
                                     if (value != .int_literal or value.int_literal != acquisition.failure.sentinel(graph.target.stdTarget()))
@@ -6828,9 +6851,9 @@ pub const FunctionEffects = struct {
             }
         }
 
-        // Reference leaves reached through record fields form a single
-        // frame. Conditional paths and extra indirections cannot use
-        // one witness for the presence of the entire frame.
+        // Only unconditional reference fields form a removable frame.
+        // Its presence is witnessed by an outer observation, never by
+        // the authority reached through a second load.
         fn receiverRole(graph: *const Graph.GlobalSemanticGraph, inputs: []const Port, receiver: Graph.GlobalBindingId) ?EffectSummary.CaptureFrame {
             var first: ?u32 = null;
             var end: u32 = 0;
@@ -6840,17 +6863,72 @@ pub const FunctionEffects = struct {
                 if (port.projections.len < 2 or port.projections[0] != .dereference) return null;
                 if (first == null) first = @intCast(i) else if (end != i) return null;
                 if (i == first.? or !sameProjectionPath(inputs[i - 1].projections, port.projections)) {
-                    for (port.projections[1..]) |step| if (step != .field) return null;
+                    for (port.projections[1..]) |step| if (step != .field and step != .dereference) return null;
                     if (value_shape.describe(graph, layout_ports.declaredType(graph, port) catch return null) != .reference) return null;
                 }
                 end = @intCast(i + 1);
                 switch (port.property.kind) {
-                    .generation => anchor = @intCast(i),
+                    .generation => {
+                        if (anchor == null or inputs[anchor.?].projections.len > port.projections.len)
+                            anchor = @intCast(i);
+                    },
                     .authority, .read_authority, .generation_snapshot, .backing_valid, .reference_origin, .occupancy => {},
                     else => return null,
                 }
             }
             return .{ .first = first orelse return null, .end = end, .anchor = anchor orelse return null };
+        }
+
+        // A service may be its own terminal capability. Keep all the
+        // capability's checks and identify only the returned observation.
+        // Match paths, independent of which traversal was requested first.
+        fn directFrame(self: *Publisher, spec: *const FunctionEffects, frame: EffectSummary.CaptureFrame) !EffectSummary.CaptureFrame {
+            const service = spec.inputs[frame.anchor];
+            var role = frame;
+            role.first = frame.anchor;
+            role.end = frame.anchor + 1;
+            const direct = layout_ports.Capture.terminalIndex(service, spec.inputs) orelse return error.UnsupportedVirtualRole;
+            if (!try self.erasedCapture(spec, role.anchor)) return error.UnsupportedVirtualRole;
+            role.direct = direct;
+            const grant = spec.inputs[direct].property.region;
+            for (spec.inputs[frame.first..frame.end], frame.first..) |port, i| {
+                if (port.property.region == grant) continue;
+                if (port.property.region != service.property.region) return error.UnsupportedVirtualRole;
+                role.first = @min(role.first, @as(u32, @intCast(i)));
+                role.end = @max(role.end, @as(u32, @intCast(i + 1)));
+            }
+            if (direct >= role.first and direct < role.end) return error.UnsupportedVirtualRole;
+            return role;
+        }
+
+        // The public relation may return the observed identity as a
+        // borrowed handle. It cannot grant a typed view of an unknown
+        // representation, mutate the captured slot or change its grant.
+        fn erasedCapture(self: *Publisher, spec: *const FunctionEffects, generation: usize) !bool {
+            const region = spec.inputs[generation].property.region;
+            var forwarded = false;
+            for (spec.inputs, 0..) |input, i| {
+                if (input.property.region != region) continue;
+                switch (input.property.kind) {
+                    .generation, .generation_snapshot, .backing_valid, .occupancy, .read_authority => {},
+                    else => return false,
+                }
+                for (spec.effects.effects.items) |*effect| {
+                    if (effect.has_normal_exit and !effect.exitPreservesEntry(i)) return false;
+                }
+            }
+            for (spec.outputs, spec.inputs.len..) |output, i| {
+                if (output.property.kind != .reference_origin) continue;
+                const ty = try layout_ports.declaredType(self.graph, output);
+                const leaf = value_shape.Value.fromType(self.graph, ty);
+                if (leaf.carries_address) continue;
+                if (leaf.shape == .reference and @import("../global/types.zig").isBuiltin(self.graph, leaf.shape.reference.child, .Any)) continue;
+                if (leaf.shape != .virtual) return false;
+                for (spec.effects.effects.items) |*effect| {
+                    if ((effect.exitStorageCoordinate(i) orelse continue) == generation) forwarded = true;
+                }
+            }
+            return forwarded;
         }
 
         // Refinement is inclusion of complete normal and violating effects.
@@ -6865,8 +6943,10 @@ pub const FunctionEffects = struct {
             const omitted: ?EffectSummary.CaptureFrame = if (actual.inputs.len == spec.inputs.len) null else blk: {
                 const index = receiver orelse return error.UnsupportedVirtualRole;
                 const ty = value_shape.describe(graph, graph.binding(a[index]).ty);
-                if (ty != .reference or !value_shape.isPlainValue(graph, ty.reference.child)) return error.UnsupportedVirtualRole;
-                const role = receiverRole(graph, spec.inputs, b[index]) orelse return error.UnsupportedVirtualRole;
+                if (ty != .reference or actual.inputs.len > spec.inputs.len) return error.UnsupportedVirtualRole;
+                var role = receiverRole(graph, spec.inputs, b[index]) orelse return error.UnsupportedVirtualRole;
+                if (!value_shape.isPlainValue(graph, ty.reference.child))
+                    role = try self.directFrame(spec, role);
                 if (role.source(actual.inputs.len) != spec.inputs.len) return error.UnsupportedVirtualRole;
                 break :blk role;
             };
@@ -6879,9 +6959,10 @@ pub const FunctionEffects = struct {
                 if (index >= b.len or b[index] != right.binding) return error.UnsupportedVirtualRole;
                 if (receiver != null and index == receiver.? and left.projections.len != 0) {
                     if (!sameProperty(left, right)) return error.UnsupportedVirtualRole;
-                    if (layout_ports.Capture.from(graph, right)) |capture| {
-                        if (right.projections.len != capture.fields.len + 1 or left.projections[0] != .dereference or
-                            !capture.matches(left, 1)) return error.ContractCaptureNotProven;
+                    if (layout_ports.Capture.role(graph, right, spec.inputs)) |capture| {
+                        if (left.projections[0] != .dereference) return error.ContractCaptureNotProven;
+                        const direct = if (omitted) |role| role.direct != null else false;
+                        if (!capture.accepts(left, 1, direct)) return error.ContractCaptureNotProven;
                     } else if (!samePort(left, right) or
                         !@import("../global/types.zig").equal(graph, try layout_ports.declaredType(graph, left), try layout_ports.declaredType(graph, right))) return error.UnsupportedVirtualRole;
                 } else if (!samePort(left, right)) return error.UnsupportedVirtualRole;
@@ -7219,12 +7300,19 @@ pub const FunctionEffects = struct {
             }
         }, true);
 
+        fn traversalDepth(path: []const Projection) usize {
+            var depth = path.len;
+            while (depth > 0 and path[depth - 1] != .dereference) depth -= 1;
+            return depth;
+        }
+
         // Key the public layout by the complete path to the receiver,
         // never by the containing argument or a concrete implementation.
-        fn requestReceiver(graph: *const Graph.GlobalSemanticGraph, arena: std.mem.Allocator, traversed: *Traversals, operand: Site, suffix: []const Projection, receiver: Graph.GlobalTypeId) !void {
+        fn requestReceiver(graph: *const Graph.GlobalSemanticGraph, arena: std.mem.Allocator, traversed: *Traversals, operand: Site, suffix: []const Projection, receiver: ?Graph.GlobalTypeId) !void {
             var path: std.ArrayList(Projection) = .empty;
             const binding = try structuralPlace(graph, arena, operand, suffix, &path) orelse return;
             try traversed.put(arena, .{ .root = binding }, null);
+            if (path.items.len == 0 and receiver == null) return;
             try path.append(arena, .dereference);
             const item = try traversed.getOrPut(arena, .{ .root = binding, .projections = path.items });
             if (item.found_existing and item.value_ptr.* != receiver) return error.UnsupportedVirtual;
@@ -7258,15 +7346,11 @@ pub const FunctionEffects = struct {
                 const formal = graph.binding_refs.items[bindings.start + ordinal];
                 for (callee.inputs) |port| {
                     if (port.binding != formal) continue;
-                    const role = port.receiver_role orelse {
-                        if (source == .binding_use and value == .virtual and port.property.kind == .generation)
-                            try traversed.put(allocator, .{ .root = source.binding_use }, null);
-                        continue;
-                    };
-                    var depth = port.projections.len;
-                    while (depth > 0 and port.projections[depth - 1] != .dereference) depth -= 1;
-                    if (depth == 0) return error.InvalidInterface;
-                    try requestReceiver(graph, allocator, traversed, argument.value, port.projections[0 .. depth - 1], role);
+                    if (source == .binding_use and value == .virtual and port.property.kind == .generation)
+                        try traversed.put(allocator, .{ .root = source.binding_use }, null);
+                    const depth = traversalDepth(port.projections);
+                    if (depth == 0) continue;
+                    try requestReceiver(graph, allocator, traversed, argument.value, port.projections[0 .. depth - 1], port.receiver_role);
                 }
             }
         }
@@ -7441,7 +7525,7 @@ pub const FunctionEffects = struct {
             var selected = reference;
             if (capture != .ordinary or inputs[ordinal].receiver_role != null) {
                 if (reference.through) |member| {
-                    if (layout_ports.Capture.from(graph, inputs[ordinal])) |key|
+                    if (layout_ports.Capture.role(graph, inputs[ordinal], inputs)) |key|
                         selected.through = try member.withCapture(arena, key);
                 }
             }

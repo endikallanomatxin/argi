@@ -242,6 +242,17 @@ An earlier reference still counts even if the operation never reads it.
 This correspondence selects the actual observation at the call. It does
 not require the model and provider to share a byte layout.
 
+A returned erased receiver may itself be the capability that the model
+reaches through it. For example, an [allocator](35_allocation.md) may hold
+a foreign grant directly where the model borrows a service containing that
+grant. The direct role must occupy the same position in the receiver's
+safety shape, with the exact terminal reference type and permission.
+The intermediate service must be read-only in the transformation and
+its identity must be forwarded into an erased result. This rule cannot
+provide a typed view of a different representation. Both the returned
+identity and the grant checks bind to the original observation. A stale
+observation stays stale.
+
 Two handles of the same contract in a record have separate receiver
 paths. Their captures may still alias. Passing the record to a helper or
 its destructor preserves the distinction. The operation must have access
@@ -257,8 +268,8 @@ missing capture. A refusal must still discharge any request that the
 contract promises to complete. A receiver with a stale or temporarily
 inaccessible reference still has that capture.
 
-The compiler currently supports this omission for a whole frame of
-references reached through record fields. It rejects unrepresentable
+A capture-free implementation can omit only a whole frame of references
+reached through record fields. It rejects unrepresentable
 mappings at erasure. It never casts the receiver to the model type. The
 specification adds no runtime call, storage or trust grant. An ordinary
 call of the model, if written, retains ordinary behavior.

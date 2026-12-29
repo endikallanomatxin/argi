@@ -5,6 +5,7 @@ _HeapSource#(.T: Type): Contract = (
         .result: Errable#(AcquiredStorage, (..out_of_memory))
     ) where {
         writes(self)
+        writes(ffi)
         on result ..ok { acquires(result) }
         on result ..error {}
     }

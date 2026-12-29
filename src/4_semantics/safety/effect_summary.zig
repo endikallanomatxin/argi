@@ -5842,10 +5842,10 @@ pub const EffectSummary = struct {
                     const concrete = region.value_ptr.* orelse break;
                     // The last step projects either the observation slot
                     // or its referent. Both require the same shape proof.
-                    const load = selection.nextLoad();
+                    const load = selection.nextLoadAt(concrete.position());
                     if (selection.receiver_capture) |graph| {
                         const member = load orelse selection.member;
-                        if (member != null and (load == null or selection.member == null) and
+                        if (member != null and (member.?.capture != null or load == null or selection.member == null) and
                             member.?.plainReceiver(graph, concrete.position()))
                         {
                             slot.* = absent_role;
@@ -7287,6 +7287,10 @@ pub const EffectSummary = struct {
         end: u32,
         anchor: u32,
 
+        // A directly held capability is both the returned receiver
+        // and the terminal grant. Only its entry identity is shared.
+        direct: ?u32 = null,
+
         pub fn source(role: CaptureFrame, index: usize) usize {
             return if (index < role.first) index else index + (role.end - role.first);
         }
@@ -7310,7 +7314,7 @@ pub const EffectSummary = struct {
                     try result.appendDistinct(allocator, &index, projected);
                     continue;
                 }
-                if (!effect.has_draws) continue;
+                if (role.direct != null or !effect.has_draws) continue;
                 const draw = for (effect.ports[result_start..], effect.outputs.items[result_start..]) |port, root| {
                     if (port.kind != .variant_tag) continue;
                     const node = effect.nodes.items[@intFromEnum(root)];
@@ -7384,6 +7388,7 @@ pub const EffectSummary = struct {
                         !try regions.match(allocator, port.region, formal.region)) return null;
                     map[from.*] = @intCast(i);
                 }
+                if (role.direct) |id| map[role.anchor] = map[id];
                 // A model may reserve backing for another outcome.
                 for (end..map.len) |i| {
                     if (!effect.dormantBacking(i)) return null;
@@ -7412,6 +7417,7 @@ pub const EffectSummary = struct {
             if (target) |ports|
                 return try view.composeTerms(allocator, ports, map, null, null, .{ .producers = producers, .framed = &.{} }, live, null);
 
+            std.debug.assert(role.direct == null);
             // A removed precondition cannot supply a known post-value.
             var builder = try Builder.open(allocator, &view);
             defer builder.deinit(allocator);
