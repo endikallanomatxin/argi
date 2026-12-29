@@ -19,7 +19,9 @@ run := (.owner: $&Allocation, .extra: Bool) -> () {
     -- Only the true arm can still have an owner observing q.
     moved :: Int32
     relocate($&q, $&moved)
-    abort
+    -- The empty arm must return so the call with a retained owner runs.
+    if extra { abort }
+    trusted_opaque_mark_empty(owner)
 }
 
 main := () -> () {

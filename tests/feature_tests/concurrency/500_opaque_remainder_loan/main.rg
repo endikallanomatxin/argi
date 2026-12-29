@@ -24,6 +24,7 @@ main := () -> (.status_code: Int32 = 0) {
             row.put($&owner, 0, ~first)
             row.forward($&owner, 1, ~second)
             row.put($&owner, 2, ~third)
+            row.visit_pair($&owner, 0, 1)
             a ::= row.take($&owner, 0).value
             selected ::= relay.apply(handle, ~a)
             pending ::= unwrap_or_abort(.value = async#(relay.write)(.args = (.counter = selected.counter)))

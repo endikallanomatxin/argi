@@ -649,6 +649,7 @@ inside cleanup. Keep unrelated outstanding loans suspended.
   bind two formal parameters to the same or different places and
   distinguish a stale extracted value from a still-hidden dependency.
 * [500](../tests/feature_tests/concurrency/500_opaque_remainder_loan/main.rg)
+  selects and returns two members through one ordinary call. It then
   keeps a third owner hidden while a worker holds a write loan and
   a second owner returns through an erased relay for cleanup.
   [501X](../tests/feature_tests/concurrency/501X_opaque_remainder_conflict/main.rg)
@@ -703,6 +704,15 @@ consume its exposed member on every normal return. A put before a take
 could select the new member instead. Reject this order across an open
 boundary until both possible sources are represented.
 
+**Repeated selection.** An open function can select again after proving
+that it restored the entire input multiset and that its other effects
+are independent of the previous choice. The [graph rule](sparse_effect_graph.md#a-linear-remainder-in-the-graph)
+checks the complete bundle, the same residual input and all remaining
+roots. A closed frame checks the selected observations before the move
+and clears the private carrier's observations only after consumption.
+An observation saved in the result, the rest of the population or a
+prior check has its own edge and keeps its meaning.
+
 **Exact finite fragment.** The closing frame and open helpers each use
 O(W) population ports for member width W. The closed graph represents
 N live members in O(NW) product nodes, in addition to the terms referenced
@@ -716,7 +726,9 @@ Holding all results distinct can still expose N! permutations.
 
 For a cyclic flow sum the maximum positive net addition at each block,
 including the additions on each returning callee alternative and the
-removal at an opening. Count the explicit prefix above any open tail.
+removal at a closed opening. An open selection can already be present
+on entry, so never count it as a guaranteed removal from the explicit
+prefix. Count the explicit prefix above any open tail.
 If every cycle has nonpositive net change, removing its traversal gives
 a shorter walk with at least as many members. A simple path fits this
 bound. A reachable prefix beyond it requires a stronger proof and gives
@@ -730,14 +742,21 @@ owners. The new owners can share a counter. Check both branches on native
 and VM. [452X](../tests/feature_tests/ownership/452X_opaque_population_nonempty/main.rg)
 tries to close with one member still owed on the true arm.
 [453X](../tests/feature_tests/ownership/453X_opaque_population_capture/main.rg)
-retires a possible hidden capture before a terminal exit. In the graph
-oracle, three bundles carry distinct parent and child tokens. Each of the
+retires a possible hidden capture before a terminal exit. The empty
+arm must return to reach the second call. An unconditional abort there
+used to mask a diagnostic caused by the spent carrier itself.
+[454](../tests/feature_tests/ownership/454_opaque_population_refocus/main.rg)
+repeats paired selections through a wrapper, replaces one owner and
+relocates a counter after the last destruction, before marking empty.
+[455X](../tests/feature_tests/ownership/455X_opaque_population_refocus_capture/main.rg)
+retires a capture after the same wrapper while its owner is still hidden.
+In the graph oracle, three bundles carry distinct parent and child tokens. Each of the
 eight assignments of captures to two counters must yield exactly the six
 permutations of complete bundles. Projecting after only two takes fails.
 
-**Remaining boundary.** One homogeneous domain and at most one incoming
-selection per open invocation are supported. Guarded exits can add different
-numbers of members. A union of possible dependencies can still demand
+**Remaining boundary.** One homogeneous domain and at most one independently
+observable selection per open invocation are supported. Guarded exits
+can add different numbers of members. A union of possible dependencies can still demand
 separation from an infeasible combination of unresolved arms. Exclude open
 changes at erasure, foreign, destructor and execution boundaries without
 a corresponding contract. Keep receipt-bearing and variant payloads
@@ -747,12 +766,13 @@ that must conserve captures, support a consuming exhaustion decision and
 prove closure on both growth and failure.
 
 **Keep the following controls separate.** A helper inserting two owners
-now works before a balanced refresh loop in both orders. Two consecutive calls
-to `refresh` on one position work inline. A wrapper containing both still
-needs to select from an updated remainder after its first insertion.
+now works before a balanced refresh loop in both orders. Two consecutive
+calls to `refresh` work inline and through an ordinary wrapper, including
+different indices. Replacing the returned member with a different token
+or retaining its capture prevents reuse of the selection.
 A loop inserting then immediately removing one member closes. Inserting
 on a back edge before draining after the loop remains unsupported.
-Changing the declared arity cannot prove either missing property.
+Changing the declared arity cannot prove closure.
 
 There is a separate exit obligation. In 450, change the independent
 counter from a local to an input reference and move its contents into

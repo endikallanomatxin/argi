@@ -5346,6 +5346,89 @@ pub const EffectSummary = struct {
         root: u32,
         destination: elementary.Instruction.Bundle,
         missing: DiagnosticId,
+
+        // An open cut denotes an arbitrary x and R with D = {x} + R.
+        // We may choose again from D only if folding x restored the
+        // complete input and nothing else still distinguishes x. Otherwise
+        // leave its carrier empty: the ordinary availability check must fail.
+        fn refocus(self: Opening, allocator: std.mem.Allocator, builder: *Builder) !void {
+            const graph = &builder.effect;
+            if (!graph.has_normal_exit or graph.has_choices) return;
+            const outputs = graph.outputs.items;
+            const nodes = graph.nodes.items;
+            const head = nodes[@intFromEnum(outputs[self.root])];
+            if (head != .member) return;
+            const tail = nodes[@intFromEnum(head.member[1])];
+            if (tail != .input or tail.input != self.root) return;
+
+            const start = self.destination.start;
+            const end = try self.destination.end(outputs.len);
+            var cursor = head.member[0];
+            for (graph.ports[start..end], start..) |property, i| {
+                const kind = property.kind;
+                const output = nodes[@intFromEnum(outputs[i])];
+                switch (kind) {
+                    .value_occupied => if (outputs[i] != .no or !graph.entryRequires(i, true)) return,
+                    .value_custody => if (output != .vacant_custody) return,
+                    else => if (!graph.exitForwardsEntry(i)) return,
+                }
+                // A reference crosses an open boundary as its referent
+                // and saved version. Only its observation is stored.
+                const field: Property.Kind = switch (kind) {
+                    .generation => .reference_origin,
+                    .value_occupied, .value_custody, .generation_snapshot, .backing_valid => kind,
+                    .occupancy, .authority, .read_authority, .custody => continue,
+                    else => return,
+                };
+                const part = nodes[@intFromEnum(cursor)];
+                if (part != .product or part.product.kind != field) return;
+                const term = nodes[@intFromEnum(part.product.parts[0])];
+                if (kind == .generation) {
+                    if (term != .storage_identity or term.storage_identity != i) return;
+                } else if (kind != .value_occupied or part.product.parts[0] != .yes) {
+                    if (term != .input or term.input != i) return;
+                }
+                cursor = part.product.parts[1];
+            }
+            if (cursor != .no) return;
+
+            // Quantify away the choice, never any of its effects. A
+            // predicate, exported observation, escaped token or late
+            // alias decision on that choice would correlate both takes.
+            const Probe = struct {
+                first: usize,
+                limit: usize,
+                found: bool = false,
+                pub fn visit(probe: *@This(), port: u32, _: BoundaryDependency) !void {
+                    if (port >= probe.first and port < probe.limit) probe.found = true;
+                }
+            };
+            var probe = Probe{ .first = start, .limit = end };
+            var pending: std.ArrayList(Id) = .empty;
+            defer pending.deinit(allocator);
+            for (outputs, 0..) |out, i| {
+                if (i != self.root and (i < start or i >= end)) try pending.append(allocator, out);
+            }
+            for (graph.checks.items) |check| {
+                const term = nodes[@intFromEnum(check.operand)];
+                if (check.use == .predicate and check.origin != null and term == .input and term.input >= start and term.input < end) {
+                    const kind = graph.ports[term.input].kind;
+                    if (kind == .value_occupied and check.expected and check.other == null) continue;
+                    if (kind == .value_custody and !check.expected and check.other != null and nodes[@intFromEnum(check.other.?)] == .vacant_custody) continue;
+                }
+                try pending.append(allocator, check.operand);
+                if (check.other) |other| try pending.append(allocator, other);
+            }
+            var seen = try graph.walkDependencies(allocator, &pending, &probe);
+            defer seen.deinit(allocator);
+            if (probe.found) return;
+
+            outputs[self.root] = head.member[1];
+            for (graph.ports[start..end], start..) |property, i| switch (property.kind) {
+                .value_occupied, .value_custody => outputs[i] = try builder.intern(allocator, .{ .input = @intCast(i) }),
+                else => {},
+            };
+        }
     };
 
     pub const FlowEdge = struct {
@@ -5358,6 +5441,10 @@ pub const EffectSummary = struct {
         accesses: []const elementary.Instruction = &.{},
         lifetimes: ?LifetimeFrame = null,
 
+        fn openDomain(edge: FlowEdge) bool {
+            return edge.lifetimes != null and edge.lifetimes.?.open;
+        }
+
         fn additions(edge: FlowEdge) !usize {
             var n: usize = 0;
             for (edge.accesses) |op| {
@@ -5367,11 +5454,12 @@ pub const EffectSummary = struct {
                 if (!callee.has_normal_exit) return 0;
                 n += try callee.memberCount();
             }
-            return n -| @as(usize, @intFromBool(edge.opening != null));
+            return n -| @as(usize, @intFromBool(edge.opening != null and !edge.openDomain()));
         }
 
         fn arity(edge: FlowEdge, prefix: *const EffectSummary) !usize {
             const opening = edge.opening orelse return 1;
+            if (edge.openDomain()) return 1;
             // Keep one failing continuation for an empty selection.
             const extent = try prefix.populationExtent(prefix.outputs.items[opening.root]);
             if (extent.entry != null) return error.InvalidInterface;
@@ -5410,7 +5498,7 @@ pub const EffectSummary = struct {
             var builder = try Builder.open(allocator, incoming);
             defer builder.deinit(allocator);
             if (edge.opening) |opening| {
-                try builder.instructionsFrom(allocator, &.{.{
+                if (edge.openDomain()) try opening.refocus(allocator, &builder) else try builder.instructionsFrom(allocator, &.{.{
                     .operation = .{ .population = .{ .root = opening.root, .action = .{ .take = .{ .destination = opening.destination, .ordinal = ordinal } } } },
                     .diagnostic = opening.missing,
                 }});
@@ -15623,4 +15711,57 @@ test "compositional population renames hidden and visible identities together" {
         try std.testing.expect(!try pair.sameEffect(a, other));
     }
     try std.testing.expect(!try pair.sameEffect(a, &shorter));
+}
+
+test "compositional population may reopen only an unobserved, unchanged cut" {
+    const S = EffectSummary;
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .remainder },
+        .{ .region = 1, .kind = .value_occupied },
+        .{ .region = 1, .kind = .value_custody },
+        .{ .region = 2, .kind = .generation },
+        .{ .region = 2, .kind = .generation_snapshot },
+        .{ .region = 2, .kind = .backing_valid },
+        .{ .region = 3, .kind = .reference_origin },
+    };
+    const opening: S.Opening = .{ .root = 0, .destination = .{ .start = 1, .width = 5 }, .missing = @enumFromInt(21) };
+    const Case = enum { intact, escaped, guarded, substituted, renewed, other_token, other_tail };
+    for (std.enums.values(Case)) |case| {
+        var b = try S.Builder.init(a, &ports, null);
+        defer b.deinit(a);
+        var entry: [ports.len]S.Id = undefined;
+        for (&entry, 0..) |*id, i| id.* = try b.intern(a, .{ .input = @intCast(i) });
+        const origin = try b.intern(a, .{ .storage_identity = 3 });
+        const vacant = try b.intern(a, .vacant_custody);
+        try std.testing.expect(try b.recordCheck(a, .{ .operand = entry[1], .expected = true, .origin = opening.missing }));
+        try std.testing.expect(try b.recordCheck(a, .{ .operand = entry[2], .expected = false, .other = vacant, .origin = opening.missing }));
+        if (case == .guarded) try b.appendCheck(a, .{ .operand = entry[5], .expected = true, .origin = null });
+        const fields = [_]S.Id{
+            .yes,
+            if (case == .other_token) try b.intern(a, .{ .fresh_custody = 0 }) else entry[2],
+            if (case == .substituted) entry[6] else origin,
+            if (case == .renewed) try b.intern(a, .{ .fresh = 1 }) else entry[4],
+            entry[5],
+        };
+        var bundle: S.Id = .no;
+        var i: usize = fields.len;
+        while (i != 0) {
+            i -= 1;
+            const kind = if (i == 2) Property.Kind.reference_origin else ports[1 + i].kind;
+            bundle = try b.intern(a, .{ .product = .{ .kind = kind, .parts = .{ fields[i], bundle } } });
+        }
+        const domain = try b.intern(a, .{ .member = .{ bundle, if (case == .other_tail) .no else entry[0] } });
+        try b.effect.outputs.appendSlice(a, &.{ domain, .no, vacant, entry[3], entry[4], entry[5], if (case == .escaped) origin else entry[6] });
+        const checks = b.effect.checks.items.len;
+        try opening.refocus(a, &b);
+        try std.testing.expectEqual(checks, b.effect.checks.items.len);
+        if (case == .intact) {
+            try std.testing.expectEqualSlices(S.Id, &entry, b.effect.outputs.items);
+        } else {
+            try std.testing.expectEqual(domain, b.effect.outputs.items[0]);
+            try std.testing.expectEqual(S.Id.no, b.effect.outputs.items[1]);
+            try std.testing.expectEqual(vacant, b.effect.outputs.items[2]);
+        }
+    }
 }

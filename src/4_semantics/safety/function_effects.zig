@@ -5923,9 +5923,15 @@ pub const FunctionEffects = struct {
                 return value.output(&.{}, &.{}, .value_occupied).?;
             }
 
-            fn clear(allocator: std.mem.Allocator, region: u32, ops: *Instructions) !void {
-                for (referencePorts(region)[0..2]) |property|
-                    try ops.append(allocator, .{ .operation = .{ .property = .{ .target = property, .action = .clear_observation } } });
+            // Observations of a detached value are meaningful only while
+            // occupied. Keep the token and occupancy checks independent.
+            fn clearObservations(allocator: std.mem.Allocator, ports: []const Property, ops: *Instructions) !void {
+                for (ports) |property| switch (property.kind) {
+                    .reference_origin, .generation_snapshot, .backing_valid => try ops.append(allocator, .{
+                        .operation = .{ .property = .{ .target = property, .action = .clear_observation } },
+                    }),
+                    else => {},
+                };
             }
 
             fn witness(self: Population, ev: *const Evaluation, site: Site, part: enum { domain, endpoint }, bind: bool) !*const Witness {
@@ -5953,11 +5959,7 @@ pub const FunctionEffects = struct {
             fn frame(self: Population, ev: *const Evaluation, entry: *Instructions, post: *Instructions) !void {
                 if (self.open_domain == null) {
                     try entry.append(ev.allocator, .{ .operation = .{ .population = .{ .root = self.root(), .action = .begin } } });
-                    // A vacant member has no external observation. Its
-                    // unused input must not masquerade as a hidden capture.
-                    for (ev.ports[self.start..self.active]) |port| {
-                        if (port.kind == .reference_origin) try clear(ev.allocator, port.region, entry);
-                    }
+                    try clearObservations(ev.allocator, ev.ports[self.start..self.active], entry);
                 }
                 try entry.append(ev.allocator, booleanWrite(self.retained(), self.open_domain != null));
                 if (self.open_domain == null) return self.requireClosed(ev, null, post);
@@ -5980,8 +5982,8 @@ pub const FunctionEffects = struct {
                     .operation = .{ .population = .{ .root = self.root(), .action = .require_empty } },
                     .diagnostic = try recordDiagnostic(ev.allocator, ev.sites, site, DiagnosticSite.member_occupied_step),
                 });
-                try clear(ev.allocator, self.endpoint, ops);
-                try clear(ev.allocator, self.bound, ops);
+                try clearObservations(ev.allocator, referencePorts(self.endpoint)[0..2], ops);
+                try clearObservations(ev.allocator, referencePorts(self.bound)[0..2], ops);
                 try ops.append(ev.allocator, booleanWrite(self.retained(), false));
             }
 
@@ -6037,28 +6039,37 @@ pub const FunctionEffects = struct {
             fn connect(self: Population, ev: *const Evaluation, edge: *EffectSummary.FlowEdge, change: Membership, site: ?Site) !void {
                 var prefix: Instructions = .empty;
                 defer prefix.deinit(ev.allocator);
-                if (self.open_domain != null) {
-                    // A caller-supplied selection cannot come from a later
-                    // insertion. Such a split needs the updated remainder.
-                    if (change.puts and !change.takes and self.incoming != null)
-                        try self.requireConsumed(ev, site, &prefix);
-                } else {
-                    if (change.takes) {
-                        const taken = self.incoming orelse return error.InvalidInterface;
-                        const location = site orelse taken.operand;
-                        const opening = try ev.snapshots.arena.create(EffectSummary.Opening);
-                        opening.* = .{
-                            .root = self.root(),
-                            .destination = bundle(taken),
-                            .missing = try recordDiagnostic(ev.allocator, ev.sites, location, DiagnosticSite.member_required_step),
-                        };
-                        edge.opening = opening;
+                if (change.takes) {
+                    const taken = self.incoming orelse return error.InvalidInterface;
+                    const location = site orelse taken.operand;
+                    const opening = try ev.snapshots.arena.create(EffectSummary.Opening);
+                    opening.* = .{
+                        .root = self.root(),
+                        .destination = bundle(taken),
+                        .missing = try recordDiagnostic(ev.allocator, ev.sites, location, DiagnosticSite.member_required_step),
+                    };
+                    edge.opening = opening;
+                    if (self.open_domain == null) {
                         for (taken.layout.?) |leaf| {
                             if (leaf.property.kind == .reference_origin)
                                 try requireLiveObservation(ev.allocator, .stored(leaf.property.region), location, ev.sites, &prefix);
                         }
+                        // A closed frame lends the selected value to this
+                        // edge only. After the move, its captures survive
+                        // in the destination and in prior obligations.
+                        var suffix: Instructions = .empty;
+                        defer suffix.deinit(ev.allocator);
+                        try self.requireConsumed(ev, site, &suffix);
+                        try clearObservations(ev.allocator, ev.ports[taken.target..][0..taken.layout.?.len], &suffix);
+                        const after = if (edge.call_transition) |*call| &call.continuation else &edge.accesses;
+                        after.* = try std.mem.concat(ev.snapshots.arena, effect_instruction.Instruction, &.{ after.*, suffix.items });
                     }
+                }
+                if (self.open_domain == null) {
                     if (change.puts) try prefix.append(ev.allocator, booleanWrite(self.retained(), true));
+                } else if (change.puts and !change.takes and self.incoming != null) {
+                    // Insertion before a selection may change its candidates.
+                    try self.requireConsumed(ev, site, &prefix);
                 }
                 if (prefix.items.len != 0)
                     edge.accesses = try std.mem.concat(ev.snapshots.arena, effect_instruction.Instruction, &.{ prefix.items, edge.accesses });

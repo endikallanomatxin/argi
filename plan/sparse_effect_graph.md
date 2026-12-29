@@ -719,6 +719,64 @@ ordinal or local node number suffices to discard an alternative. Sorting
 is confined to scratch space during comparison. The stored form still
 uses two indexed edges per extension.
 
+#### Selecting again from a restored domain
+
+Opening D binds an arbitrary member x and remainder R with D = {x} ⊎ R.
+Returning exactly that pair restores D. If nothing else distinguishes x,
+the next selection can bind any y in D, including x. One formal member
+then suffices across both operations. This is a scope rule for a bound
+name. It gives no evidence that two positions or their captures differ.
+
+* Match the original tail and every returned field. The saved observation
+  must name the entry referent with its original snapshot and backing.
+  Occupancy and custody must have left the carrier and reached the product.
+  The referent's current state and authority must still be forwarded.
+* Follow dependencies from the other outputs and all checks. Even a
+  storage identity in an alias predicate or a suspended grant matters.
+  Keep the entry requirements for an occupied member and present tokens.
+  Any other dependence on the selected input stops this reduction.
+  An unresolved local choice also stops it. A failed match never refills
+  the carrier. The next use still needs an available value.
+* The closing frame checks each candidate's observations on selection.
+  After the transfer, require the private carrier to be empty and clear
+  only its observations. Independent result roots, historical snapshots,
+  active loans and earlier violations remain live. A consumed carrier
+  otherwise remembers which occurrence was selected last.
+
+**Balanced cycle measurement.** Unroll N insertions of items observing N
+different local counters, then loop over a take and return at an input
+index. End with `abort` to isolate the loop from final drainage. Count
+the largest stored header and worklist visits in the enclosing helper.
+Build objects with the same temporary counters, Debug, `--no-cache` and
+`--frontend-jobs 1`. Each cell gives peak alternatives and visits.
+
+| Members | Ordered links at `7af105ed6` | Multiset at `99f0836dd` | Multiset with spent observations cleared |
+|---|---:|---:|---:|
+| 3 | 7 / 41 | 4 / 23 | 1 / 7 |
+| 4 | 25 / 149 | 5 / 29 | 1 / 7 |
+| 5 | 121 / 725 | 6 / 35 | 1 / 7 |
+| 6 | 721 / 4,325 | 7 / 41 | 1 / 7 |
+
+For six members GlobalSafety took 3,965, 197 and 162 ms respectively.
+CLI peak RSS was 198, 138 and 143 MiB. These are individual runs.
+One stored alternative still requires examining all candidate openings.
+The [returning control](../tests/feature_tests/ownership/454_opaque_population_refocus/main.rg)
+also exercises replacement, exhaustion and cleanup. The paired
+selections in 500 and 501X preserve the successful erased transfer
+and the conflicting destructor read during the worker's write loan.
+This tests values crossing those boundaries after selection. An opaque
+population contract at dispatch remains a separate problem.
+
+With seven simultaneously held results and distinct counters, the
+peak remained 1,260. GlobalSafety changed from 7.52 to 7.40 seconds
+and peak RSS from 171 to 200 MiB. Hidden order cannot explain that
+cost. A symbolic split must preserve correlations between observable
+destinations. It must also distinguish two different tokens sharing one
+counter from two independent captures. Keep this workload separate
+from the proof of closure under net growth.
+
+#### Earlier measurements
+
 Repeat the two seven-owner workloads above on `29b9bef8c` and with
 product roots, with temporary counters in both Debug compilers. Use
 one frontend job and object emission. Peak and visits use the

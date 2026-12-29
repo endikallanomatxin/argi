@@ -36,6 +36,12 @@ refresh := (.owner: $&Allocation, .index: UIntNative) -> () {
     forward(owner, index, ~current)
 }
 
+-- The second selection need not be the same member as the first.
+visit_pair := (.owner: $&Allocation, .a: UIntNative, .b: UIntNative) -> () {
+    refresh(owner, a)
+    refresh(owner, b)
+}
+
 replace_item := (.owner: $&Allocation, .index: UIntNative, .fresh: Item) -> (.previous: Item) {
     previous = returned(owner, index).value
     forward(owner, index, ~fresh)
