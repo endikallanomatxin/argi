@@ -75,6 +75,9 @@ pub const Property = struct {
         value_custody,
         value_occupied,
         value_generation,
+        /// A linear collection of detached values. Only opening a member
+        /// or folding it back can change the contents.
+        remainder,
 
         pub fn valueKind(self: Kind) Kind {
             return switch (self) {
@@ -107,7 +110,7 @@ pub const Property = struct {
         }
 
         pub fn isBoolean(self: Kind) bool {
-            return !self.isGeneration() and !self.isReceiptIdentity() and !self.isCustody() and self != .reference_origin;
+            return !self.isGeneration() and !self.isReceiptIdentity() and !self.isCustody() and self != .reference_origin and self != .remainder;
         }
 
         pub fn isControl(self: Kind) bool {
@@ -127,6 +130,7 @@ pub const Property = struct {
                 .value_custody,
                 .value_occupied,
                 .value_generation,
+                .remainder,
                 => false,
                 else => true,
             };
@@ -135,7 +139,7 @@ pub const Property = struct {
         /// Dropping an interface result with a linear obligation needs an
         /// explicit transfer or disposal, even for properties of local slots.
         pub fn requiresDisposition(self: Kind) bool {
-            return self.isCustody() or self.isReceipt();
+            return self.isCustody() or self.isReceipt() or self == .remainder;
         }
 
         pub fn isCustody(self: Kind) bool {
@@ -155,6 +159,7 @@ pub const Property = struct {
         }
 
         pub fn canCopyFrom(self: Kind, source: Kind) bool {
+            if (self == .remainder or source == .remainder) return false;
             if (self == .variant_tag or source == .variant_tag) return self == source;
             if (self.isControl() or source.isControl()) return self == .local_control and source.isControl();
             return self == source or (self.isCustody() and source.isCustody()) or (self.isBoolean() and source.isBoolean()) or
@@ -258,6 +263,7 @@ pub const Instruction = struct {
         pub fn validate(self: PropertyOperation) error{InvalidProperty}!void {
             const target = self.target.kind;
             const source = self.operand().kind;
+            if (source == .remainder or target == .remainder) return error.InvalidProperty;
             if ((self.action == .require_identity or self.action == .require_location) != (self.other != null))
                 return error.InvalidProperty;
             switch (self.action) {
@@ -408,7 +414,28 @@ pub const Instruction = struct {
         };
     };
 
+    pub const Bundle = struct {
+        start: u32,
+        width: u32,
+
+        pub fn end(self: Bundle, count: usize) error{InvalidInterface}!usize {
+            if (self.start >= count or self.width == 0 or self.width > count - self.start) return error.InvalidInterface;
+            return @as(usize, self.start) + self.width;
+        }
+    };
+
+    pub const Population = struct {
+        root: u32,
+        action: union(enum) {
+            begin,
+            require_empty,
+            insert: Bundle,
+            take: struct { destination: Bundle, ordinal: usize },
+        },
+    };
+
     operation: union(enum) {
+        population: Population,
         property: PropertyOperation,
         loan: Loan,
         require_entry: EntryRequirement,

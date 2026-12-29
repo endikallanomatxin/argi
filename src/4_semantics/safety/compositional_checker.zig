@@ -209,6 +209,7 @@ pub const Checker = struct {
                 error.UnsupportedForeign => "this foreign signature or access contract",
                 error.UnsupportedAcquisition => "transport of native storage acquisition receipts",
                 error.UnsupportedStorageEstablishment => "establishing storage through this primitive",
+                error.UnsupportedPopulationGrowth => "this growing opaque population",
                 error.UnsupportedOpaquePayload => "transferring values with custody or dependencies through opaque storage",
                 error.UnsupportedProjection => "this projected storage access",
                 error.UnsupportedInheritedAccess => "access through a lifetime dependency without a distinct storage target",
@@ -294,7 +295,7 @@ pub const Checker = struct {
                 }
             }
             const publication = try self.infer(id);
-            if (publication.channel != null) return self.reject(source, "an open opaque domain at an execution boundary");
+            if (publication.open_domain != null) return self.reject(source, "an open opaque domain at an execution boundary");
             if (publication.worker != null) return self.reject(source, "worker input without a verified execution handoff");
             const substitution = if (execution == .frozen and publication.inputs.len != 0)
                 try self.allocator.alloc(u32, publication.inputs.len + publication.outputs.len)
@@ -375,7 +376,6 @@ pub const Checker = struct {
                             FunctionEffects.DiagnosticSite.output_required_step => try self.diagnostics.add(location, .semantic, "worker returns without initializing its output", .{}),
                             FunctionEffects.DiagnosticSite.domain_required_step => try self.diagnostics.add(location, .semantic, "opaque storage requires a live domain owner", .{}),
                             FunctionEffects.DiagnosticSite.member_balance_step => try self.diagnostics.add(location, .semantic, "compositional safety requires a consistent opaque transfer on normal returns, with extraction before insertion", .{}),
-                            FunctionEffects.DiagnosticSite.member_capacity_step => try self.diagnostics.add(location, .semantic, "compositional safety does not yet support this growing opaque population", .{}),
                             FunctionEffects.DiagnosticSite.member_domain_step => try self.diagnostics.add(location, .semantic, "opaque transfer requires a matching domain, backing and lifetime bound", .{}),
                             FunctionEffects.DiagnosticSite.member_occupied_step => try self.diagnostics.add(location, .semantic, "opaque storage still contains a live value", .{}),
                             FunctionEffects.DiagnosticSite.member_required_step => try self.diagnostics.add(location, .semantic, "opaque storage has no retained value to extract", .{}),

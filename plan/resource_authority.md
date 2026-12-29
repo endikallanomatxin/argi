@@ -639,9 +639,10 @@ a runtime provider lookup to save a static proof.
 ## A population of live values
 
 The [current finite implementation](safety_consolidation.md#owner-populations-across-calls)
-exposes one removal and one addition independently at call boundaries.
-It keeps the remainder explicit in the closing frame. The inductive
-representation below is a target for replacing that expansion.
+exposes at most one incoming selection. A helper can return a guarded
+extension of its input remainder by multiple actual bundles. The closing
+frame still enumerates exact splits. The inductive representation below
+must replace this expansion before accepting arbitrary growth.
 
 A closed domain `D` denotes a finite partial map of logical positions
 to actual value bundles. Compile it as one linear responsibility with a

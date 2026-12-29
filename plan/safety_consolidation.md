@@ -560,8 +560,8 @@ tries to retire a hidden capture through a helper. Reject at that call.
 
 The library certifies an initially empty domain, a vacant destination
 and a later occupied member in that domain. With one insertion, the
-stored value follows from those premises. Move the actual structural
-value into private frame ports. Check the domain observation, the
+stored value follows from those premises. Fold the actual structural
+value into the domain's remainder. Check the domain observation, the
 backing and the selection's bound separately, including their versions.
 Equalities between formals remain caller obligations. Consume each
 selection once. A new selection cannot identify a value by address.
@@ -668,74 +668,91 @@ destructor's counter read during the outstanding write loan.
 | Aliased | Before second extraction | Pass | Pass | Pass |
 | Aliased | After second cleanup | Reject | Reject | Reject |
 
-**Calling convention in the graph.** Let R denote the rest of the domain.
-Use one structural input for a removed member and one structural output
-for an added member, independently. A closed frame owns R. An open
-callee never receives or enumerates R. The graph also takes observations
-of the domain, backing and lifetime bound. Ordinary arguments and returns
-can carry the same member through further calls. No new runtime arguments,
-allocator hooks or per-element metadata are required.
+**Calling convention in the graph.** Let R denote the rest of the domain
+after selecting any incoming member. R is a linear input and output of
+the ordinary effect DAG. A helper can extend R without knowing its size.
+At publication, each returning alternative must end in that very input.
+Only a private domain can start from an empty remainder. It must prove
+exhaustion before its root disappears. A path without a normal return
+still carries its earlier obligations.
 
 | Operation | Domain before | Domain on normal return |
 | --- | --- | --- |
-| Insert | R | R plus the actual added value |
-| Extract | R plus one selected value | R |
-| Extract then insert | R plus one selected value | R plus the actual replacement |
+| Insert | R | {v} ⊎ R |
+| Extract | {x} ⊎ R | R |
+| Extract then insert | {x} ⊎ R | {v} ⊎ R |
+| Extend twice, second conditional | R | {a} ⊎ R or {b} ⊎ {a} ⊎ R under the corresponding guard |
 
-The two sides have distinct occupancy and, when needed, custody ports.
-An incoming member uses
-the ordinary input layout so further calls can read the current versions
-of its referents as well as the saved observations. At the closing frame
-bind those reads to the selected member. The first insertion can bind an
-absent backing or bound. On a populated row the same instruction requires
-a match, including the observed generation. The one-way implication
+Each occurrence holds a complete detached value. Its occupancy, custody
+tokens, observations and saved control bits travel together. Captures
+can alias. Two occurrences remain distinct even if their payload terms
+are identical. A typed product links one bundle to the tail. The order
+of links grants no information about positions. A closed extraction
+splits once per possible occurrence and preserves every other occurrence.
+An empty selection contributes a violation. Check the selected observations
+before use. Keep the origins of the rest reachable for lifetime checks,
+including changes through aliases and on terminal paths.
+
+The ordinary input layout of an exposed member lets a callee read the
+current versions of its referents as well as the saved observations.
+The domain, backing and lifetime bound keep their own witnesses. A first
+insertion can bind an absent backing or bound. Subsequent insertions must
+match them, including the observed generation. The one-way implication
 “absent or equal” cannot establish an unconditional alias. A callee must
-consume its member input and fill its result on every normal return.
-A put before a take could select the new member instead. Reject this
-ordering at an open boundary until both possible sources are represented.
+consume its exposed member on every normal return. A put before a take
+could select the new member instead. Reject this order across an open
+boundary until both possible sources are represented.
 
-**Finite proof.** A frame with an explicit empty checkpoint keeps one
-private structural register per potentially growing insertion site.
-They stay live through closure because even a capture with no future
-reads can block retirement. Choose the first vacancy on insertion.
-On extraction any live member can be selected. Move its actual bundle
-and leave the others intact. Check every register at exhaustion. A
-failed search is a diagnostic path, including on a back edge. Balanced
-cycles can reuse vacant registers. Repeated net growth beyond the
-represented row is unsupported. This bound limits the proof, never the
-runtime allocator, and reaching it cannot certify convergence.
+**Exact finite fragment.** The closing frame and open helpers each use
+O(W) population ports for member width W. The closed graph represents
+N live members in O(NW) product nodes, in addition to the terms referenced
+by their fields. A primitive insertion costs O(W) links and needs one
+reusable private carrier. Ordinary calls substitute the caller's root
+directly. There is no outgoing member register or route per insertion
+site. A split can rebuild O(N) links before the chosen occurrence and
+shares its suffix within the graph. Resolving all N choices can therefore
+take O(N² + NW) link work, apart from graph composition and reduction.
+Holding all results distinct can still expose N! permutations.
 
-For member width W and row width N, an open interface adds O(W) ports
-independent of N, a closed frame uses O(NW), and each transfer lowers
-to O(NW) guarded instructions. Sharing vacancy prefixes avoids quadratic
-guard lists per insertion. Sequences of unordered extractions can still
-distinguish N! permutations if all results survive. This is a precision
-reference for small rows. Do not extrapolate it to arbitrary collections.
+For a cyclic flow sum the maximum positive net addition at each block,
+including the additions on each returning callee alternative and the
+removal at an opening. Count the explicit prefix above any open tail.
+If every cycle has nonpositive net change, removing its traversal gives
+a shorter walk with at least as many members. A simple path fits this
+bound. A reachable prefix beyond it requires a stronger proof and gives
+`UnsupportedPopulationGrowth`. Reaching the bound never proves closure.
+The argument bounds the number of members in this fragment only. It
+provides no general bound on the number of graphs or independent guards.
 
-**Remaining boundary.** Only one homogeneous domain and at most one
-incoming and one outgoing member per open invocation are represented.
-The instruction whitelist and blanket requirement to drain before a
-potentially interfering call have been removed. A union of possible
-dependencies can still demand separation from an infeasible combination
-of unresolved arms. Exclude open changes at erasure,
-foreign, destructor and execution boundaries without a corresponding
-contract. Keep receipt-bearing and variant payloads unsupported here.
-The next step is an [inductive remainder](resource_authority.md#a-population-of-live-values)
-that preserves all possible dependencies, supports a consuming exhaustion
-decision and proves closure on both growth and failure. Compare against
-these exact finite cases. Remove the register expansion when the general
-proof preserves their correlations and negative controls.
+**Controls.** [451](../tests/feature_tests/ownership/451_opaque_population_extend/main.rg)
+keeps a previous owner while an ordinary wrapper inserts one or two new
+owners. The new owners can share a counter. Check both branches on native
+and VM. [452X](../tests/feature_tests/ownership/452X_opaque_population_nonempty/main.rg)
+tries to close with one member still owed on the true arm.
+[453X](../tests/feature_tests/ownership/453X_opaque_population_capture/main.rg)
+retires a possible hidden capture before a terminal exit. In the graph
+oracle, three bundles carry distinct parent and child tokens. Each of the
+eight assignments of captures to two counters must yield exactly the six
+permutations of complete bundles. Projecting after only two takes fails.
 
-**Keep the following controls separate.** The architecture audit used
-the same operations as 440 to compare two consecutive calls to
-`refresh` on one position with a wrapper containing those calls.
-The inline pair works. The wrapper still exceeds the open interface.
-In another control a loop inserts and immediately removes one member
-on each iteration. The balanced loop can reuse a register. Performing
-three insertions in a loop before the first removal still fails at insertion.
-The next representation must admit both forms of grouping and justify
-the residual obligations on every return. Increasing the number of
-registers or the declared arity would leave both proof problems intact.
+**Remaining boundary.** One homogeneous domain and at most one incoming
+selection per open invocation are supported. Guarded exits can add different
+numbers of members. A union of possible dependencies can still demand
+separation from an infeasible combination of unresolved arms. Exclude open
+changes at erasure, foreign, destructor and execution boundaries without
+a corresponding contract. Keep receipt-bearing and variant payloads
+unsupported here. The exact products serve as a reference for an
+[inductive remainder](resource_authority.md#a-population-of-live-values)
+that must conserve captures, support a consuming exhaustion decision and
+prove closure on both growth and failure.
+
+**Keep the following controls separate.** A helper inserting two owners
+now works before a balanced refresh loop in both orders. Two consecutive calls
+to `refresh` on one position work inline. A wrapper containing both still
+needs to select from an updated remainder after its first insertion.
+A loop inserting then immediately removing one member closes. Inserting
+on a back edge before draining after the loop remains unsupported.
+Changing the declared arity cannot prove either missing property.
 
 There is a separate exit obligation. In 450, change the independent
 counter from a local to an input reference and move its contents into
@@ -793,8 +810,8 @@ reconstruction. Both peaks remain unchanged. Evaluate the remainder
 abstraction against these peaks and the controls above, separately from
 the cost of each graph composition.
 
-**Next representation gate.** Stop expanding the exact row. Express
-extraction as a guarded split into one actual member and a remainder.
+**Next representation gate.** Replace the enumeration of all exact
+splits with a guarded split into one actual member and a remainder.
 Keep the member's observation and optional token on the same selection.
 Two simultaneously extracted members consume distinct positions. To
 justify concurrent use of their captures the proof also needs the
@@ -815,8 +832,8 @@ group against the same candidate summaries. A missing proof must
 remain explicit. An iteration count, a vacant register or identical
 published entry sizes cannot discharge these checks.
 
-Retire exact routing only after the replacement preserves 438–449 and
-497–499X, composes through wrappers without identifying indices and
+Retire exact splitting only after the replacement preserves 438–453X
+and 497–501X, composes through wrappers without identifying indices and
 avoids enumerating all possible residual subsets in the one-capture
 series. Compare the peak, visits, total time and memory at fixed N
 while varying K. Include the size of any new symbolic constraints to

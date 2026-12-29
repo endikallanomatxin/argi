@@ -59,3 +59,13 @@ take_view := (.owner: $&Allocation, .index: UIntNative) -> (.value: View) {
     ).reference
     value = trusted_opaque_move_out#(View, Allocation)(.storage = owner, .slot = selected).result
 }
+
+-- Both exits extend the incoming population. The second owner may
+-- share its counter with the first, but always carries its own token.
+extend := (.owner: $&Allocation, .first: Item, .counter: $&Int32, .extra: Bool) -> () {
+    put(owner, 1, ~first)
+    if extra {
+        second ::= Item(counter, 100)
+        forward(owner, 2, ~second)
+    }
+}

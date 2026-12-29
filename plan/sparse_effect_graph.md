@@ -666,8 +666,9 @@ seven exits. Frame time in one run fell from 12.21 to 10.54 seconds,
 but process peak RSS rose from 217 to 241 MiB. There were 4,459 term
 queue pops in both runs. The remaining priority is to bound intermediate
 populations while preserving a selected member's captures and the
-obligations of the remainder. Keep the exact routing oracle until the
-[closure gate](safety_consolidation.md#owner-populations-across-calls) holds.
+obligations of the remainder. The
+[closure gate](safety_consolidation.md#owner-populations-across-calls)
+requires an independent oracle for membership and custody.
 
 **Residency across a cut.** In a separate Debug comparison, put seven
 owners with distinct counters, extract them in order, and pass each by
@@ -687,6 +688,50 @@ These are local observations. Releasing a completed alternative before
 building the next successor reduces simultaneous residency. The time
 gap remains substantial even though both helpers expose one root
 alternative at the program entry.
+
+#### A linear remainder in the graph
+
+The open effect takes a remainder root alongside the three observations
+of the domain, backing and bound. An insertion folds the actual detached
+value onto this root. A product cell has two ordinary producer edges and
+a property kind. At a member boundary the first edge selects a complete
+bundle and the second retains the remaining occurrences. Within a bundle
+the edges denote one typed field and the rest of the fields. The empty
+terminator is internal to this encoding. The root is linear and cannot be
+copied, set or tested as a Boolean. Composition substitutes it like any
+other input. Projection verifies conservation of the original tail on
+every normal return. A guarded change keeps its arm until substitution.
+
+The order of cells has no meaning for selection. The control-flow edge
+opening a closed member asks the current graph for the available splits.
+Each split moves one complete occurrence, checks occupancy and custody,
+and relinks the prefix above the unchanged suffix. A lifetime query
+visits the origins of the remaining bundles, including members without
+custody. Empty and unreachable products die with the ordinary roots.
+An open caller-relative tail still forbids an unaccounted external
+invalidation. The compiler adds no field to the runtime container.
+
+Repeat the two seven-owner workloads above on `29b9bef8c` and with
+product roots, with temporary counters in both Debug compilers. Use
+one frontend job and object emission. Peak and visits use the
+[frame counting protocol](safety_consolidation.md#owner-populations-across-calls).
+Time is GlobalSafety in seconds and RSS is the CLI peak in MiB.
+
+| Seven owners | Ports | Blocks | Peak | Visits | Seconds | MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| One counter, direct cleanup | 291 → 252 | 142 → 72 | 35 → 1 | 432 → 24 | 0.49 → 0.20 | 138 → 137 |
+| Distinct counters, direct cleanup | 333 → 294 | 142 → 72 | 1,260 → 1,260 | 13,267 → 7,674 | 11.07 → 7.64 | 188 → 141 |
+| Distinct, helper at each take | 361 → 322 | 177 → 107 | 140 → 140 | 2,487 → 1,549 | 2.02 → 1.92 | 123 → 125 |
+| Distinct, helpers after all takes | 361 → 322 | 177 → 107 | 1,260 → 1,260 | 17,404 → 11,916 | 15.39 → 11.19 | 195 → 159 |
+
+These are paired single runs under varying host load. The structural
+counts show what changed. Without register identities, equal captures
+with independent fresh tokens can coincide up to renaming. All six
+permutations must still exist in the three-member oracle with distinct
+**input** tokens, even if every capture aliases. When the observable
+destinations differ, the peak remains high. The next design must keep
+several selections distinct while allowing their captures to coincide.
+Measuring only published exits would hide this cost.
 
 ### Linear transport
 
