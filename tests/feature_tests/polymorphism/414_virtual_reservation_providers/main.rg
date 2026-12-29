@@ -26,8 +26,9 @@ implement PageSource#(PageAllocator) (
     }
 )
 
-Source := (.tag: Int32, .memory: $&Memory)
+Source := (.tag: Int32, .private: &Int32, .memory: $&Memory)
 implement PageSource#(Source) (
+    .pages = capture(self.memory)
     .backing = region(self.memory)
     .reserve = (.self: &Source, .permit: &Int32) -> (.result: ReserveResult) {
         if permit& != self&.tag { result = ..error(.reason = ..out_of_memory) return }
@@ -43,7 +44,7 @@ main := () -> () {
     ffi ::= ForeignFunctionInterface()
     m ::= Memory(.ffi = $&ffi)
     gate :: Int32 = 1
-    p ::= Source(1, $&m)
+    p ::= Source(1, &gate, $&m)
     h ::= Virtual#(PageSource)(&p)
     page ::= PageAllocator(.memory = $&m)
     pages ::= Virtual#(PageSource)(&page)

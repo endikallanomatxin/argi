@@ -12,11 +12,11 @@ TaskRequest: Type = _ExecutionOffer
 
 -- This role exposes the capture used to synchronize an accepted offer.
 -- Dispatch uses the provider, never this safety specification.
-_SubmissionRole := (._ffi: $&ForeignFunctionInterface)
+_SubmissionRole := (.authorization: $&ForeignFunctionInterface)
 _submission_effects := (
     .self: $&_SubmissionRole, .request: TaskRequest
 ) -> (.result: Errable#(TaskReceipt, (..task_start_failed))) {
-    result = _start_task(.request = ~request, .ffi = self&._ffi, .inline_run = 0)
+    result = _start_task(.request = ~request, .ffi = self&.authorization, .inline_run = 0)
 }
 
 Executor#(.Provider: Type): Contract = (
@@ -74,6 +74,7 @@ _close_task := (.self: $&TaskReceipt) -> () {
 }
 
 implement Executor#(ThreadedExecutor) (
+    .authorization = capture(self._ffi)
     .state = region(self),
     .submit = (
         .self: $&ThreadedExecutor, .request: TaskRequest
@@ -116,6 +117,7 @@ _start_task := (.request: TaskRequest, .ffi: $&ForeignFunctionInterface, .inline
 }
 
 implement Executor#(InlineExecutor) (
+    .authorization = capture(self._ffi)
     .state = region(self),
     .submit = (
         .self: $&InlineExecutor, .request: TaskRequest

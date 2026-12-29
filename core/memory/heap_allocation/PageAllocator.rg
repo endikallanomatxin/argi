@@ -36,6 +36,7 @@ page_allocator_round_up := (.size: UIntNative, .alignment: UIntNative) -> (.roun
 }
 
 implement Allocator#(PageAllocator) (
+    .service = capture(self.memory)
     .allocate = (.self: $&PageAllocator, .size: UIntNative, .alignment: UIntNative) -> (
         .result : Errable#(Allocation, (..out_of_memory))
     ) {

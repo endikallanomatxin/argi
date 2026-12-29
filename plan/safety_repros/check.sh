@@ -166,6 +166,10 @@ probe "$t/polymorphism/425X_virtual_allocator_switch_expired_view" '..ok _ { if 
 probe "$t/polymorphism/426X_static_model_wrong_origin" 'implement Relay#(Second)' 'implementation of the selected safety contract does not refine the declared effects_like model'
 probe "$t/polymorphism/427X_allocator_wrong_service" 'h ::= Virtual' 'Virtual implementation cannot bind the declared observation to the same receiver role'
 probe "$t/polymorphism/428X_static_allocator_expired_acquisition" 'result = _memory_acquire_storage' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Memory.rg'
+probe "$t/polymorphism/429_virtual_declared_captures"
+probe "$t/polymorphism/430X_virtual_wrong_declared_capture" 'h ::= Virtual' 'Virtual implementation cannot bind the declared observation to the same receiver role'
+probe "$t/polymorphism/431X_static_wrong_declared_capture" 'implement roles.Lookup' 'implementation of the selected safety contract cannot bind the declared observation to the same receiver role'
+probe "$t/polymorphism/432X_virtual_declared_stale" 'value = ref&' 'reference observes an expired storage generation' "$lookup"
 probe "$t/c_interop/405_page_release_capture"
 probe "$t/c_interop/406X_page_release_stale" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
 probe "$t/concurrency/509_virtual_executor_contract"

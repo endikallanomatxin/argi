@@ -14,6 +14,7 @@ implement Init#(CAllocator, CAllocatorInitArgs) (
 )
 
 implement Allocator#(CAllocator) (
+    .service = capture(self.ffi)
     .allocate = (.self: $&CAllocator, .size: UIntNative, .alignment: UIntNative) -> (
         .result : Errable#(Allocation, (..out_of_memory))
     ) {
@@ -43,6 +44,7 @@ implement Deallocator#($&ForeignFunctionInterface) (
 )
 
 implement Deallocator#($&CAllocator) (
+    .ffi = capture(self.ffi)
     ._deallocate = (
         .self      : $&CAllocator,
         .data      : RawPointer#(.t: UInt8),

@@ -80,6 +80,7 @@ map_pages := (.self: $&Memory, .size: UIntNative, .alignment: UIntNative) -> (
 }
 
 implement Deallocator#($&Memory) (
+    .ffi = capture(self._ffi)
     ._deallocate = (
         .self      : $&Memory,
         .data      : RawPointer#(.t: UInt8),

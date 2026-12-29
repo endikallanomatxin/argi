@@ -49,11 +49,10 @@ metadata and code generation stay unchanged.
   including effects before termination. An extra model test that a
   token is available stays at dispatch. Never drop a transfer or a
   completion to establish inclusion.
-* For now the public paths must match or the provider must have no
-  captures. A public release capability alone cannot authorize an
-  unrelated source access. Require explicit roles for those independent
-  accesses before attempting 396–398X. Avoid recovering an origin by
-  searching implementations or trying permutations of fields.
+* A release capability alone cannot authorize an unrelated source
+  access. For 396–398X the delegated source still needs its own
+  footprint. Do not recover an origin by searching implementations or
+  trying permutations of fields.
 
 ### Static selection and erasure
 
@@ -62,9 +61,29 @@ uses the selected operation and its ordinary effects. Direct calls retain
 the graph. Both static selection and erasure check refinement against
 a named model, including its non-receiver inputs and complete outputs.
 A `Virtual` borrows its receiver. Destroying a carrier consumes its owned
-contents, with the ordinary checks on any handle it calls. Changing the
-order of private scalars does not change the receiver's reference roles.
-Changing their relative order, nesting or permissions can change the proof.
+contents, with the ordinary checks on any handle it calls.
+
+### Declared capture bindings
+
+[Bind public roles](virtual_execution_safety.md#binding-a-public-role-to-a-private-slot)
+to private reference slots at conformance. The same binding determines
+which observation a result retains and which one a caller must validate.
+An unambiguous single slot can remain implicit. A change to the private
+order of two references no longer changes their roles. The direct binding
+does not collapse a chain of intermediate observations.
+
+* 429 reads through a wrapper after an unrelated loan has expired and
+  also passes the same referent in two distinct slots. 430X and 431X
+  reject a wrong result origin even when the slots happen to alias, at
+  erasure and static selection respectively. 432X rejects an expired
+  selected observation through the wrapper.
+* 414 and 420 include unrelated receiver fields. The external allocator
+  uses the same declaration as core. Check that 427X still rejects a
+  provider that promises the wrong grant. Keep the growth, refusal,
+  copied handle and executor controls alongside the lookup controls.
+* Inspect the LLVM for 420 and 429. Each erased handle still has two
+  pointers. The model can appear as a declaration but there is no model
+  body or model call.
 
 ### A release service and its authorization at `7b3c8159a`
 

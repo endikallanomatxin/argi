@@ -32,6 +32,9 @@ returns no such dependency.
 | Page mapping | Page size from `Memory` and its FFI authorization | The observed `Memory` receiver, which needs its FFI authorization on release |
 
 Both satisfy the [same effect model](134_virtual_types.md#safety-across-implementations).
+The providers bind the same `service` role using `capture(self.ffi)` and
+`capture(self.memory)` respectively. This selects the observation the model
+uses. The implementation must still prove how the result retains it.
 A single caller can use either through `Virtual#(Allocator)`. A collection
 may grow with a different provider. Each old allocation keeps its own
 release operation and bounds until cleanup. Changing a provider field
@@ -72,8 +75,8 @@ slot. The allocation may still be released normally.
 
 General allocating APIs receive `Virtual#(Allocator)` by value. Copying this
 borrowed handle copies its receiver and method-table pointers, not the concrete
-allocator. The handle and every resulting allocation retain the concrete
-allocator's lifetime dependencies. Allocators do not add
+allocator. The handle borrows its provider. A successful allocation retains
+the dependencies of its own backing and release operation. Allocators do not add
 participants to collection, formatting, concatenation or copying contracts.
 `FalliblyCopyable#(Value)` retains the selected value implementation's associated
 failure reasons. Constructors use virtual allocator fields in their Args records.

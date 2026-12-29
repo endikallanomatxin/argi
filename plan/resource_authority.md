@@ -1023,7 +1023,7 @@ a helper does not remove a rule.
 | Current mechanism | Replace when |
 | --- | --- |
 | [Operand and origin recovery](../src/4_semantics/safety/function_effects.zig), including sentinel matching in `acquisitionGuard` and initializer inspection in `workerTarget` | The authenticated producer returns a guarded value carrying its outcome or callable identity. A copied, reassigned or forwarded value needs no syntax lookup |
-| [Positional capture roles](virtual_execution_safety.md#separating-uses-from-retained-roles) in model refinement | Whole-frame absence is checked. Replace positional alignment when a public mapping can authorize independently captured roles once at construction. Dispatch must keep using only the public relation and evaluated handle |
+| [Direct capture bindings](virtual_execution_safety.md#binding-a-public-role-to-a-private-slot) | Keep the declared slot binding. Generalize the projection only when each intermediate load and its authority can be checked in the ordinary graph, including when a result outlives the source |
 | Consumption by searching for copies of a selection | Copies use the same obligation identity. Reselection still needs a domain premise |
 | Path-counting to reconstruct transfer coverage, pairing alternatives and looking for repeated effects | Each primitive conserves its routes, composition and projection preserve them under aliases, and cyclic claims pass the independent inclusion check |
 | Private runtime knowledge of library layouts | The backend receives the checked destination, physical geometry and conditional cleanup action. Preserve [flags and companions](sparse_effect_graph.md#execution-metadata-inventory) wherever their runtime consumers still need them |
