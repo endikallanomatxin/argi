@@ -295,7 +295,7 @@ pub const Checker = struct {
                 }
             }
             const publication = try self.infer(id);
-            if (publication.open_domain != null) return self.reject(source, "an open opaque domain at an execution boundary");
+            if (publication.open_domains.len != 0) return self.reject(source, "an open opaque domain at an execution boundary");
             if (publication.worker != null) return self.reject(source, "worker input without a verified execution handoff");
             const substitution = if (execution == .frozen and publication.inputs.len != 0)
                 try self.allocator.alloc(u32, publication.inputs.len + publication.outputs.len)

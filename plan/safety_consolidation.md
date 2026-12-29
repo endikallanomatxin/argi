@@ -845,10 +845,49 @@ obligation can be answered directly over the correlated column. Keep
 aliased captures and mismatched completion witnesses as negative controls.
 Distinct members alone cannot justify separation of their captures.
 
+#### Independent domains in one frame
+
+The unit of substitution is a version of a storage domain. Discover its
+ports when resolving a primitive or binding a callee, including cleanup.
+A fixed place can survive an argument copy, while the snapshot must
+remain the version captured at evaluation. Two saved pointer slots alone
+cannot justify two separate populations. An unresolved selector can use
+a single domain with an explicit witness check. Reject ambiguity rather
+than choosing a row by declaration order.
+
+Each role carries the existing eight properties and, when needed, a typed
+member. Frame-local roles start empty and must settle their debts on
+return. Public roles keep their own arbitrary tails. Check each surviving
+tail against its original input before rebasing the ports for publication.
+Invalidation must consider every retained domain, including captures in
+a different role. These roles cost space proportional to the places used
+and their member layouts, independent of the number of callers.
+
+Two formal roles can name one actual place. Repeated checked exhaustion
+of an empty input is idempotent. Preserve the checks between the two
+endpoints. Access via a different role while a new obligation is live
+requires distinct domain identities at that point. A call must consult
+the committed argument state. [466](../tests/feature_tests/ownership/466_opaque_domains_serial/main.rg)
+uses the same reservation twice in sequence.
+[467X](../tests/feature_tests/ownership/467X_opaque_domains_overlap/main.rg)
+closes through an alias before the first extraction. Its later cleanup
+cannot justify that earlier claim. An unresolved pair of competing
+updates cannot be implemented by retaining the last output.
+
+The [external implementation](../tests/feature_tests/_support/opaque_row/domains.rg)
+returns two populated domains through one ordinary call. A second boundary
+returns the two owners. In [502](../tests/feature_tests/concurrency/502_opaque_domains_loan/main.rg)
+two erased relays preserve the respective captures. One capture is lent
+to a worker while the other destructor runs.
+[503X](../tests/feature_tests/concurrency/503X_opaque_domains_conflict/main.rg)
+shares the counter and must fail at the destructor read. Distinct storage
+does not imply distinct captures. This checks erasure of the transferred
+values. A contract for changing a hidden receiver population remains open.
+
 #### Limits of exact populations
 
-One homogeneous domain and at most one independently
-observable selection per open invocation are supported. Guarded exits
+Each domain is homogeneous. At most one independently
+observable selection per open invocation is supported. Guarded exits
 can add different numbers of members. A union of possible dependencies can still demand
 separation from an infeasible combination of unresolved arms. Exclude open
 changes at erasure, foreign and execution boundaries without
