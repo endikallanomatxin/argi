@@ -231,12 +231,23 @@ or divergence. Ordinary access bounds and ownership clauses still apply.
 
 Use one unconditional `effects_like` clause with a named function in the
 contract's module. Match parameter names, order, types, results and receiver
-permission. The receiver's pointee describes the required safety roles.
-At present, captured reference paths must correspond structurally, with
-matching leaf types. Unrelated scalar layouts can differ. The compiler
-rejects an unrepresentable mapping at erasure. It never casts the receiver
-to the model type. The specification adds no runtime call, storage or trust
-grant. An ordinary call of the model, if written, retains ordinary behavior.
+permission. The receiver's pointee describes the safety roles. Captured
+references correspond by structural path and leaf type. Unrelated scalar
+layouts can differ.
+
+A plain receiver with no captures can implement a subset of outcomes that
+need none of those references. For example, a lookup that can return a
+borrowed item or an empty result can have an implementation that always
+returns empty. It cannot return a different reference in place of the
+missing capture. A refusal must still discharge any request that the
+contract promises to complete. A receiver with a stale or temporarily
+inaccessible reference still has that capture.
+
+The compiler currently supports this omission for a whole frame of
+references reached through record fields. It rejects unrepresentable
+mappings at erasure. It never casts the receiver to the model type. The
+specification adds no runtime call, storage or trust grant. An ordinary
+call of the model, if written, retains ordinary behavior.
 
 Multiple clauses can appear in a `where` block. An empty block declares no output
 dependencies. These contracts preserve storage generations and existing ownership;

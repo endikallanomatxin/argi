@@ -1834,7 +1834,20 @@ pub const FunctionEffects = struct {
                                     .diagnostics = .{ .sites = &sites, .source_sites = worker.diagnostic_sites, .call = call_site },
                                 }) != null) return error.UnsupportedExecution;
                             }
+                            const receiver_binding = if (invocation.capture) |capture| receiver: {
+                                const bindings = if (invocation.callee) |id| graph.function(id).input_bindings else method.?.effect_inputs;
+                                if (capture.call.self_input_index >= bindings.len) return error.InvalidInterface;
+                                break :receiver graph.binding_refs.items[bindings.start + capture.call.self_input_index];
+                            } else null;
                             var alternatives = callee.effects.effects.items;
+                            var guarded: EffectSummary.Closure = .{};
+                            defer guarded.deinit(allocator);
+                            if (receiver_binding) |receiver| {
+                                if (receiverRole(graph, callee.inputs, receiver)) |role| {
+                                    guarded = try role.dispatch(allocator, alternatives, callee.inputCount());
+                                    if (guarded.effects.items.len != 0) alternatives = guarded.effects.items;
+                                }
+                            }
                             var contracted: std.ArrayList(EffectSummary) = .empty;
                             defer {
                                 for (contracted.items) |*effect| effect.deinit(allocator);
@@ -1869,11 +1882,6 @@ pub const FunctionEffects = struct {
                             defer allocator.free(mapping);
                             var selected_origins: std.ArrayList(?layout_ports.Selection) = .empty;
                             defer selected_origins.deinit(allocator);
-                            const receiver_binding = if (invocation.capture) |capture| receiver: {
-                                const bindings = if (invocation.callee) |id| graph.function(id).input_bindings else method.?.effect_inputs;
-                                if (capture.call.self_input_index >= bindings.len) return error.InvalidInterface;
-                                break :receiver graph.binding_refs.items[bindings.start + capture.call.self_input_index];
-                            } else null;
                             for (formal_inputs, mapping[0..formal_inputs.len], 0..) |formal, *slot, port_index| {
                                 // Substitute the saved receiver exactly like a borrowed
                                 // argument. Every child path starts at that same place.
@@ -1953,6 +1961,12 @@ pub const FunctionEffects = struct {
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
                                     slot.* = try bindReference(graph, allocator, ports.items, callee, port_index, reference, &selected_origins);
+                                    if (selected_origins.items.len != 0) {
+                                        if (selected_origins.items[port_index]) |*selection| {
+                                            selection.receiver_capture = formal.receiver_role != null or
+                                                (saved_receiver != null and guarded.effects.items.len != 0 and formal.projections.len != 0);
+                                        }
+                                    }
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -6681,6 +6695,31 @@ pub const FunctionEffects = struct {
             }
         }
 
+        // Reference leaves reached through record fields form a single
+        // frame. Conditional paths and extra indirections cannot use
+        // one witness for the presence of the entire frame.
+        fn receiverRole(graph: *const Graph.GlobalSemanticGraph, inputs: []const Port, receiver: Graph.GlobalBindingId) ?EffectSummary.CaptureFrame {
+            var first: ?u32 = null;
+            var end: u32 = 0;
+            var anchor: ?u32 = null;
+            for (inputs, 0..) |port, i| {
+                if (port.binding != receiver or port.projections.len == 0) continue;
+                if (port.projections.len < 2 or port.projections[0] != .dereference) return null;
+                if (first == null) first = @intCast(i) else if (end != i) return null;
+                if (i == first.? or !sameProjectionPath(inputs[i - 1].projections, port.projections)) {
+                    for (port.projections[1..]) |step| if (step != .field) return null;
+                    if (value_shape.describe(graph, portType(graph, port) catch return null) != .reference) return null;
+                }
+                end = @intCast(i + 1);
+                switch (port.property.kind) {
+                    .generation => anchor = @intCast(i),
+                    .authority, .read_authority, .generation_snapshot, .backing_valid, .reference_origin, .occupancy => {},
+                    else => return null,
+                }
+            }
+            return .{ .first = first orelse return null, .end = end, .anchor = anchor orelse return null };
+        }
+
         // Refinement is inclusion of complete normal and violating effects.
         // Match parameter positions and paths, never local binding names.
         fn verifyModel(self: *Publisher, actual: *const FunctionEffects, body: Graph.BindingRange, spec: *const FunctionEffects, model: Graph.BindingRange, receiver: u32, bounds: []const AccessBound) !void {
@@ -6688,12 +6727,20 @@ pub const FunctionEffects = struct {
             if (actual.worker != null or spec.worker != null or spec.open_domains.len != 0 or
                 body.len != model.len or actual.results.len != spec.results.len or actual.open_domains.len != 0 or receiver >= body.len)
                 return error.UnsupportedVirtual;
-            if (actual.inputs.len != spec.inputs.len or actual.outputs.len != spec.outputs.len) return error.UnsupportedVirtualRole;
             const a = graph.binding_refs.items[body.start..][0..body.len];
             const b = graph.binding_refs.items[model.start..][0..model.len];
+            const omitted: ?EffectSummary.CaptureFrame = if (actual.inputs.len == spec.inputs.len) null else blk: {
+                const ty = value_shape.describe(graph, graph.binding(a[receiver]).ty);
+                if (ty != .reference or !value_shape.isPlainValue(graph, ty.reference.child)) return error.UnsupportedVirtualRole;
+                const role = receiverRole(graph, spec.inputs, b[receiver]) orelse return error.UnsupportedVirtualRole;
+                if (role.source(actual.inputs.len) != spec.inputs.len) return error.UnsupportedVirtualRole;
+                break :blk role;
+            };
+            if (actual.outputs.len > spec.outputs.len or (omitted == null and actual.outputs.len != spec.outputs.len)) return error.UnsupportedVirtualRole;
             var granted: std.ArrayList(u32) = .empty;
             defer granted.deinit(self.allocator);
-            for (actual.inputs, spec.inputs, 0..) |left, right, port| {
+            for (actual.inputs, 0..) |left, port| {
+                const right = spec.inputs[if (omitted) |role| role.source(port) else port];
                 const index = std.mem.indexOfScalar(Graph.GlobalBindingId, a, left.binding) orelse return error.VirtualModelNotProven;
                 if (index >= b.len or b[index] != right.binding or !samePort(left, right)) return error.UnsupportedVirtualRole;
                 // Only an explicit write at dispatch guarantees this predicate.
@@ -6707,12 +6754,19 @@ pub const FunctionEffects = struct {
                 if (index == receiver and left.projections.len != 0 and
                     !@import("../global/types.zig").equal(graph, try portType(graph, left), try portType(graph, right))) return error.UnsupportedVirtualRole;
             }
-            for (actual.outputs, spec.outputs) |left, right| {
+            for (actual.outputs, spec.outputs[0..actual.outputs.len]) |left, right| {
                 const index = std.mem.indexOfScalar(Graph.GlobalBindingId, actual.results, left.binding) orelse return error.VirtualModelNotProven;
                 if (index >= spec.results.len or spec.results[index] != right.binding or !samePort(left, right)) return error.VirtualModelNotProven;
             }
+            if (actual.effects.effects.items.len == 0) return;
+            var reduced: EffectSummary.Closure = if (omitted) |role|
+                try role.omitted(self.allocator, spec.effects.effects.items, spec.inputCount(), actual.effects.effects.items[0].ports)
+            else
+                .{};
+            defer reduced.deinit(self.allocator);
+            const candidates = if (omitted == null) spec.effects.effects.items else reduced.effects.items;
             for (actual.effects.effects.items) |*effect| {
-                for (spec.effects.effects.items) |*allowed| {
+                for (candidates) |*allowed| {
                     if (try effect.refinesContract(self.allocator, allowed, granted.items)) break;
                 } else return error.VirtualModelNotProven;
             }

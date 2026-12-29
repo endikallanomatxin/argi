@@ -648,8 +648,10 @@ pub const EffectSummary = struct {
             if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
             if ((left_node == .fresh_custody and right_node == .vacant_custody) or
                 (right_node == .fresh_custody and left_node == .vacant_custody)) return .no;
-            if ((left_node == .absent_observation and right_node == .storage_identity) or
-                (right_node == .absent_observation and left_node == .storage_identity)) return .no;
+            // An erased role still names a symbolic place. Only a fixed
+            // place is unconditionally inhabited before substitution.
+            if (left_node == .absent_observation and self.framePlace(right_node) or
+                right_node == .absent_observation and self.framePlace(left_node)) return .no;
             if (left_node == .storage_identity and right_node == .storage_identity) {
                 // A later call can identify two symbolic coordinates.
                 // Lexical positions and proven separation remain distinct.
@@ -1707,7 +1709,7 @@ pub const EffectSummary = struct {
                 // empty observations as a local choice write. An alias
                 // predicate still requiring a target cannot be instantiated.
                 if (binding) |coordinates| switch (node) {
-                    .input, .storage_identity => |port| if (coordinates[port] == absent_input) {
+                    .input, .storage_identity => |port| if (absentBinding(coordinates[port])) {
                         const value = if (node != .input) Node.absent_observation else switch (source.ports[port].kind) {
                             .generation, .generation_snapshot, .reference_origin => Node.absent_observation,
                             .backing_valid, .authority, .read_authority, .occupancy => Node{ .constant = false },
@@ -1716,7 +1718,14 @@ pub const EffectSummary = struct {
                         copy.translation.appendAssumeCapacity(try self.intern(allocator, value));
                         continue;
                     },
-                    .select => |select| if (coordinates[select.read] == absent_input or coordinates[select.write] == absent_input) return error.UnsupportedBody,
+                    .select => |select| {
+                        if (coordinates[select.read] == absent_role or coordinates[select.write] == absent_role) {
+                            if (select.control) return error.InvalidInterface;
+                            copy.translation.appendAssumeCapacity(select.fallback);
+                            continue;
+                        }
+                        if (coordinates[select.read] == absent_input or coordinates[select.write] == absent_input) return error.UnsupportedBody;
+                    },
                     else => {},
                 };
                 if (call) |options| {
@@ -3431,10 +3440,16 @@ pub const EffectSummary = struct {
         return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, .{ .input_count = self.ports.len, .diagnostic = null });
     }
 
+    // A structural omission has no possible alias. An inactive payload
+    // or an unavailable grant alone carries no such separation proof.
+    const absent_role = std.math.maxInt(u32) - 5;
     pub const absent_input = std.math.maxInt(u32) - 4;
     const symbolic_storage = std.math.maxInt(u32) - 3;
-
     pub const discarded_result = std.math.maxInt(u32) - 2;
+
+    fn absentBinding(port: u32) bool {
+        return port == absent_input or port == absent_role;
+    }
 
     pub fn composeCall(self: *const EffectSummary, allocator: std.mem.Allocator, ports: []const Property, binding: []const u32, prefix: ?*const EffectSummary, diagnostics: ?DiagnosticBinding, input_count: usize, result_vacancy: ?DiagnosticId) !EffectSummary {
         return self.composeBoundPorts(allocator, ports, binding, prefix, diagnostics, .{ .input_count = input_count, .diagnostic = result_vacancy });
@@ -3519,8 +3534,12 @@ pub const EffectSummary = struct {
                     continue;
                 }
             }
-            if (index == absent_input) {
+            if (absentBinding(index)) {
                 if (ordinal >= input_count) return error.UnsupportedBody;
+                // A missing frame can receive the reflection of another
+                // write. It must never swallow a write of its own.
+                if (index == absent_role and self.has_normal_exit and !self.exitPreservesEntry(ordinal) and
+                    !self.reflectsWrites(ordinal)) return error.UnsupportedProjection;
                 switch (formal.kind) {
                     .generation, .generation_snapshot, .reference_origin, .occupancy, .backing_valid, .authority, .read_authority => {},
                     // A dormant referent can frame a token but cannot
@@ -3602,7 +3621,9 @@ pub const EffectSummary = struct {
         // An unchanged selected exit is supplied by the caller's frame.
         // Importing it as a read would demand a concrete referent even for
         // pure forwarding. Checks and changed exits still root their inputs.
-        const partial = std.mem.indexOfScalar(u32, binding, discarded_result) != null or std.mem.indexOfScalar(u32, binding, absent_input) != null;
+        const partial = for (binding) |port| {
+            if (port == discarded_result or absentBinding(port)) break true;
+        } else false;
         if (origins.len != 0 or partial or call.population_names != null) {
             // A complete binding supplies entry storage even for result
             // slots (e.g. acquisition vacancy checks). Preserve the stricter
@@ -3826,7 +3847,7 @@ pub const EffectSummary = struct {
         var exits: std.AutoArrayHashMapUnmanaged(u32, Id) = .empty;
         defer exits.deinit(allocator);
         stage: for (binding, self.outputs.items, 0..) |port, output, formal| {
-            if (port == absent_input or port == discarded_result or port == symbolic_storage or boundControl(port) != null) continue;
+            if (absentBinding(port) or port == discarded_result or port == symbolic_storage or boundControl(port) != null) continue;
             // A bound entry supplies a view for the callee. Never install
             // that view as the physical region's unchanged post-state.
             if (call != null and call.?.origin(formal) != null and (self.exitPreservesEntry(formal) or self.reflectsWrites(formal))) continue;
@@ -3883,7 +3904,7 @@ pub const EffectSummary = struct {
         const views = call != null and call.?.origins.len != 0;
         if (!self.checks_only and (views or exits.count() != ports.len)) {
             for (binding, 0..) |port, formal| {
-                if (port == absent_input or port == discarded_result or boundControl(port) != null or port == symbolic_storage or ports[port].storageKind() == null or self.ports[formal].kind == .generation_snapshot) continue;
+                if (absentBinding(port) or port == discarded_result or boundControl(port) != null or port == symbolic_storage or ports[port].storageKind() == null or self.ports[formal].kind == .generation_snapshot) continue;
                 const exit = exits.get(port) orelse continue;
                 if (self.exitPreservesEntry(formal)) continue;
                 // A conditional reflection of another output is not a
@@ -4115,7 +4136,7 @@ pub const EffectSummary = struct {
                 // alias writable by this callee would require an
                 // ordering proof even if it joins before returning.
                 for (binding[0..call.input_count], 0..) |actual, input| {
-                    if (input == formal or self.ports[input].kind != .authority or actual == absent_input or
+                    if (input == formal or self.ports[input].kind != .authority or absentBinding(actual) or
                         try self.preservesGrant(allocator, input, .lifetime)) continue;
                     if (actual >= builder.effect.ports.len) return error.UnsupportedInheritedAccess;
                     if (builder.known_alias.relation(anchor, builder.effect.ports[actual].region, .overlap) == false) continue;
@@ -5496,7 +5517,7 @@ pub const EffectSummary = struct {
                     if (input and (property.kind.isCustody() or property.kind.isGrant()) and self.framedBySelection(port, binding)) continue;
                     if (self.outstandingDisposition(port)) |err| return err;
                     if (property.kind.isGrant() and try self.selectsGrant(allocator, output, null)) return error.OutstandingExecution;
-                } else if (to != absent_input) {
+                } else if (!absentBinding(to)) {
                     if (port < frame.outputs.len and frame.outputs[port] != .publish) continue;
                     if (port < frame.origins.len and frame.origins[port] != null and self.exitPreservesEntry(port)) continue;
                     try pending.append(allocator, output);
@@ -5819,12 +5840,27 @@ pub const EffectSummary = struct {
                         else
                             try prefix.selectedStorage(allocator, selection.origin, role);
                     const concrete = region.value_ptr.* orelse break;
-                    const member = selection.nextLoad() orelse {
+                    // The last step projects either the observation slot
+                    // or its referent. Both require the same shape proof.
+                    const load = selection.nextLoad();
+                    if (selection.receiver_capture) {
+                        const member = load orelse selection.member;
+                        if (member != null and (load == null or selection.member == null) and
+                            member.?.plainReceiver((call.frame orelse return error.InvalidInterface).graph, concrete.position()))
+                        {
+                            slot.* = absent_role;
+                            source.* = null;
+                            break;
+                        }
+                    }
+                    if (load) |member| {
+                        selection.origin = member.resolve(concrete.position(), .reference_origin) orelse return error.UnsupportedProjection;
+                    } else {
                         concrete_target = concrete;
                         break;
-                    };
-                    selection.origin = member.resolve(concrete.position(), .reference_origin) orelse return error.UnsupportedProjection;
+                    }
                 }
+                if (source.* == null) continue;
                 if (concrete_target) |concrete| {
                     const property = if (selection.member) |member|
                         member.resolve(concrete.position(), formal.kind) orelse return error.UnsupportedProjection
@@ -5859,6 +5895,7 @@ pub const EffectSummary = struct {
                         !callee.reflectsWrites(ordinal) and !callee.acceptsSelectedExit(ordinal, callee.outputs.items[ordinal], callee.nodes.items))
                         return builder.distinguish(term.draw);
                     if (term == .absent_observation) {
+                        if (selection.receiver_capture) return error.UnsupportedProjection;
                         slot.* = absent_input;
                         source.* = null;
                     } else {
@@ -7216,9 +7253,176 @@ pub const EffectSummary = struct {
             return .{ operand.input, peer.input };
         }
         return switch (kind) {
-            .occupancy, .authority, .read_authority, .backing_valid => .{ operand.input, null },
+            .occupancy, .value_occupied, .authority, .read_authority, .backing_valid => .{ operand.input, null },
             else => null,
         };
+    }
+
+    /// An erased receiver can implement a complete outcome without
+    /// any captures. The layout admits either the entire declared
+    /// reference frame or none of it. One identity witnesses that
+    /// distinction, independently of its lifetime or access grants.
+    pub const CaptureFrame = struct {
+        first: u32,
+        end: u32,
+        anchor: u32,
+
+        pub fn source(role: CaptureFrame, index: usize) usize {
+            return if (index < role.first) index else index + (role.end - role.first);
+        }
+
+        fn contains(role: CaptureFrame, i: u32) bool {
+            return role.first <= i and i < role.end;
+        }
+
+        /// The same relation is used to prove an implementation and to
+        /// dispatch through a symbolic receiver. First try the entire DAG.
+        /// If a factored discriminant exports the capture on only some
+        /// rows, specialize that binder alone, including all its columns.
+        pub fn omitted(role: CaptureFrame, allocator: std.mem.Allocator, effects: []const EffectSummary, result_start: usize, target: ?[]const Property) !Closure {
+            var result: Closure = .{};
+            errdefer result.deinit(allocator);
+            var index: EffectIndex = .empty;
+            defer index.deinit(allocator);
+            for (effects) |*effect| {
+                if (!effect.has_normal_exit) continue;
+                if (try role.project(allocator, effect, target)) |projected| {
+                    try result.appendDistinct(allocator, &index, projected);
+                    continue;
+                }
+                if (!effect.has_draws) continue;
+                const draw = for (effect.ports[result_start..], effect.outputs.items[result_start..]) |port, root| {
+                    if (port.kind != .variant_tag) continue;
+                    const node = effect.nodes.items[@intFromEnum(root)];
+                    if (node == .draw and !node.draw.tail) break node.draw;
+                } else continue;
+                var column = draw.column;
+                var row: usize = 0;
+                while (column != .no) : (row += 1) {
+                    column = effect.nodes.items[@intFromEnum(column)].column[1];
+                    var fixed = try draw.bind(allocator, effect, row);
+                    defer fixed.deinit(allocator);
+                    if (try role.project(allocator, &fixed, target)) |projected|
+                        try result.appendDistinct(allocator, &index, projected);
+                }
+            }
+            return result;
+        }
+
+        pub fn dispatch(role: CaptureFrame, allocator: std.mem.Allocator, effects: []const EffectSummary, result_start: usize) !Closure {
+            var absent = try role.omitted(allocator, effects, result_start, null);
+            defer absent.deinit(allocator);
+            var result: Closure = .{};
+            errdefer result.deinit(allocator);
+            if (absent.effects.items.len == 0) return result;
+            try result.effects.ensureTotalCapacity(allocator, effects.len + absent.effects.items.len);
+            for (effects) |*effect| result.effects.appendAssumeCapacity(try role.guard(allocator, effect));
+            for (absent.effects.items) |*effect| result.effects.appendAssumeCapacity(effect.share());
+            return result;
+        }
+
+        fn guard(role: CaptureFrame, allocator: std.mem.Allocator, effect: *const EffectSummary) !EffectSummary {
+            var builder = try Builder.open(allocator, effect);
+            defer builder.deinit(allocator);
+            try role.prepend(allocator, &builder, true);
+            return builder.freeze(allocator);
+        }
+
+        fn prepend(role: CaptureFrame, allocator: std.mem.Allocator, builder: *Builder, present: bool) !void {
+            // The guard is evaluated at entry, even before a possible
+            // failure. A stale capture still has a storage identity.
+            try builder.effect.checks.insert(allocator, 0, .{
+                .operand = try builder.intern(allocator, .{ .storage_identity = role.anchor }),
+                .other = try builder.intern(allocator, .absent_observation),
+                .expected = !present,
+                .origin = null,
+            });
+        }
+
+        // Omit only direct, positive entry demands on this frame. Every
+        // surviving root must be independent of it. At dispatch, keep
+        // the original port layout. At erasure, use provider coordinates.
+        fn project(role: CaptureFrame, allocator: std.mem.Allocator, effect: *const EffectSummary, target: ?[]const Property) !?EffectSummary {
+            const map = try allocator.alloc(u32, effect.ports.len);
+            defer allocator.free(map);
+            for (map, 0..) |*coordinate, i| coordinate.* = @intCast(i);
+            for (role.first..role.end) |i| {
+                if (!effect.exitPreservesEntry(i)) return null;
+                map[i] = discarded_result;
+            }
+            const producers = try allocator.alloc(u32, if (target) |ports| ports.len else 0);
+            defer allocator.free(producers);
+            if (target) |ports| {
+                const end = role.source(ports.len);
+                if (end > map.len) return error.InvalidInterface;
+                var regions: Renaming = .{};
+                defer regions.deinit(allocator);
+                for (producers, ports, 0..) |*from, port, i| {
+                    from.* = @intCast(role.source(i));
+                    const formal = effect.ports[from.*];
+                    if (formal.kind != port.kind or Property.isLexicalRegion(formal.region) != Property.isLexicalRegion(port.region) or
+                        !try regions.match(allocator, port.region, formal.region)) return null;
+                    map[from.*] = @intCast(i);
+                }
+                // A model may reserve backing for another outcome.
+                for (end..map.len) |i| {
+                    if (!effect.dormantBacking(i)) return null;
+                    map[i] = discarded_result;
+                }
+            }
+
+            var view = effect.*;
+            var checks: std.ArrayList(Check) = .empty;
+            defer checks.deinit(allocator);
+            var entry = true;
+            for (effect.checks.items) |check| {
+                if (entry) {
+                    var direct = check;
+                    if (direct.use == .authorization) direct.use = .predicate;
+                    if (effect.entryDemand(direct)) |demand| {
+                        if (role.contains(demand[0]) and (demand[1] == null or role.contains(demand[1].?))) continue;
+                    } else entry = false;
+                }
+                try checks.append(allocator, check);
+            }
+            view.checks = checks;
+            var live = view.checkLocalProjection(allocator, effect.ports.len, map, .{}) catch |err| switch (err) {
+                error.UninitializedLocalValue, error.UnpublishedStorageIdentity => return null,
+                else => return err,
+            };
+            defer live.deinit(allocator);
+            if (target) |ports|
+                return try view.composeTerms(allocator, ports, map, null, null, .{ .producers = producers, .framed = &.{} }, live, null);
+
+            // A removed precondition cannot supply a known post-value.
+            var builder = try Builder.open(allocator, &view);
+            defer builder.deinit(allocator);
+            for (role.first..role.end) |i|
+                builder.effect.outputs.items[i] = try builder.intern(allocator, .{ .input = @intCast(i) });
+            try role.prepend(allocator, &builder, false);
+            return try builder.freeze(allocator);
+        }
+    };
+
+    fn dormantBacking(self: *const EffectSummary, index: usize) bool {
+        if (!Property.isLexicalRegion(self.ports[index].region)) return false;
+        const value = self.nodes.items[@intFromEnum(self.outputs.items[index])];
+        return switch (self.ports[index].kind) {
+            .generation => value == .fresh,
+            .custody => value == .vacant_custody,
+            .acquisition_origin => value == .absent_receipt,
+            .authority, .read_authority, .occupancy, .backing_valid => value == .constant and !value.constant,
+            else => false,
+        };
+    }
+
+    fn tokenDemand(self: *const EffectSummary, check: Check) ?u32 {
+        if (check.use != .predicate or check.origin == null or check.expected) return null;
+        const operand = self.nodes.items[@intFromEnum(check.operand)];
+        if (operand != .input) return null;
+        const empty = self.nodes.items[@intFromEnum(check.other orelse return null)];
+        const kind = self.ports[operand.input].kind;
+        return if ((empty == .vacant_custody and kind.isCustody()) or (empty == .absent_receipt and kind.isReceipt())) operand.input else null;
     }
 
     /// An implementation may require fewer entry facts. All remaining
@@ -7241,6 +7445,20 @@ pub const EffectSummary = struct {
             for (available) |given| {
                 if (std.meta.eql(demand, other.entryDemand(given).?)) break;
             } else return false;
+        }
+        // A direct availability test can be stronger in the contract.
+        // Leave it in the public graph and keep all events in order.
+        var aligned: std.ArrayList(Check) = .empty;
+        defer aligned.deinit(allocator);
+        if (promised.checks.items.len > actual.checks.items.len) {
+            for (promised.checks.items) |check| {
+                if (other.tokenDemand(check)) |token| {
+                    if (aligned.items.len >= actual.checks.items.len or
+                        self.tokenDemand(actual.checks.items[aligned.items.len]) != token) continue;
+                }
+                try aligned.append(allocator, check);
+            }
+            promised.checks.items = aligned.items;
         }
         // A lexical backing and a scalar result slot both carry local
         // names. Match each namespace bijectively. The latter is keyed
@@ -15706,6 +15924,64 @@ test "compositional value transfer binds directly to lexical custody and occupan
     var external = place;
     for (&external) |*port| port.region = 3;
     try std.testing.expectError(error.InvalidInterface, producer.composeBound(allocator, &external, &.{ 1, 0 }, null, null));
+}
+
+test "compositional Virtual captures distinguish shape from a denied grant across calls" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .generation },
+        .{ .region = 0, .kind = .authority },
+    };
+    const grant: elementary.Instruction = .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .require = true } } }, .diagnostic = @enumFromInt(5) };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{grant} };
+    var model = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer model.deinit(a);
+    const frame: EffectSummary.CaptureFrame = .{ .first = 0, .end = 2, .anchor = 0 };
+    var dispatch = try frame.dispatch(a, &.{model}, ports.len);
+    defer dispatch.deinit(a);
+    try std.testing.expectEqual(2, dispatch.effects.items.len);
+    for (dispatch.effects.items, 0..) |*effect, i| {
+        var wrapper = try effect.rebind(a, &ports, &.{ 0, 1 });
+        defer wrapper.deinit(a);
+        // Denying an existing grant never selects the capture-free row.
+        for ([_]bool{ false, true }) |allowed| {
+            const input = [_]EffectSummary.Value{ .{ .generation = .{ .invocation = 0, .name = 1 } }, .{ .boolean = allowed } };
+            const expected: EffectSummary.Outcome = if (i == 1) .disabled else if (allowed) .normal else .{ .failure = @enumFromInt(5) };
+            try std.testing.expectEqualDeep(expected, wrapper.checkEntry(&.{ 3, 3 }, &input, 1, null));
+        }
+        var absent = try wrapper.rebind(a, &.{}, &.{ EffectSummary.absent_role, EffectSummary.absent_role });
+        defer absent.deinit(a);
+        try std.testing.expectEqual(i == 1, absent.has_normal_exit);
+        try std.testing.expectEqual(0, absent.checks.items.len);
+    }
+}
+
+test "compositional Virtual only a structural omission eliminates an alias edge" {
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .occupancy },
+        .{ .region = 1, .kind = .occupancy },
+    };
+    var stream: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .require_separation = .{ .operands = ports, .relation = .identity } }, .diagnostic = @enumFromInt(7) },
+        .{ .operation = .{ .property = .{ .target = ports[1], .action = .{ .require = true } } }, .diagnostic = @enumFromInt(7) },
+    } };
+    var source = try EffectSummary.publishInstructions(a, &ports, &stream);
+    defer source.deinit(a);
+    try std.testing.expectError(error.UnsupportedBody, source.rebind(a, ports[1..], &.{ EffectSummary.absent_input, 0 }));
+    var projected = try source.rebind(a, ports[1..], &.{ EffectSummary.absent_role, 0 });
+    defer projected.deinit(a);
+    try std.testing.expectEqualDeep(EffectSummary.Outcome.normal, projected.checkEntry(&.{1}, &[_]bool{true}, 0, null));
+    const failed: EffectSummary.Outcome = .{ .failure = @enumFromInt(7) };
+    try std.testing.expectEqualDeep(failed, projected.checkEntry(&.{1}, &[_]bool{false}, 0, null));
+    try std.testing.expectEqualDeep(failed, source.checkEntry(&.{ 1, 1 }, &[_]bool{ true, true }, 0, null));
+
+    var stream_write: elementary.Instruction.Cursor = .{ .remaining = &.{
+        .{ .operation = .{ .property = .{ .target = ports[0], .action = .{ .set = false } } } },
+    } };
+    var writer = try EffectSummary.publishInstructions(a, &ports, &stream_write);
+    defer writer.deinit(a);
+    try std.testing.expectError(error.UnsupportedProjection, writer.rebind(a, ports[1..], &.{ EffectSummary.absent_role, 0 }));
 }
 
 test "compositional Virtual refinement is directional and respects the obligation frontier" {

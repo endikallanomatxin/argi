@@ -172,6 +172,29 @@ pub const Member = struct {
         return if (kind == .reference_origin) view.property(self.path, .generation) else null;
     }
 
+    /// Only a statically capture-free receiver can supply an absent
+    /// role. An unknown layout or missing observation is not a proof.
+    pub fn plainReceiver(self: Member, graph: *const @import("../global/graph.zig").GlobalSemanticGraph, location: Property) bool {
+        const shape = @import("value_shape.zig");
+        if (self.path.len == 0 or self.next != null or location.kind != .generation) return false;
+        if (Property.isLexicalRegion(location.region)) {
+            const key = Property.lexicalOrdinal(location.region);
+            if (key >= graph.bindings.items.len) return false;
+            for (self.values) |port| {
+                if (port.property.region == location.region and port.property.kind == .generation and port.projections.len != 0) return false;
+            }
+            return shape.isPlainValue(graph, graph.binding(@enumFromInt(key)).ty);
+        }
+        for (self.inputs) |port| {
+            if (!std.meta.eql(port.property, location)) continue;
+            var ty = graph.binding(port.binding).ty;
+            for (port.projections) |projection| ty = shape.projectedType(graph, ty, projection) orelse return false;
+            const target = shape.projectedType(graph, ty, .dereference) orelse return false;
+            return shape.isPlainValue(graph, target);
+        }
+        return false;
+    }
+
     pub fn resolve(self: Member, location: Property, kind: Property.Kind) ?Property {
         switch (location.kind) {
             .generation => {
@@ -215,6 +238,8 @@ pub const Member = struct {
 /// selects a component of that place at the same memory version.
 pub const Selection = struct {
     origin: Property,
+    /// Only a projected Virtual capture can bind to an omitted frame.
+    receiver_capture: bool = false,
     /// Read a stored observation before selecting a property of its referent.
     through: ?*const Member = null,
     member: ?*const Member = null,
