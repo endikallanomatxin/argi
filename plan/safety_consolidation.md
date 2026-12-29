@@ -55,6 +55,62 @@ metadata and code generation stay unchanged.
   accesses before attempting 396–398X. Avoid recovering an origin by
   searching implementations or trying permutations of fields.
 
+### Static selection and erasure
+
+The [implementation proof](virtual_execution_safety.md#dispatch-from-the-declared-transformation)
+uses the selected operation and its ordinary effects. Direct calls retain
+the graph. Check the additional model refinement when building a handle.
+A `Virtual` borrows its receiver. Destroying a carrier consumes its owned
+contents, with the ordinary checks on any handle it calls. Changing the
+order of private scalars does not change the receiver's reference roles.
+Changing their relative order, nesting or permissions can change the proof.
+
+The [access and result controls](virtual_execution_safety.md#separating-uses-from-retained-roles)
+give two distinct obligations for the next change.
+
+1. The selected `Allocator` implementation for pages reads `Memory` through
+   a stored reference. The external two-source heap calls a stored handle.
+   Both previously passed direct selection without a contract proof. Both
+   now fail the bound `writes(self)`. A declared region can describe the
+   first read statically. It still needs a stable binding at dispatch,
+   including how the receiver was reached. A delegated handle also needs
+   a bound on its own receiver, separate from reading the handle field.
+2. The reservation model still returns an FFI-based release and lifetime
+   pair. Even a complete transient footprint cannot substitute that pair
+   for the actual release receiver and anchor. Compare these roles on the
+   same successful outcome. Keep them attached to the owner rather than
+   adding a destructor or private runtime fields to the borrowed handle.
+
+Do not widen root writes to include arbitrary referents. Before changing
+the public allocator interface, demonstrate a common declared transformation
+for an external provider and a page provider. Require proof of the capture
+at use, including a retargeted field, refusal, and release after a temporary
+dependency has expired. Keep the two-source controls and the System entry
+blocked until those proofs exist.
+
+Validation against the receiver-path baseline below, with one worker:
+
+* The focused Debug program selection passed 29 cases with no reported
+  leaks. The two static page reservations ran natively. Polymorphism 411
+  ran natively and on the VM. Its LLVM vtables name the two concrete
+  providers. The models add no dispatch slot.
+* The expanded internal selection below passed 211 of 217. The same six
+  cases failed as before. They concern outcome-dependent observations,
+  outcome-dependent custody and four execution contracts. The four new
+  tests exercise selection, access bounds, consumption and page release.
+* The [matrix](safety_repros/README.md) executed 41 and rejected 59 at the
+  intended use. The three new cases are 411, 412X and 413X. All 127 prior
+  cases kept their classification. There were no unexpected outcomes.
+  18 positives and 12 negatives remain blocked, including 27 failures
+  mapping provider captures and result ports. The run took 89.62 s
+  with peak RSS of 122028 KiB. This includes compilation, linking and
+  execution, not just safety analysis.
+* The matrix does not cover the stricter direct allocator diagnostics
+  above. Exhaustive `argi check` still stops at `DeferredGenericFunction`
+  in `core/tasks/executor.rg` even with an empty entry point. This
+  prevents checking unused declarations through that command. The
+  complete suite was not run.
+
 ### Structural receiver paths at `19c4a973e`
 
 The [receiver path](virtual_execution_safety.md#where-a-receiver-role-lives)
@@ -144,6 +200,7 @@ Reproduce the focused internal run separately from the program matrix.
 ```sh
 zig build test-internal -j1 -Dtest-jobs=1 --summary all \
   -Dtest-filter=effect_summary -Dtest-filter='compositional Virtual' \
+  -Dtest-filter='compositional contract' \
   -Dtest-filter='compositional safety follows the captured receiver' \
   -Dtest-filter='compositional safety checks storage preservation before Virtual' \
   -Dtest-filter='compositional safety checks erased arguments' \

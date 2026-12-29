@@ -4360,6 +4360,110 @@ test "compositional contract access bounds hold under static selection and erasu
     }
 }
 
+test "compositional contract permits a plain store only through the declared writer" {
+    var environment = try Environment.init(std.testing.allocator, std.testing.io);
+    defer environment.deinit();
+    const prefix =
+        \\Cell := (.value: $&Int32, .other: $&Int32)
+        \\Setter#(.T: Type): Contract = (
+        \\    .set: (.self: &T) -> () where { reads(self)
+    ;
+    const suffix =
+        \\    }
+        \\)
+        \\implement Setter#(Cell) (
+        \\    .set = (.self: &Cell) -> () { self&.value& = 42 }
+        \\)
+        \\main := () -> () {
+        \\    x :: Int32 = 1
+        \\    cell ::= Cell($&x, $&x)
+        \\    Setter#(Cell).set(&cell)
+        \\}
+    ;
+    inline for (.{ "writes(self.value)", "reads(self.value)", "writes(self.other)" }, 0..) |bound, i| {
+        _ = try environment.check(.{
+            .name = std.fmt.comptimePrint("store_bound_{d}", .{i}),
+            .files = &.{.{ .path = "main.rg", .code = prefix ++ "\n" ++ bound ++ "\n" ++ suffix }},
+            .diagnostic = if (i == 0) null else .{ .marker = "implement Setter#(Cell)", .message = "cannot prove its declared access bounds" },
+        });
+    }
+}
+
+test "compositional contract separates the mapped access from the retained release observation" {
+    const allocator = std.testing.allocator;
+    var environment = try Environment.init(allocator, std.testing.io);
+    defer environment.deinit();
+
+    const prefix =
+        \\Source := (.spare: $&Memory, .memory: $&Memory)
+        \\Reserve#(.T: Type): Contract = (
+    ;
+    const method =
+        \\    .reserve: (.self: $&T, .gate: &Int32) -> (.result: Errable#(Allocation, (..out_of_memory))) where {
+        \\        reads(gate)
+    ;
+    const implementation =
+        \\        on result ..error {}
+        \\    }
+        \\)
+        \\implement Reserve#(Source) (
+    ;
+    const body =
+        \\    .reserve = (.self: $&Source, .gate: &Int32) -> (.result: Errable#(Allocation, (..out_of_memory))) {
+        \\        if gate& == 0 { result = ..error(.reason = ..out_of_memory) return }
+        \\        result = map_pages(self&.memory, .size = 1, .alignment = 1)
+        \\    }
+        \\)
+        \\main := () -> () {
+        \\    ffi ::= ForeignFunctionInterface()
+        \\    m ::= Memory(.ffi = $&ffi)
+        \\    source ::= Source($&m, $&m)
+        \\    gate :: Int32 = 1
+        \\    a ::= Reserve#(Source).reserve(.self = $&source, .gate = &gate)
+        \\    match a {
+        \\        ..error _ { abort }
+        \\        ..ok ~owner {
+    ;
+    const end =
+        \\            deinit(.self = $&owner)
+        \\        }
+        \\    }
+        \\}
+    ;
+    const Check = enum { valid, sibling, dependency, expired };
+    inline for (.{ false, true }) |mapped| {
+        inline for (comptime std.meta.tags(Check)) |check| {
+            const field = if (check == .sibling) "spare" else "memory";
+            const role = if (mapped) ".backing: Region#(T)" else "";
+            const access = if (mapped) "reads(self.backing)" else "reads(self) reads(self." ++ field ++ ")";
+            const mapping = if (mapped) ".backing = region(self." ++ field ++ ")" else "";
+            const dependency = if (check == .dependency) "gate" else "self";
+            const success = "on result ..ok { owns(result) depends_on(result, " ++ dependency ++ ") }";
+            const move = if (check == .expired)
+                \\            moved :: ForeignFunctionInterface
+                \\            relocate(.source = $&ffi, .destination = $&moved)
+            else
+                \\            moved :: Int32
+                \\            relocate(.source = $&gate, .destination = $&moved)
+            ;
+            const code = prefix ++ "\n" ++ role ++ "\n" ++ method ++ "\n" ++ access ++ "\n" ++ success ++ "\n" ++
+                implementation ++ "\n" ++ mapping ++ "\n" ++ body ++ "\n" ++ move ++ "\n" ++ end;
+            // The caller aliases both fields. The implementation must still
+            // prove the declared target for all providers of this shape.
+            _ = try environment.check(.{
+                .name = (if (mapped) "mapped_" else "direct_") ++ @tagName(check),
+                .files = &.{.{ .path = "main.rg", .code = code }},
+                .diagnostic = switch (check) {
+                    .valid => null,
+                    .sibling => .{ .marker = "implement Reserve#(Source)", .message = "cannot prove its declared access bounds" },
+                    .dependency => .{ .marker = "implement Reserve#(Source)", .message = "returns an undeclared output dependency" },
+                    .expired => .{ .origin = .bundled_core, .marker = "_release_c_storage(.address = data.address", .message = "reference observes an expired storage generation" },
+                },
+            });
+        }
+    }
+}
+
 test "compositional contract proves consumption on the selected body including alias reflections" {
     const allocator = std.testing.allocator;
     var environment = try Environment.init(allocator, std.testing.io);

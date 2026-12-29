@@ -6526,32 +6526,36 @@ pub const FunctionEffects = struct {
         const AccessBound = MethodContract.AccessBound;
 
         const Domain = @import("../primitives/schema.zig").StorageDomainMapping;
-        const Access = enum { none, read, write };
 
-        // A root bound stops at a stored pointer. A mapped field instead
-        // selects that pointer's referent and reads the containing record.
-        fn mappedAccess(graph: *const Graph.GlobalSemanticGraph, ty: Graph.GlobalTypeId, path: Domain.Path, port: Port, write: bool) !Access {
-            if (path.nested_domain != null) return error.UnsupportedVirtual;
-            const receiver = value_shape.describe(graph, ty);
-            if (receiver != .reference) return error.UnsupportedVirtual;
-            const access: Access = if (write) .write else .read;
-            if (path.fields.len == 0) {
-                if (write and receiver.reference.mutability != .read_write) return error.ContractAccessNotProven;
-                return if (port.projections.len == 0) access else .none;
+        // An input reference names its referent at the empty path. A
+        // reference field names its referent at the field path. Resolve
+        // both declaration spellings once, independently of which ports
+        // survived reduction. Intermediate loads need their own evidence.
+        fn accessTarget(self: *Publisher, ty: Graph.GlobalTypeId, bound: AccessBound, path: Domain.Path, steps: *std.ArrayList(Projection)) ![]const Projection {
+            steps.clearRetainingCapacity();
+            if (path.nested_domain != null or bound.fields.len != 0) return error.UnsupportedVirtual;
+            const direct = bound.projections;
+            if (direct.len != 0 and (bound.domain_index != null or direct.len < 2 or direct[direct.len - 1] != .dereference))
+                return error.UnsupportedVirtual;
+            const count = if (direct.len == 0) path.fields.len else direct.len - 1;
+            var target = ty;
+            if (count != 0 and value_shape.describe(self.graph, ty) == .reference) {
+                try steps.append(self.allocator, .dereference);
+                target = value_shape.projectedType(self.graph, ty, .dereference) orelse return error.UnsupportedVirtual;
             }
-            var part = receiver.reference.child;
-            for (path.fields) |field| {
-                part = value_shape.projectedType(graph, part, .{ .field = field }) orelse return error.UnsupportedVirtual;
+            for (0..count) |i| {
+                const field = if (direct.len == 0) path.fields[i] else switch (direct[i]) {
+                    .field => |index| index,
+                    .dereference => return error.UnsupportedVirtual,
+                };
+                const step = Projection{ .field = field };
+                target = value_shape.projectedType(self.graph, target, step) orelse return error.UnsupportedVirtual;
+                try steps.append(self.allocator, step);
             }
-            const leaf = value_shape.describe(graph, part);
+            const leaf = value_shape.describe(self.graph, target);
             if (leaf != .reference) return error.UnsupportedVirtual;
-            if (write and leaf.reference.mutability != .read_write) return error.ContractAccessNotProven;
-            if (port.projections.len == 0) return .read;
-            if (port.projections.len != path.fields.len + 1 or port.projections[0] != .dereference) return .none;
-            for (path.fields, port.projections[1..]) |field, step| {
-                if (step != .field or step.field != field) return .none;
-            }
-            return access;
+            if (bound.write and leaf.reference.mutability != .read_write) return error.ContractAccessNotProven;
+            return steps.items;
         }
 
         // A sealed owner exposes one reserved source for the synchronous
@@ -6572,13 +6576,13 @@ pub const FunctionEffects = struct {
             return true;
         }
 
-        fn verifyAccess(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, erased: bool) !void {
+        fn verifyAccess(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, erased: bool) !std.DynamicBitSetUnmanaged {
             const graph = self.graph;
             const bindings = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             var readable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
             defer readable.deinit(self.allocator);
             var writable = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
-            defer writable.deinit(self.allocator);
+            errdefer writable.deinit(self.allocator);
             var transferred = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, publication.inputs.len);
             defer transferred.deinit(self.allocator);
             for (publication.inputs, 0..) |port, ordinal| {
@@ -6596,33 +6600,41 @@ pub const FunctionEffects = struct {
                     // stored in that receiver. Its role must be explicit.
                     return error.UnsupportedVirtualRequirements;
                 }
-                if (contract.bounded_access) {
-                    for (contract.access_bounds) |bound| {
-                        if (bound.input_index >= bindings.len) return error.InvalidInterface;
-                        if (bindings[bound.input_index] != port.binding) continue;
-                        if (reservedSource(graph, ty, bound)) {
-                            if (port.property.kind == .execution_receipt) readable.set(ordinal);
-                            continue;
-                        }
-                        if (bound.projections.len != 0 or bound.fields.len != 0) return error.UnsupportedVirtual;
-                        for (try accessPaths(domains, bound)) |path| switch (try mappedAccess(graph, ty, path, port, bound.write)) {
-                            .none => {},
-                            .read => readable.set(ordinal),
-                            .write => {
-                                readable.set(ordinal);
-                                writable.set(ordinal);
-                            },
-                        };
-                    }
-                } else if (shape == .reference) {
+                if (!contract.bounded_access and shape == .reference) {
                     readable.set(ordinal);
                     if (shape.reference.mutability == .read_write) writable.set(ordinal);
+                }
+            }
+            var steps: std.ArrayList(Projection) = .empty;
+            defer steps.deinit(self.allocator);
+            for (contract.access_bounds) |bound| {
+                if (bound.input_index >= bindings.len) return error.InvalidInterface;
+                const binding = bindings[bound.input_index];
+                const ty = graph.binding(binding).ty;
+                if (reservedSource(graph, ty, bound)) {
+                    for (publication.inputs, 0..) |port, ordinal| {
+                        if (port.binding == binding and port.property.kind == .execution_receipt) readable.set(ordinal);
+                    }
+                    continue;
+                }
+                for (try accessPaths(domains, bound)) |path| {
+                    const target = try self.accessTarget(ty, bound, path, &steps);
+                    for (publication.inputs, 0..) |port, ordinal| {
+                        if (port.binding != binding) continue;
+                        // Locating a mapped region reads the receiver. It
+                        // grants no right to follow a sibling reference.
+                        if (bound.domain_index != null and port.projections.len == 0) readable.set(ordinal);
+                        if (!layout_ports.sameProjectionPath(port.projections, target)) continue;
+                        readable.set(ordinal);
+                        if (bound.write) writable.set(ordinal);
+                    }
                 }
             }
             for (publication.effects.effects.items) |*effect| {
                 if (!effect.requiresOnlyAccess(.{ .readable = &readable, .writable = &writable, .linear = &transferred, .retains_checks = !erased }))
                     return if (contract.bounded_access) error.ContractAccessNotProven else error.UnsupportedVirtualRequirements;
             }
+            return writable;
         }
 
         fn disposesExecution(clauses: anytype, ordinal: u32) bool {
@@ -6689,15 +6701,20 @@ pub const FunctionEffects = struct {
                 const method = graph.virtual_registries.items[@intFromEnum(registry)];
                 const contract = method.safety_contract orelse return error.UnsupportedVirtual;
                 const publication = try self.inferFlow(implementation);
+                const actual = graph.function(implementation);
                 // Access through a named root is established at erasure. A
                 // projected capture needs a corresponding public role first.
                 for (contract.access_bounds) |bound| {
+                    if (bound.projections.len != 0) {
+                        if (bound.input_index >= actual.input.len) return error.InvalidInterface;
+                        const ty = graph.fields.items[actual.input.start + bound.input_index].ty;
+                        if (!reservedSource(graph, ty, bound)) return error.UnsupportedVirtual;
+                    }
                     if (bound.domain_index == null) continue;
                     for (try accessPaths(descriptor.domains, bound)) |path| {
                         if (path.nested_domain != null or path.fields.len != 0) return error.UnsupportedVirtual;
                     }
                 }
-                const actual = graph.function(implementation);
                 if (method.effect_inputs.len != 0 and contract.relocations.len != 0) {
                     try self.verifyMoves(publication, actual, contract, method.effect_inputs, method.receiver_input_index);
                     continue;
@@ -6829,8 +6846,12 @@ pub const FunctionEffects = struct {
             // Access bounds apply even to a method with no normal return.
             if (contract.bounded_access) {
                 if (contract.invalidates.len != 0 or contract.relocations.len != 0) return error.UnsupportedVirtual;
-                try self.verifyAccess(publication, signature, contract, domains, erased);
             } else if (contract.access_bounds.len != 0 or domains.len != 0) return error.UnsupportedVirtual;
+            var writes = if (contract.bounded_access)
+                try self.verifyAccess(publication, signature, contract, domains, erased)
+            else
+                std.DynamicBitSetUnmanaged{};
+            defer writes.deinit(self.allocator);
             const inputs = graph.binding_refs.items[signature.input_bindings.start..][0..signature.input_bindings.len];
             for (contract.consumed_inputs) |ordinal| {
                 if (ordinal >= inputs.len) return error.InvalidInterface;
@@ -6857,7 +6878,7 @@ pub const FunctionEffects = struct {
                     return error.ContractTransferNotProven;
             }
             if (erased and !contract.bounded_access)
-                try self.verifyAccess(publication, signature, contract, domains, true);
+                writes = try self.verifyAccess(publication, signature, contract, domains, true);
             for (contract.execution_transfers) |transfer| {
                 if (transfer.input_index >= inputs.len or transfer.output_index >= publication.results.len) return error.InvalidInterface;
                 try publication.proveExecutionTransfer(allocator, publication.results[transfer.output_index], inputs[transfer.input_index], null);
@@ -6897,6 +6918,14 @@ pub const FunctionEffects = struct {
                     // An alias reflection grants no permission of its own.
                     // Every actual writer must pass this same loop.
                     if (effect.reflectsInputWrites(coordinate, publication.inputs.len)) continue;
+                    // A plain store can establish occupancy without ending
+                    // any generation. Only a declared target in a retained
+                    // graph can publish this stronger postcondition. Check
+                    // the generation, snapshot and grant independently.
+                    if (kind == .occupancy and !erased and contract.bounded_access and writes.isSet(coordinate) and effect.exitIsBooleanConstant(coordinate, true)) {
+                        const target = value_shape.describe(graph, try layout_ports.declaredType(graph, port));
+                        if (target == .reference and value_shape.isPlainValue(graph, target.reference.child)) continue;
+                    }
                     if (kind == .occupancy and port.projections.len == 0 and effect.exitIsBooleanConstant(coordinate, true)) {
                         for (contract.invalidates) |ordinal| {
                             if (ordinal >= inputs.len) return error.InvalidInterface;

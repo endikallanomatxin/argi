@@ -24,6 +24,12 @@ boundary. An unchanged input can reflect a write through another input
 only when the graph proves the complete alias chain and the producer
 is itself checked.
 
+Ordinary cleanup binds an owner's open populations through the same
+call boundary as the rest of the operation. The selected lifecycle
+contract consumes the receiver. It exports neither a result nor a
+closed access bound over those hidden members. Keep rejecting erasure,
+result proofs and footprint proofs that cannot name the extra ports.
+
 Keep unsupported contracts distinct from failed proofs. In particular
 an operation following a stored pointer needs a bound on the external
 access. A previous successful static build that skipped conformance
@@ -151,7 +157,25 @@ observation. More permutations of its fields cannot express these cases.
 | Arena | Arena state and potentially a backing allocator | Arena receiver and a separate domain invalidated by reset |
 | General purpose | Allocator state and potentially a backing allocator | Allocator receiver and an anchor from the selected backing |
 
-**Recommended boundary.** Bind temporary accesses explicitly at
+**Checked at static selection.** A direct path to a reference field and
+a named region mapped to that field now select the same referent in
+the graph. Check the type and permission before matching the surviving
+ports. Named regions include the locating read of the receiver. A direct
+bound on a stored reference needs a separate bound for that read.
+An ordinary write to plain data can leave it occupied. That postcondition
+requires the declared write target and a retained graph. It changes no
+other proof of generation, observed identity, authority or custody.
+
+The real-core test `compositional contract separates the mapped access
+from the retained release observation` uses an external contract to
+call `map_pages`. A temporary gate can expire after reservation. The
+captured FFI grant must still be live at release. The provider cannot
+declare the sibling field even if the caller passes the same object
+twice. Changing the allowed result dependency to the gate fails too.
+This tests both spellings of the transient bound. It does not erase the
+provider or infer a new lifetime for the release operation.
+
+**Remaining boundary.** Bind temporary accesses explicitly at
 implementation checking with the existing named region vocabulary where
 possible. Carry the actual erased release operation and a separate
 lifetime witness through the [result role](#checking-a-result-role).
