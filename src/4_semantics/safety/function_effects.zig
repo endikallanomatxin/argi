@@ -6798,7 +6798,12 @@ pub const FunctionEffects = struct {
         fn verifyMethod(self: *Publisher, publication: *const FunctionEffects, signature: Graph.Function, contract: MethodContract, domains: []const Domain, proof: Proof) !void {
             const graph = self.graph;
             const erased = proof == .erased;
-            if (publication.open_domains.len != 0) return error.UnsupportedVirtual;
+            // A lifecycle call binds the complete population to its owner
+            // before retirement. No result or footprint is summarized in
+            // ordinary coordinates across that extra boundary.
+            if (publication.open_domains.len != 0 and
+                (proof != .cleanup or contract.bounded_access or publication.results.len != 0))
+                return error.UnsupportedVirtual;
             const rule = ResultRule.resolve(graph, contract, signature.output);
             if (contract.isolated or contract.general_conditions) return error.UnsupportedVirtual;
             inline for (@typeInfo(@TypeOf(contract)).@"struct".fields) |field| {
