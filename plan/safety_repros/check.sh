@@ -143,6 +143,12 @@ probe "$t/polymorphism/404X_virtual_model_missing_origin" 'handle ::= Virtual' '
 lookup="$t/_support/virtual_roles/lookup.rg"
 probe "$t/polymorphism/405X_virtual_model_stale_capture" 'if self&.gate& > 0 { result = ..some self&.item' 'reference observes an expired storage generation' "$lookup"
 probe "$t/polymorphism/406X_virtual_model_suspended_capture" 'if self&.gate& > 0 { result = ..some self&.item' "$pending_read" "$lookup"
+probe "$t/polymorphism/407_virtual_sibling_captures"
+probe "$t/polymorphism/408X_virtual_sibling_expired" '..some ref { value = ref& }' 'reference observes an expired storage generation' "$lookup"
+probe "$t/polymorphism/409_virtual_capture_cleanup"
+probe "$t/polymorphism/410X_virtual_capture_pending_cleanup" 'if self&.gate& > 0 { result = ..some self&.item' "$pending_read" "$lookup"
+probe "$t/c_interop/405_page_release_capture"
+probe "$t/c_interop/406X_page_release_stale" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
 probe "$t/concurrency/509_virtual_executor_contract"
 probe "$t/concurrency/510X_virtual_executor_pending" 'value = 2' "$pending_write"
 probe "$t/concurrency/511_virtual_executor_capture_frame"

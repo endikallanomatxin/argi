@@ -869,9 +869,10 @@ For borrowed task inputs preserve the declared loan modes even if the
 worker body does less. For moved inputs establish portability, availability
 of every operation that may execute there and protection against outstanding
 aliases. A worker can destroy an input or change its captured deallocator.
-Completion cannot restore its old value. An unknown
+Completion cannot restore its old value. The current
 [deallocator bound](../core/memory/heap_allocation/Deallocator.rg)
-cannot certify remote cleanup. A worker's own failure cleanup and the
+checks receiver access and foreign authorization but does not certify
+remote cleanup. A worker's own failure cleanup and the
 sender's disposal of an unclaimed result are different calls.
 
 `$$&place` changes access immediately, including when its result is dead.
@@ -1022,7 +1023,7 @@ a helper does not remove a rule.
 | Current mechanism | Replace when |
 | --- | --- |
 | [Operand and origin recovery](../src/4_semantics/safety/function_effects.zig), including sentinel matching in `acquisitionGuard` and initializer inspection in `workerTarget` | The authenticated producer returns a guarded value carrying its outcome or callable identity. A copied, reassigned or forwarded value needs no syntax lookup |
-| [Positional capture roles](virtual_execution_safety.md#remaining-abstraction-boundary) in model refinement | Whole-frame absence is checked. Replace positional alignment when a public mapping can authorize independently captured roles once at construction. Dispatch must keep using only the public relation and evaluated handle |
+| [Positional capture roles](virtual_execution_safety.md#separating-uses-from-retained-roles) in model refinement | Whole-frame absence is checked. Replace positional alignment when a public mapping can authorize independently captured roles once at construction. Dispatch must keep using only the public relation and evaluated handle |
 | Consumption by searching for copies of a selection | Copies use the same obligation identity. Reselection still needs a domain premise |
 | Path-counting to reconstruct transfer coverage, pairing alternatives and looking for repeated effects | Each primitive conserves its routes, composition and projection preserve them under aliases, and cyclic claims pass the independent inclusion check |
 | Private runtime knowledge of library layouts | The backend receives the checked destination, physical geometry and conditional cleanup action. Preserve [flags and companions](sparse_effect_graph.md#execution-metadata-inventory) wherever their runtime consumers still need them |

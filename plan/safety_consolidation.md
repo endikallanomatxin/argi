@@ -55,6 +55,44 @@ metadata and code generation stay unchanged.
   accesses before attempting 396–398X. Avoid recovering an origin by
   searching implementations or trying permutations of fields.
 
+### Structural receiver paths at `19c4a973e`
+
+The [receiver path](virtual_execution_safety.md#where-a-receiver-role-lives)
+belongs to a particular handle, including in an aggregate or a destructor.
+Earlier a single role on the argument could neither distinguish two
+handles nor describe the release handle inside an owner. The path indexes
+the demanded layout. It does not choose a provider. The graph still
+decides which observations and grants reach each operation.
+
+* The working set of distinct requested roles scales with the paths and
+  their declared leaves. Discovery still scans callee ports for eligible
+  arguments and constructs temporary paths in the edge arena. No subset
+  search or alternative per implementation has been introduced. This
+  does not bound the number of observable alternatives in a model.
+* The focused Debug run passed 27 program fixtures without reported
+  leaks. The internal selection below passed 207 of 213 with the same
+  six failures as before. In particular `typed_virtual_input` still checks
+  a copied allocator inside a loop and its stale-capture counterpart.
+  Checking plain receivers must use the same type projection as binding,
+  even for a leaf reached through an enclosing declared role.
+* The serial [matrix](safety_repros/README.md) with `--run-positives`
+  executed 40 cases and rejected 57 at the intended use. The six new
+  cases account for all three additional executions and three additional
+  rejections. All 121 earlier cases retained their classification. There
+  were no unexpected outcomes. The full suite was not run.
+* 18 positives and 12 negatives still stop early. All 24 previously
+  blocked in `Memory.map_pages` now reach the construction of
+  `Virtual#(Allocator)` for `PageAllocator` in the generated System entry.
+  These programs do not demonstrate end-to-end System support. The
+  [standalone page case](../tests/feature_tests/c_interop/405_page_release_capture/main.rg)
+  did execute. Its fresh LLVM module declares the model but never defines
+  or calls it. The vtable points to the concrete Memory implementation
+  which calls the native release wrapper. The linked binary contains no
+  model symbol.
+* The next design question is [which capabilities escape](virtual_execution_safety.md#separating-uses-from-retained-roles).
+  Recovering an arbitrary concrete allocator at dispatch would conceal
+  this distinction. Preserve it in the contract before expanding coverage.
+
 ### Evidence at `53f97b510`
 
 * The focused Debug run passed all 21 program fixtures with no leaks.

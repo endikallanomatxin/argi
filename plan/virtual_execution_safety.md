@@ -80,15 +80,75 @@ exercise wrong provenance, expired observations and suspended grants.
 uses a common caller for acceptance and refusal. Rejection still consumes
 the offer and returns authority. Acceptance still requires completion.
 
-### Remaining abstraction boundary
+### Where a receiver role lives
 
-The heap example in 396 uses both a source and a release capability.
-Its extra source access cannot be justified by projecting a release
-role. Establish a public correspondence for independent captures and
-their access bounds before allowing partial omission or reordering.
-Preserve aliases, traversal evidence and observed generations. Keep
-397X and 398X for expired storage and release. Open populations, projected
-named domains and general execution protocols still need separate proofs.
+The boundary key is a formal place, including the path to the handle and
+the step into its receiver. Record the declared role only where a method
+uses it. Compose a callee's path with the argument place. Taking an address
+cancels one dereference. The resulting path requests a layout, never a
+particular origin or a separation proof. The reaching graph values bind
+the observations. Two fields can name the same receiver, or share only
+one capture, or have different frame presence. Each complete path gets
+its own demand. Conflicting models at one path still fail closed.
+
+Use the same type projection at conformance, ordinary call binding and
+cleanup. The capture-free proof can use a typed leaf inside an outer
+role. An unresolved origin is insufficient. Conformance requires stable
+captured observations, so a wrapper must not publish a snapshot
+simplified under a dispatch guard as a write to the receiver. A move or
+destruction owns the carrier up to its stored observations. Further
+dereferences belong to the invoked operation. The destructor can still
+have ordinary effects through them.
+
+The [pair](../tests/feature_tests/_support/virtual_roles/pair.rg) and
+[guard](../tests/feature_tests/_support/virtual_roles/guard.rg) check
+these rules through calls and cleanup. Page release uses the same path
+through an allocation's saved handle. A direct FFI receiver omits the
+frame. A `Memory` receiver must provide it. A logical authorization
+requirement may be covered by an actual write check on the same entry
+grant. The converse fails for a lifetime-only loan.
+
+### Separating uses from retained roles
+
+The current [reservation model](../core/memory/heap_allocation/Allocator.rg)
+fixes both the release receiver and the lifetime anchor to an FFI
+observation. More permutations of its fields cannot express these cases.
+
+| Provider | Required during reservation | Retained on success |
+| --- | --- | --- |
+| C heap | Foreign authorization | Direct FFI release receiver and FFI anchor |
+| [Two-source heap](../tests/feature_tests/_support/heap_sources/sources.rg) | Delegated source access and foreign authorization | FFI release and anchor. The source may cease to exist. |
+| Page mapping | Access to `Memory` including the page size and foreign authorization | `Memory` for both release and lifetime. Release uses its captured authorization. |
+| Arena | Arena state and potentially a backing allocator | Arena receiver and a separate domain invalidated by reset |
+| General purpose | Allocator state and potentially a backing allocator | Allocator receiver and an anchor from the selected backing |
+
+**Recommended boundary.** Bind temporary accesses explicitly at
+implementation checking with the existing named region vocabulary where
+possible. Carry the actual erased release operation and a separate
+lifetime witness through the [result role](#checking-a-result-role).
+Check both under the same success guard as storage and custody. Their
+identities can coincide but neither implies the other. The public model
+should constrain their behavior while hiding the private type. A method
+needing a delegated source must prove its receiver and traversal, even
+on refusal. An access bound grants no right to export a source, and
+`depends_on` alone cannot manufacture a release operation.
+
+This is a proposed generalization. The current proof accepts a matching
+structural frame or its complete absence. It cannot yet bind a subset
+of independently named roles or an arbitrary result witness. Avoid a
+search over subsets, field types or providers. Keeping a concrete model
+per layout would instead split a common library interface. Extending
+`writes(self)` transitively would hide undeclared access and still give
+no provenance for a result.
+
+**Decision gate.** First express the same transient access bound and
+retained role in an external implementation. Require 396–398X to reach
+the actual use, release after source expiry to succeed, an unavailable
+source to fail even on refusal and a changed traversal to require fresh
+evidence. Contrast page release with an independent arena anchor. Only
+add syntax if existing region and result mappings cannot express that
+correspondence. Keep a single result relation across providers. No grant
+for isolation, synchronization or population exhaustion follows from it.
 
 ## Distinct properties
 
@@ -259,8 +319,9 @@ Consider [String](../core/strings/string.rg). One constructor takes
 [C allocator](../core/memory/heap_allocation/CAllocator.rg) can capture
 the FFI capability directly or capture the shared provider for release.
 The [erased release interface](../core/memory/heap_allocation/Deallocator.rg)
-currently declares `where {}`. Even an isolated native free with a closed
-access bound does not establish those properties for that erased method.
+declares receiver writes and a foreign authorization model. Even an
+isolated native free with a closed access bound does not establish
+isolation for that erased method.
 Special constructors for each transferable allocator would multiply
 across every collection and wrapper.
 
