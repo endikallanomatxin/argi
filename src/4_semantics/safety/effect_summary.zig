@@ -27,6 +27,10 @@ pub const EffectSummary = struct {
         // One linear occurrence plus the rest of the domain. The two
         // edges are directed, but successive extensions commute.
         member: [2]Id,
+        // A column is ordered, even though the population is not. All
+        // projections of a draw use the same row of the same permutation.
+        column: [2]Id,
+        draw: Draw,
         constant: bool,
         /// An execution requirement is a predicate, never a storage grant.
         ambient: elementary.EntryRequirement,
@@ -77,6 +81,7 @@ pub const EffectSummary = struct {
                 .fresh, .fresh_custody => |*name| name,
                 .fresh_receipt => |*receipt| &receipt.name,
                 .dependent => |*selection| &selection.name,
+                .draw => |*selection| &selection.name,
                 else => null,
             };
         }
@@ -87,7 +92,8 @@ pub const EffectSummary = struct {
                 .dependent => |selection| .{ selection.parts[0], selection.parts[1] },
                 .suspended => |selection| .{ selection.parts[0], selection.parts[1] },
                 .borrowed => |loan| .{ loan.parts[0], loan.parts[1] },
-                .member, .restricted, .projected => |pair| .{ pair[0], pair[1] },
+                .draw => |d| .{ d.column, null },
+                .member, .column, .restricted, .projected => |pair| .{ pair[0], pair[1] },
                 .product => |pair| .{ pair.parts[0], pair.parts[1] },
                 .choice => |pair| .{ pair.parts[0], pair.parts[1] },
                 .select => |select| .{ select.value, select.fallback },
@@ -108,7 +114,8 @@ pub const EffectSummary = struct {
                 .dependent => |*selection| &selection.parts[operand],
                 .suspended => |*selection| &selection.parts[operand],
                 .borrowed => |*loan| &loan.parts[operand],
-                .member, .restricted, .projected => |*pair| &pair[operand],
+                .draw => |*d| &d.column,
+                .member, .column, .restricted, .projected => |*pair| &pair[operand],
                 .product => |*pair| &pair.parts[operand],
                 .choice => |*pair| &pair.parts[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
@@ -268,6 +275,8 @@ pub const EffectSummary = struct {
         entry_checks: usize = 0,
         write_order: std.EnumArray(Property.Kind, WriteOrder) = .initFill(.{}),
         next_fresh: u32 = 0,
+        demand: ?*?Draw = null,
+
         scratch_index: ?Coordinates = null,
         returns_grants: bool = false,
         diagnostic_binding: ?DiagnosticBinding = null,
@@ -283,6 +292,12 @@ pub const EffectSummary = struct {
 
         uses: std.ArrayList(Uses) = .empty,
         unreferenced: Id = .no,
+
+        fn distinguish(self: *const Builder, draw: Draw) error{ ResolveDraw, InvalidInterface } {
+            const request = self.demand orelse return error.InvalidInterface;
+            request.* = draw;
+            return error.ResolveDraw;
+        }
 
         // Each edge is addressed by its consumer and operand position.
         // The producer lives in the node; these links index its consumers.
@@ -617,7 +632,7 @@ pub const EffectSummary = struct {
                 self.identity_equality.representative(@intFromEnum(right))) return .yes;
             const left_node = self.effect.nodes.items[@intFromEnum(left)];
             const right_node = self.effect.nodes.items[@intFromEnum(right)];
-            if (left_node == .select or right_node == .select) return null;
+            if (left_node == .select or right_node == .select or left_node == .draw or right_node == .draw) return null;
             if (left_node == .fresh or right_node == .fresh or left_node == .fresh_receipt or right_node == .fresh_receipt) return .no;
             if ((left_node == .fresh_custody and right_node == .vacant_custody) or
                 (right_node == .fresh_custody and left_node == .vacant_custody)) return .no;
@@ -643,6 +658,7 @@ pub const EffectSummary = struct {
             // element generations. Never reduce such a comparison to true.
             if (self.unresolved(left) or self.unresolved(right)) return error.UnsupportedInheritedAccess;
             if (self.compareIdentityLeaves(left, right)) |result| return result;
+            if (self.drawOperand(left, right)) |draw| return self.distinguish(draw);
             if (self.effect.nodes.items[@intFromEnum(left)] != .select and self.effect.nodes.items[@intFromEnum(right)] != .select)
                 return null;
             const Pair = struct { left: Id, right: Id };
@@ -718,8 +734,19 @@ pub const EffectSummary = struct {
             if (check.other) |id| if (nodes[@intFromEnum(id)] == .choice) return error.InvalidInterface;
         }
 
+        fn drawOperand(self: *const Builder, first: Id, second: ?Id) ?Draw {
+            if (self.effect.has_draws) {
+                for ([_]?Id{ first, second }) |maybe| {
+                    const node = self.effect.nodes.items[@intFromEnum(maybe orelse continue)];
+                    if (node == .draw) return node.draw;
+                }
+            }
+            return null;
+        }
+
         // Earlier checks constrain only paths that reach this check.
         fn recordCheck(self: *Builder, allocator: std.mem.Allocator, incoming: Check) !bool {
+            if (self.drawOperand(incoming.operand, incoming.other)) |draw| return draw.prove(self, incoming);
             if (self.effect.has_choices) try self.rejectChoiceOperand(incoming);
             if (incoming.use == .invalidate) {
                 try self.invalidate(allocator, incoming.operand);
@@ -828,9 +855,10 @@ pub const EffectSummary = struct {
         fn recordAtomicCheck(self: *Builder, allocator: std.mem.Allocator, original: Check) !bool {
             var check = original;
             check.operand = self.followKnownDecision(check.operand);
+            if (check.other) |id| check.other = self.followKnownDecision(id);
+            if (self.drawOperand(check.operand, check.other)) |draw| return draw.prove(self, check);
             if (self.unresolved(check.operand)) return error.UnsupportedInheritedAccess;
-            if (check.other) |raw_other| {
-                const other = self.followKnownDecision(raw_other);
+            if (check.other) |other| {
                 // A destructor consumes the token at this point, even when
                 // an earlier check already proved availability. Keep that
                 // use rooted until substitution resolves its provenance.
@@ -1203,6 +1231,7 @@ pub const EffectSummary = struct {
             if (index >= std.math.maxInt(u32) / 2) return error.GraphTooLarge;
             try self.effect.nodes.append(allocator, node);
             if (node == .choice) self.effect.has_choices = true;
+            if (node == .draw) self.effect.has_draws = true;
             const previous_len = self.uses.items.len;
             try self.uses.resize(allocator, self.effect.nodes.items.len);
             @memset(self.uses.items[previous_len..], .{});
@@ -1406,7 +1435,8 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice => return error.InvalidProperty,
+                    .draw => |draw| return self.distinguish(draw),
+                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice, .column => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1456,6 +1486,10 @@ pub const EffectSummary = struct {
                 const lhs = self.effect.nodes.items[@intFromEnum(left_target)];
                 const rhs = self.effect.nodes.items[@intFromEnum(right_target)];
                 const value = value: {
+                    if (lhs == .draw or rhs == .draw) {
+                        const draw = if (lhs == .draw) lhs.draw else rhs.draw;
+                        break :value if (try draw.relation(self, .{ left_target, right_target }, arms.relation)) arms.value else arms.fallback;
+                    }
                     if (left_target == right_target) break :value arms.value;
                     if (lhs == .select or rhs == .select) {
                         var decision = if (lhs == .select) lhs.select else rhs.select;
@@ -1681,7 +1715,8 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice => return error.InvalidProperty,
+                                    .draw => |draw| return self.distinguish(draw),
+                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice, .column => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -1867,7 +1902,38 @@ pub const EffectSummary = struct {
                 checks[0] = .{ .operand = .no, .expected = true, .origin = origin };
                 self.effect.checks.shrinkAndFree(allocator, 1);
             }
+            if (self.effect.has_draws) {
+                for (self.effect.outputs.items, 0..) |*root, i| {
+                    if (self.effect.ports[i].kind == .remainder)
+                        root.* = try Draw.rejoin(self, allocator, root.*);
+                }
+            }
             try self.collect(allocator);
+            if (self.effect.has_draws) {
+                self.effect.has_draws = false;
+                const nodes = self.effect.nodes.items;
+                for (nodes) |term| {
+                    if (term == .draw) self.effect.has_draws = true;
+                    for (term.operands()) |part| if (part) |id| {
+                        const child = nodes[@intFromEnum(id)];
+                        if (child == .draw) return self.distinguish(child.draw);
+                    };
+                }
+                // Only transported values and their remainder can cross
+                // a private cut. Grants, versions of physical storage and
+                // ordered obligations must resolve their target first.
+                for (self.effect.checks.items) |check| {
+                    if (self.drawOperand(check.operand, check.other)) |draw| return self.distinguish(draw);
+                }
+                for (self.effect.outputs.items, 0..) |id, i| {
+                    const draw = self.drawOperand(id, null) orelse continue;
+                    switch (self.effect.ports[i].kind) {
+                        .remainder => if (!draw.tail) return error.InvalidInterface,
+                        .custody, .value_occupied, .value_custody, .reference_origin, .generation_snapshot, .backing_valid, .local_control => if (draw.tail) return error.InvalidInterface,
+                        else => return self.distinguish(draw),
+                    }
+                }
+            }
             if (self.effect.has_choices) {
                 // A missed demand is an internal error. Private sums may
                 // only be forwarded or dropped, never inspected as data.
@@ -2148,6 +2214,7 @@ pub const EffectSummary = struct {
     checks_only: bool = false,
     boolean_interface: bool = true,
     has_choices: bool = false,
+    has_draws: bool = false,
 
     fn initWithInterface(allocator: std.mem.Allocator, ports: []const Property, prefix: ?*const EffectSummary) !EffectSummary {
         if (prefix) |prior| {
@@ -2354,6 +2421,288 @@ pub const EffectSummary = struct {
         return builder.seal(allocator);
     }
 
+    // One finite permutation per closed population. A draw at rank r
+    // projects one column, or denotes the suffix starting at r. A column
+    // with identical entries needs no selector. Distinct ranks exclude
+    // the same occurrence, not the same captured storage.
+    const Draw = struct {
+        name: u32,
+        rank: u32,
+        column: Id,
+        tail: bool = false,
+
+        fn list(builder: *Builder, allocator: std.mem.Allocator, items: []const Id, comptime kind: enum { member, column }) !Id {
+            var tail = Id.no;
+            var i = items.len;
+            while (i > 0) {
+                i -= 1;
+                tail = try builder.intern(allocator, @unionInit(Node, @tagName(kind), [2]Id{ items[i], tail }));
+            }
+            return tail;
+        }
+
+        fn project(self: Draw, builder: *Builder, allocator: std.mem.Allocator, values: []const Id) !Id {
+            if (values.len <= self.rank) return error.InvalidInterface;
+            if (std.mem.allEqual(Id, values, values[0])) return values[0];
+            return builder.intern(allocator, .{ .draw = .{
+                .name = self.name,
+                .rank = self.rank,
+                .column = try list(builder, allocator, values, .column),
+            } });
+        }
+
+        // Reunite an unchanged tuple and its complement. Compare complete
+        // products, including custody and observations. The
+        // original population is independent of the selected occurrence,
+        // even if another root still observes that selection. Never reuse
+        // its permutation for a subsequent opening of the full population.
+        fn rejoin(builder: *Builder, allocator: std.mem.Allocator, root: Id) !Id {
+            const nodes = builder.effect.nodes.items;
+            const head = nodes[@intFromEnum(root)];
+            if (head != .member) return root;
+            const tail = nodes[@intFromEnum(head.member[1])];
+            if (tail != .draw or !tail.draw.tail or tail.draw.rank != 1) return root;
+
+            var width: usize = 0;
+            var product = nodes[@intFromEnum(tail.draw.column)].column[0];
+            while (product != .no) : (width += 1) product = nodes[@intFromEnum(product)].product.parts[1];
+
+            // Reproject with the original name. Interning compares every
+            // field under that binder, without an inverse matching rule.
+            var original = tail.draw;
+            original.rank = 0;
+            const source = try builder.intern(allocator, .{ .draw = original });
+            if ((try split(builder, allocator, source, width)).selected != head.member[0]) return root;
+            var result = Id.no;
+            var column = original.column;
+            while (column != .no) {
+                const entry = builder.effect.nodes.items[@intFromEnum(column)].column;
+                result = try builder.intern(allocator, .{ .member = .{ entry[0], result } });
+                column = entry[1];
+            }
+            return result;
+        }
+
+        // Fix just one slot of the permutation. Every other projection
+        // loses the same row, including the unselected suffix. No future
+        // assignment of those slots is made here.
+        fn bind(self: Draw, allocator: std.mem.Allocator, graph: *const EffectSummary, index: usize) !EffectSummary {
+            var builder = try Builder.open(allocator, graph);
+            defer builder.deinit(allocator);
+            var remaining: std.ArrayList(Id) = .empty;
+            defer remaining.deinit(allocator);
+            var found = false;
+            for (builder.effect.outputs.items) |*output| {
+                const node = builder.effect.nodes.items[@intFromEnum(output.*)];
+                if (node != .draw or node.draw.name != self.name) continue;
+                found = true;
+                var d = node.draw;
+                remaining.clearRetainingCapacity();
+                var col = d.column;
+                var chosen: ?Id = null;
+                while (col != .no) {
+                    const cell = builder.effect.nodes.items[@intFromEnum(col)].column;
+                    if (remaining.items.len == index and chosen == null)
+                        chosen = cell[0]
+                    else
+                        try remaining.append(allocator, cell[0]);
+                    col = cell[1];
+                }
+                if (chosen == null) return error.InvalidInterface;
+                if (!d.tail and d.rank == self.rank) {
+                    output.* = chosen.?;
+                    continue;
+                }
+                if (d.rank > self.rank) d.rank -= 1 else if (d.tail) return error.InvalidInterface;
+                if (d.tail and d.rank == 0) {
+                    output.* = try list(&builder, allocator, remaining.items, .member);
+                } else if (d.tail) {
+                    d.column = try list(&builder, allocator, remaining.items, .column);
+                    output.* = try builder.intern(allocator, .{ .draw = d });
+                } else output.* = try d.project(&builder, allocator, remaining.items);
+            }
+            if (!found) return error.InvalidInterface;
+            return builder.freeze(allocator);
+        }
+
+        // Keep a cursor over the original column, not one copied DAG
+        // per candidate. A failed query is replayed at its own cut.
+        const Refinements = struct {
+            first: ?EffectSummary,
+            pending: std.ArrayList(Cursor) = .empty,
+
+            const Cursor = struct { source: EffectSummary, draw: Draw, column: Id, index: usize = 0 };
+
+            fn deinit(self: *Refinements, allocator: std.mem.Allocator) void {
+                if (self.first) |*initial| initial.deinit(allocator);
+                for (self.pending.items) |*frame| frame.source.deinit(allocator);
+                self.pending.deinit(allocator);
+            }
+
+            fn demand(self: *Refinements, allocator: std.mem.Allocator, source: *const EffectSummary, request: Draw) !void {
+                // Node ids can change while reducing a query. Only the name
+                // and rank are relative to the incoming version.
+                for (source.outputs.items) |id| {
+                    const node = source.nodes.items[@intFromEnum(id)];
+                    if (node != .draw or node.draw.name != request.name) continue;
+                    var draw = request;
+                    if (draw.tail) draw.rank = 0;
+                    try self.pending.ensureUnusedCapacity(allocator, 1);
+                    self.pending.appendAssumeCapacity(.{ .source = source.share(), .draw = draw, .column = node.draw.column });
+                    return;
+                }
+                return error.InvalidInterface;
+            }
+
+            fn next(self: *Refinements, allocator: std.mem.Allocator) !?EffectSummary {
+                if (self.first) |state| {
+                    self.first = null;
+                    return state;
+                }
+                while (self.pending.items.len != 0) {
+                    const cursor = &self.pending.items[self.pending.items.len - 1];
+                    if (cursor.column == .no) {
+                        cursor.source.deinit(allocator);
+                        _ = self.pending.pop();
+                        continue;
+                    }
+                    cursor.column = cursor.source.nodes.items[@intFromEnum(cursor.column)].column[1];
+                    defer cursor.index += 1;
+                    return try cursor.draw.bind(allocator, &cursor.source, cursor.index);
+                }
+                return null;
+            }
+        };
+
+        // A scalar broadcasts. Columns must use the same permutation
+        // and rank. Otherwise first bind one occurrence and remove it
+        // from the other operands before asking the question again.
+        const Rows = struct {
+            nodes: []const Node,
+            cursor: Id,
+            values: [2]Id,
+            columns: [2]?Id = .{ null, null },
+
+            fn next(rows: *Rows) !?[2]Id {
+                for (&rows.columns, &rows.values) |*column, *value| {
+                    const id = column.* orelse continue;
+                    if ((rows.cursor == .no) != (id == .no)) return error.InvalidInterface;
+                    if (id == .no) continue;
+                    const entry = rows.nodes[@intFromEnum(id)].column;
+                    value.* = entry[0];
+                    column.* = entry[1];
+                }
+                if (rows.cursor == .no) return null;
+                rows.cursor = rows.nodes[@intFromEnum(rows.cursor)].column[1];
+                return rows.values;
+            }
+        };
+
+        fn zip(self: Draw, builder: *const Builder, values: [2]Id) !Rows {
+            var rows = Rows{ .nodes = builder.effect.nodes.items, .cursor = self.column, .values = values };
+            for (values, &rows.columns) |value, *column| {
+                const node = rows.nodes[@intFromEnum(value)];
+                if (node != .draw) continue;
+                if (node.draw.name != self.name or node.draw.rank != self.rank or node.draw.tail)
+                    return builder.distinguish(self);
+                column.* = node.draw.column;
+            }
+            return rows;
+        }
+
+        // Only discharge a query when all candidates establish it now.
+        // Never learn equality or authority from any single candidate.
+        fn prove(self: Draw, builder: *Builder, check: Check) !bool {
+            if (check.use != .predicate and check.use != .destroy) return builder.distinguish(self);
+            var rows = try self.zip(builder, .{ check.operand, check.other orelse .no });
+            while (try rows.next()) |pair| {
+                if (check.use == .destroy) {
+                    if (rows.nodes[@intFromEnum(pair[0])] != .fresh_custody) return builder.distinguish(self);
+                } else if (check.other != null) {
+                    if (builder.unresolved(pair[0]) or builder.unresolved(pair[1])) return builder.distinguish(self);
+                    const a = @intFromEnum(pair[0]);
+                    const b = @intFromEnum(pair[1]);
+                    if (!check.expected and builder.inequalities.contains(.{ .left = @min(a, b), .right = @max(a, b) })) continue;
+                    if (builder.compareIdentityLeaves(pair[0], pair[1]) != (if (check.expected) Id.yes else Id.no))
+                        return builder.distinguish(self);
+                } else if (!builder.proves(pair[0], check.expected)) return builder.distinguish(self);
+            }
+            return true;
+        }
+
+        fn relation(self: Draw, builder: *Builder, values: [2]Id, kind: StorageRelation) !bool {
+            var rows = try self.zip(builder, values);
+            var known: ?bool = null;
+            while (try rows.next()) |pair| {
+                const a = builder.predicateTarget(pair[0], kind);
+                const b = builder.predicateTarget(pair[1], kind);
+                const lhs = rows.nodes[@intFromEnum(a)];
+                const rhs = rows.nodes[@intFromEnum(b)];
+                const holds = if (a == b) true else if (lhs == .storage_identity and rhs == .storage_identity)
+                    builder.known_alias.relation(aliasRegion(builder.effect.ports, lhs.storage_identity), aliasRegion(builder.effect.ports, rhs.storage_identity), kind) orelse return builder.distinguish(self)
+                else
+                    return builder.distinguish(self);
+                if (known != null and known.? != holds) return builder.distinguish(self);
+                known = holds;
+            }
+            return known orelse error.InvalidInterface;
+        }
+
+        const Split = struct { selected: Id, rest: Id };
+
+        fn split(builder: *Builder, allocator: std.mem.Allocator, prior: Id, width: usize) !Split {
+            const nodes = builder.effect.nodes.items;
+            const head = nodes[@intFromEnum(prior)];
+            if (head == .member and head.member[1] == .no) return .{ .selected = head.member[0], .rest = .no };
+            var rows: std.ArrayList(Id) = .empty;
+            defer rows.deinit(allocator);
+            var draw: Draw = undefined;
+            if (head == .draw and head.draw.tail) {
+                draw = head.draw;
+                var column = draw.column;
+                while (column != .no) {
+                    const pair = nodes[@intFromEnum(column)].column;
+                    try rows.append(allocator, pair[0]);
+                    column = pair[1];
+                }
+            } else {
+                var current = prior;
+                while (current != .no) {
+                    const node = nodes[@intFromEnum(current)];
+                    if (node != .member) return error.InvalidInterface;
+                    try rows.append(allocator, node.member[0]);
+                    current = node.member[1];
+                }
+                draw = .{ .name = try builder.freshName(), .rank = 0, .column = try list(builder, allocator, rows.items, .column), .tail = true };
+            }
+            if (draw.rank >= rows.items.len) return error.InvalidInterface;
+            const fields = try allocator.alloc(struct { kind: Property.Kind, id: Id }, width);
+            defer allocator.free(fields);
+            const values = try allocator.alloc(Id, rows.items.len);
+            defer allocator.free(values);
+            for (fields) |*field| {
+                for (rows.items, values, 0..) |*row, *value, i| {
+                    const cell = builder.effect.nodes.items[@intFromEnum(row.*)];
+                    if (cell != .product) return error.InvalidInterface;
+                    if (i == 0) field.kind = cell.product.kind;
+                    if (field.kind != cell.product.kind) return error.InvalidInterface;
+                    value.* = cell.product.parts[0];
+                    row.* = cell.product.parts[1];
+                }
+                field.id = try draw.project(builder, allocator, values);
+            }
+            if (!std.mem.allEqual(Id, rows.items, .no)) return error.InvalidInterface;
+            var payload = Id.no;
+            var i = fields.len;
+            while (i > 0) {
+                i -= 1;
+                payload = try builder.intern(allocator, .{ .product = .{ .kind = fields[i].kind, .parts = .{ fields[i].id, payload } } });
+            }
+            draw.rank += 1;
+            return .{ .selected = payload, .rest = if (draw.rank == rows.items.len) .no else try builder.intern(allocator, .{ .draw = draw }) };
+        }
+    };
+
     // A population is a linear tail with a finite prefix of actual bundles.
     // Order is a construction detail. A take ranges over every occurrence.
     // An open summary may prepend to its caller's tail but cannot inspect it.
@@ -2364,6 +2713,15 @@ pub const EffectSummary = struct {
             const node = self.nodes.items[@intFromEnum(tail)];
             if (node == .input and self.ports[node.input].kind == .remainder)
                 return .{ .count = count, .entry = node.input };
+            if (node == .draw and node.draw.tail) {
+                var column = node.draw.column;
+                while (column != .no) {
+                    count += 1;
+                    column = self.nodes.items[@intFromEnum(column)].column[1];
+                }
+                count -= node.draw.rank;
+                break;
+            }
             if (node != .member) return error.InvalidInterface;
             tail = node.member[1];
             count += 1;
@@ -2446,22 +2804,9 @@ pub const EffectSummary = struct {
             .take => |take| blk: {
                 const diagnostic = origin orelse return error.InvalidInterface;
                 if (prior == .no) return builder.recordCheck(allocator, .{ .operand = .no, .expected = true, .origin = diagnostic });
-                var prefix: std.ArrayList(Id) = .empty;
-                defer prefix.deinit(allocator);
-                var tail = prior;
-                for (0..take.ordinal) |_| {
-                    const node = builder.effect.nodes.items[@intFromEnum(tail)];
-                    if (node != .member) return error.InvalidInterface;
-                    try prefix.append(allocator, node.member[0]);
-                    tail = node.member[1];
-                }
-                const node = builder.effect.nodes.items[@intFromEnum(tail)];
-                if (node != .member) return error.InvalidInterface;
-                _ = (try transferBundle(builder, allocator, take.destination, node.member[0], diagnostic)) orelse return false;
-                // Keep all nonselected occurrences, sharing the untouched suffix.
-                tail = node.member[1];
-                while (prefix.pop()) |item| tail = try builder.intern(allocator, .{ .member = .{ item, tail } });
-                break :blk tail;
+                const split = try Draw.split(builder, allocator, prior, take.width);
+                _ = (try transferBundle(builder, allocator, take, split.selected, diagnostic)) orelse return false;
+                break :blk split.rest;
             },
         };
         try builder.write(allocator, step.root, .remainder, next);
@@ -3421,6 +3766,11 @@ pub const EffectSummary = struct {
                 self.index += 1;
                 const node = builder.effect.nodes.items[@intFromEnum(id)];
                 if (role == .observation) {
+                    if (node == .column) {
+                        try self.add(allocator, node.column[0]);
+                        if (node.column[1] != .no) try self.add(allocator, node.column[1]);
+                        continue;
+                    }
                     if (node == .product) {
                         try self.add(allocator, node.product.parts[1]);
                         if (node.product.kind == .reference_origin) try self.add(allocator, node.product.parts[0]);
@@ -3478,8 +3828,12 @@ pub const EffectSummary = struct {
                     break check;
             } else null;
             if (lending == null and !pending) continue;
-            if (binding[formal] >= builder.effect.ports.len) return error.UnsupportedInheritedAccess;
             const port = coordinates.get(source.origin) orelse return error.InvalidInterface;
+            if (binding[formal] >= builder.effect.ports.len) {
+                const holder = builder.effect.nodes.items[@intFromEnum(builder.previous.items[port])];
+                if (holder == .draw) return builder.distinguish(holder.draw);
+                return error.UnsupportedInheritedAccess;
+            }
             const target = builder.effect.ports[binding[formal]].region;
             // Each reaching view has this same grant holder. Only the
             // other leaves can add lifetime duties. A join protects their
@@ -3542,7 +3896,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice => false,
+            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice, .draw, .column => false,
         };
     }
 
@@ -3770,7 +4124,7 @@ pub const EffectSummary = struct {
         // same decision substitution at every depth of the observation.
         fn at(self: StorageSelection, builder: *Builder, allocator: std.mem.Allocator, term: Id) anyerror!Id {
             const node = builder.effect.nodes.items[@intFromEnum(builder.followKnownDecision(term))];
-            if (node != .select) return self.map(builder, allocator, node);
+            if (node != .select and node != .draw) return self.map(builder, allocator, node);
             var resolved: std.AutoHashMapUnmanaged(Id, Id) = .empty;
             defer resolved.deinit(allocator);
             return mapTerms(builder, allocator, term, self, &resolved);
@@ -3980,7 +4334,28 @@ pub const EffectSummary = struct {
                 continue;
             }
             const node = builder.effect.nodes.items[@intFromEnum(id)];
-            const value = if (transform.descend(node)) mapped: {
+            const value = if (node == .draw) mapped: {
+                const d = node.draw;
+                if (d.tail) return builder.distinguish(d);
+                var col = d.column;
+                const before = pending.items.len;
+                while (col != .no) {
+                    const cell = builder.effect.nodes.items[@intFromEnum(col)].column;
+                    const child = builder.followKnownDecision(cell[0]);
+                    if (!resolved.contains(child)) try pending.append(allocator, child);
+                    col = cell[1];
+                }
+                if (pending.items.len != before) continue :visit;
+                var values: std.ArrayList(Id) = .empty;
+                defer values.deinit(allocator);
+                col = d.column;
+                while (col != .no) {
+                    const cell = builder.effect.nodes.items[@intFromEnum(col)].column;
+                    try values.append(allocator, resolved.get(builder.followKnownDecision(cell[0])).?);
+                    col = cell[1];
+                }
+                break :mapped try d.project(builder, allocator, values.items);
+            } else if (transform.descend(node)) mapped: {
                 var cell = node;
                 for (node.operands(), 0..) |operand, index| {
                     const child = builder.followKnownDecision(operand orelse continue);
@@ -4362,7 +4737,7 @@ pub const EffectSummary = struct {
         fn hasAlternatives(self: *const Closure) bool {
             return switch (self.effects.items.len) {
                 0 => false,
-                1 => self.effects.items[0].has_choices,
+                1 => self.effects.items[0].has_choices or self.effects.items[0].has_draws,
                 else => true,
             };
         }
@@ -4556,7 +4931,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .ambient, .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .lifetime_root, .interior, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .product, .member, .choice, .fresh, .fresh_receipt, .fresh_custody => false,
+                .lifetime_root, .interior, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .product, .member, .choice, .column, .draw, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -4601,7 +4976,7 @@ pub const EffectSummary = struct {
         fn lastDecision(effect: *const EffectSummary) ?usize {
             if (!effect.has_normal_exit) return null;
             // Do not nest a private sum under an entry predicate.
-            if (effect.has_choices) return null;
+            if (effect.has_choices or effect.has_draws) return null;
             var end = effect.checks.items.len;
             while (end != 0) {
                 end -= 1;
@@ -4907,7 +5282,7 @@ pub const EffectSummary = struct {
             }
             switch (node) {
                 .choice => return error.InvalidInterface,
-                .product, .member => {},
+                .product, .member, .column, .draw => {},
                 .input => |port| try visitor.visit(port, .entry_value),
                 .storage_identity => |port| try visitor.visit(port, .storage_identity),
                 .select => |select| {
@@ -4939,6 +5314,11 @@ pub const EffectSummary = struct {
             std.hash.autoHash(&hash, node.suspended.lifetime_only);
         }
         switch (node) {
+            .draw => |d| {
+                std.hash.autoHash(&hash, d.rank);
+                std.hash.autoHash(&hash, d.tail);
+                std.hash.autoHash(&hash, hashes[@intFromEnum(d.column)]);
+            },
             .member => unreachable,
             .constant => |value| std.hash.autoHash(&hash, value),
             .ambient => |permission| std.hash.autoHash(&hash, permission),
@@ -4947,7 +5327,7 @@ pub const EffectSummary = struct {
             // The exact comparison checks the identity relation.
             .fresh_receipt => |receipt| std.hash.autoHash(&hash, receipt.worker),
             .fresh, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => {},
-            .product, .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
+            .column, .product, .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (node.operands()) |term| std.hash.autoHash(&hash, hashes[@intFromEnum(term.?)]),
             .select => |select| {
                 std.hash.autoHash(&hash, predicateKey(ports, select));
                 std.hash.autoHash(&hash, hashes[@intFromEnum(select.value)]);
@@ -5133,7 +5513,7 @@ pub const EffectSummary = struct {
             var regions: std.AutoHashMapUnmanaged(Query, ?Target) = .empty;
             defer regions.deinit(allocator);
             var has_symbolic = false;
-            for (symbolic, mapping[0..symbolic.len], callee.ports[0..symbolic.len]) |*source, *slot, formal| {
+            for (symbolic, mapping[0..symbolic.len], callee.ports[0..symbolic.len], 0..) |*source, *slot, formal, ordinal| {
                 const selection = if (source.*) |*selected| selected else continue;
                 // Resolve the slot before considering its target. A slot can
                 // be exact even when the observation it holds is conditional.
@@ -5181,7 +5561,14 @@ pub const EffectSummary = struct {
                     // Stored inactive payloads bind exactly as literal ones.
                     // An unresolved or conditional origin is not absence.
                     const coordinate = prefix.interface_owner.?.coordinates.?.get(selection.origin) orelse return error.InvalidInterface;
-                    if (prefix.nodes.items[@intFromEnum(prefix.outputs.items[coordinate])] == .absent_observation) {
+                    const term = prefix.nodes.items[@intFromEnum(prefix.outputs.items[coordinate])];
+                    // A change of physical state (in particular a suspended
+                    // grant) needs a distinct destination. Pure observations
+                    // of a selected member remain pointwise queries.
+                    if (term == .draw and callee.has_normal_exit and !callee.exitPreservesEntry(ordinal) and
+                        !callee.reflectsWrites(ordinal) and !callee.acceptsSelectedExit(ordinal, callee.outputs.items[ordinal], callee.nodes.items))
+                        return builder.distinguish(term.draw);
+                    if (term == .absent_observation) {
                         slot.* = absent_input;
                         source.* = null;
                     } else {
@@ -5457,13 +5844,15 @@ pub const EffectSummary = struct {
             return n -| @as(usize, @intFromBool(edge.opening != null and !edge.openDomain()));
         }
 
-        fn arity(edge: FlowEdge, prefix: *const EffectSummary) !usize {
-            const opening = edge.opening orelse return 1;
-            if (edge.openDomain()) return 1;
-            // Keep one failing continuation for an empty selection.
-            const extent = try prefix.populationExtent(prefix.outputs.items[opening.root]);
-            if (extent.entry != null) return error.InvalidInterface;
-            return @max(1, extent.count);
+        fn openPopulation(self: FlowEdge, allocator: std.mem.Allocator, prefix: *const EffectSummary) !EffectSummary {
+            const opening = self.opening orelse return prefix.share();
+            var builder = try Builder.open(allocator, prefix);
+            defer builder.deinit(allocator);
+            if (self.openDomain()) try opening.refocus(allocator, &builder) else try builder.instructionsFrom(allocator, &.{.{
+                .operation = .{ .population = .{ .root = opening.root, .action = .{ .take = opening.destination } } },
+                .diagnostic = opening.missing,
+            }});
+            return builder.freeze(allocator);
         }
 
         fn extend(self: FlowEdge, allocator: std.mem.Allocator, builder: *Builder) !bool {
@@ -5485,7 +5874,7 @@ pub const EffectSummary = struct {
 
         const Path = struct { target: usize, effect: EffectSummary };
 
-        fn applyPath(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary, linear: []const ?*const FlowEdge, ordinal: usize) !?Path {
+        fn applyPath(self: FlowEdge, allocator: std.mem.Allocator, incoming: *const EffectSummary, linear: []const ?*const FlowEdge, demand: *?Draw) !?Path {
             var edge = self;
             // Traversing empty control flow needs neither a mutable copy
             // nor a new publication. An empty call may still bind results.
@@ -5497,12 +5886,7 @@ pub const EffectSummary = struct {
             }
             var builder = try Builder.open(allocator, incoming);
             defer builder.deinit(allocator);
-            if (edge.opening) |opening| {
-                if (edge.openDomain()) try opening.refocus(allocator, &builder) else try builder.instructionsFrom(allocator, &.{.{
-                    .operation = .{ .population = .{ .root = opening.root, .action = .{ .take = .{ .destination = opening.destination, .ordinal = ordinal } } } },
-                    .diagnostic = opening.missing,
-                }});
-            }
+            builder.demand = demand;
             // Bound temporary history even on long straight-line paths.
             // Charge a rebuild to at least one previous graph of new nodes.
             var budget = builder.effect.nodes.items.len *| 2;
@@ -5515,7 +5899,7 @@ pub const EffectSummary = struct {
                     else => return err,
                 };
                 if (!reachable) return null;
-                if (!builder.effect.has_normal_exit or builder.effect.has_choices or linear.len == 0) break;
+                if (!builder.effect.has_normal_exit or builder.effect.has_choices or builder.effect.has_draws or linear.len == 0) break;
                 const next = linear[edge.target] orelse break;
                 if (builder.effect.nodes.items.len >= budget) {
                     var cut = try builder.freeze(allocator);
@@ -5603,7 +5987,7 @@ pub const EffectSummary = struct {
                 .population => |op| switch (op.action) {
                     .begin, .require_empty => {},
                     .insert => |from| try self.useBundle(from),
-                    .take => |to| try self.useBundle(to.destination),
+                    .take => |to| try self.useBundle(to),
                 },
                 .property => |op| {
                     self.touch(op.target.region);
@@ -5760,6 +6144,7 @@ pub const EffectSummary = struct {
         }
 
         fn merge(allocator: std.mem.Allocator, left: *const EffectSummary, right: *const EffectSummary, visible: usize, demand: ?Continuation) !?EffectSummary {
+            if (left.has_draws or right.has_draws) return null;
             if (left.checks.items.len != right.checks.items.len) return null;
             var scratch: ?Coordinates = null;
             defer if (scratch) |*index| index.deinit(allocator);
@@ -6084,40 +6469,78 @@ pub const EffectSummary = struct {
             defer prefix.deinit(allocator);
             if (paths.items.len == 0) paths.clearAndFree(allocator);
             if (visit.block == exit) {
-                try result.appendDistinct(allocator, &results, prefix.share());
+                try appendConcrete(allocator, &result, &results, &prefix);
                 continue;
             }
             if (edges[visit.block].len == 0) {
                 try result.appendDistinct(allocator, &results, try prefix.thenCompatible(allocator, &stop, null));
                 continue;
             }
-            for (edges[visit.block]) |edge| for (0..try edge.arity(&prefix)) |ordinal| {
-                const path = try edge.applyPath(allocator, &prefix, if (header.singleton) linear else &.{}, ordinal) orelse continue;
-                var next = path.effect;
-                defer next.deinit(allocator);
-                if (!next.has_normal_exit) {
-                    try result.appendDistinct(allocator, &results, next.share());
-                    continue;
+            for (edges[visit.block]) |edge| {
+                var inputs = Draw.Refinements{ .first = try edge.openPopulation(allocator, &prefix) };
+                defer inputs.deinit(allocator);
+                while (try inputs.next(allocator)) |cut| {
+                    var state = cut;
+                    defer state.deinit(allocator);
+                    if (!state.has_normal_exit) {
+                        try result.appendDistinct(allocator, &results, state.share());
+                        continue;
+                    }
+                    var request: ?Draw = null;
+                    const path = edge.applyPath(allocator, &state, if (header.singleton) linear else &.{}, &request) catch |err| switch (err) {
+                        error.ResolveDraw => {
+                            try inputs.demand(allocator, &state, request.?);
+                            continue;
+                        },
+                        else => return err,
+                    } orelse continue;
+                    var next = path.effect;
+                    defer next.deinit(allocator);
+                    if (!next.has_normal_exit) {
+                        try result.appendDistinct(allocator, &results, next.share());
+                        continue;
+                    }
+                    if (solving_cycles and cyclic_population and try next.memberCount() > variation)
+                        return error.UnsupportedPopulationGrowth;
+                    const target = &headers[path.target];
+                    const index = target.effects.effects.items.len;
+                    if (incoming[path.target] != 0 and next.has_draws) {
+                        try appendConcrete(allocator, &target.effects, &target.index, &next);
+                    } else try target.effects.appendDistinct(allocator, &target.index, next.share());
+                    if (!solving_cycles) continue;
+                    if (target.effects.effects.items.len != index) {
+                        for (index..target.effects.effects.items.len) |added|
+                            try work.append(allocator, .{ .block = path.target, .alternative = added });
+                    } else {
+                        // This path stops expanding at a covered state. Even if
+                        // the cycle never exits, the full prefix can fail. The
+                        // callee alone cannot describe argument, binding or
+                        // continuation checks. Project the composed path here.
+                        try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
+                    }
                 }
-                if (solving_cycles and cyclic_population and try next.memberCount() > variation)
-                    return error.UnsupportedPopulationGrowth;
-                const target = &headers[path.target];
-                const index = target.effects.effects.items.len;
-                try target.effects.appendDistinct(allocator, &target.index, next.share());
-                if (!solving_cycles) continue;
-                if (target.effects.effects.items.len != index) {
-                    try work.append(allocator, .{ .block = path.target, .alternative = index });
-                } else {
-                    // This path stops expanding at a covered state. Even if
-                    // the cycle never exits, the full prefix can fail. The
-                    // callee alone cannot describe argument, binding or
-                    // continuation checks. Project the composed path here.
-                    try result.appendDistinct(allocator, &results, try next.thenCompatible(allocator, &stop, null));
-                }
-            };
+            }
         }
         try result.reduceAlternatives(allocator);
         return result;
+    }
+
+    // A private permutation is scoped to an acyclic frame. Only surviving
+    // projections cross a public boundary or a new dynamic visit.
+    fn appendConcrete(allocator: std.mem.Allocator, result: *Closure, index: *EffectIndex, source: *const EffectSummary) !void {
+        if (!source.has_draws) return result.appendDistinct(allocator, index, source.share());
+        var inputs = Draw.Refinements{ .first = source.share() };
+        defer inputs.deinit(allocator);
+        while (try inputs.next(allocator)) |cut| {
+            var state = cut;
+            defer state.deinit(allocator);
+            for (state.outputs.items) |id| {
+                const node = state.nodes.items[@intFromEnum(id)];
+                if (node != .draw) continue;
+                try inputs.demand(allocator, &state, node.draw);
+                break;
+            } else try result.appendDistinct(allocator, index, state.share());
+        }
     }
 
     fn closeIterations(allocator: std.mem.Allocator, ports: []const Property, arms: []const *const EffectSummary) !Closure {
@@ -6317,6 +6740,10 @@ pub const EffectSummary = struct {
                 .input => |port| if (port != right.input) return false,
                 .lifetime_root, .interior => |base| try pending.append(allocator, .{ .left = base, .right = right.operands()[0].? }),
                 .storage_identity => |port| if (port != right.storage_identity) return false,
+                .draw => |d| {
+                    if (d.rank != right.draw.rank or d.tail != right.draw.tail) return false;
+                    try pending.append(allocator, .{ .left = d.column, .right = right.draw.column });
+                },
                 .fresh, .fresh_custody => {},
                 .fresh_receipt => |receipt| if (receipt.worker != right.fresh_receipt.worker) return false,
                 .member => {
@@ -6333,7 +6760,7 @@ pub const EffectSummary = struct {
                         try pending.append(allocator, .{ .left = a.bundle, .right = b.bundle });
                     }
                 },
-                .product, .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (left.operands(), right.operands()) |a, b|
+                .column, .product, .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (left.operands(), right.operands()) |a, b|
                     try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
                     const rhs = right.select;
@@ -6360,7 +6787,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .product, .member, .choice => return null,
+            .product, .member, .choice, .column, .draw => return null,
             .constant, .input, .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
@@ -6432,7 +6859,7 @@ pub const EffectSummary = struct {
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_receipt => |receipt| .{ .acquisition_receipt = .{ .invocation = invocation, .name = receipt.name, .worker = receipt.worker } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
-            .product, .member, .select, .choice => unreachable,
+            .product, .member, .select, .choice, .column, .draw => unreachable,
         };
     }
 
@@ -7415,7 +7842,7 @@ pub const EffectSummary = struct {
             .vacant_custody => .vacant_custody,
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
-            .product, .member, .select, .choice => unreachable,
+            .product, .member, .select, .choice, .column, .draw => unreachable,
         };
     }
 
@@ -15442,7 +15869,8 @@ test "compositional active path protects both endpoints of a move from a retaine
                 .input_count = 3,
             } },
         }) |edge| {
-            var path = (try edge.applyPath(a, &incoming, &.{}, 0)).?;
+            var demand: ?S.Draw = null;
+            var path = (try edge.applyPath(a, &incoming, &.{}, &demand)).?;
             defer path.effect.deinit(a);
             const private = pair[0] != 2 and pair[1] != 2;
             for ([_]bool{ false, true }) |hidden| {
@@ -15502,7 +15930,8 @@ test "compositional active path protects the union of a hidden choice without op
             .accesses = &.{change},
             .lifetimes = .{ .first = 4, .active = 8, .open = false, .diagnostic = retained },
         };
-        var path = (try edge.applyPath(a, &entry, &.{}, 0)).?;
+        var demand: ?S.Draw = null;
+        var path = (try edge.applyPath(a, &entry, &.{}, &demand)).?;
         defer path.effect.deinit(a);
         try std.testing.expectEqual(i == 3, path.effect.has_normal_exit);
         if (i == 3) {
@@ -15660,15 +16089,95 @@ test "compositional population quotients only the order of hidden occurrences" {
     // Moving any one occurrence to the front generates all permutations.
     // Every generator must be covered by the entry state itself, but
     // observing the selected token must keep all six possibilities.
+    var symbolic = try take.openPopulation(a, &seeded);
+    defer symbolic.deinit(a);
+    const draw = symbolic.nodes.items[@intFromEnum(symbolic.outputs.items[1])].draw;
+    // A round trip is an identity before any particular member is
+    // chosen. Nothing from the private permutation should survive.
+    var request: ?S.Draw = null;
+    var restored = (try refresh.applyPath(a, &symbolic, &.{}, &request)).?;
+    defer restored.effect.deinit(a);
+    try std.testing.expect(request == null and !restored.effect.has_draws);
+    try std.testing.expect(try seeded.sameEffect(a, &restored.effect));
+
+    // Force the second occurrence first. The remaining five choices
+    // for the first must all exclude exactly the same complete row.
+    const other: S.Opening = .{ .root = root, .destination = .{ .start = kinds.len, .width = kinds.len }, .missing = site };
+    const again: S.FlowEdge = .{ .target = 0, .opening = &other };
+    var pair = try again.openPopulation(a, &symbolic);
+    defer pair.deinit(a);
+    for (0..2) |rank| {
+        for (0..kinds.len) |j| {
+            const projection = pair.nodes.items[@intFromEnum(pair.outputs.items[rank * kinds.len + j])].draw;
+            try std.testing.expectEqual(draw.name, projection.name);
+            try std.testing.expectEqual(rank, projection.rank);
+            const first = pair.nodes.items[@intFromEnum(pair.outputs.items[j])].draw;
+            try std.testing.expectEqual(first.column, projection.column);
+        }
+    }
+    const second = pair.nodes.items[@intFromEnum(pair.outputs.items[kinds.len + 1])].draw;
+    var late = try second.bind(a, &pair, 2);
+    defer late.deinit(a);
+    const earlier = late.nodes.items[@intFromEnum(late.outputs.items[1])].draw;
+    var seen = std.StaticBitSet(count).initEmpty();
+    for (0..count - 1) |i| {
+        var fixed = try earlier.bind(a, &late, i);
+        defer fixed.deinit(a);
+        try std.testing.expect(!fixed.has_draws);
+        const first = fixed.nodes.items[@intFromEnum(fixed.outputs.items[0])].input / kinds.len;
+        const last = count - 1 - 2;
+        try std.testing.expect(first != last and !seen.isSet(first));
+        seen.set(first);
+        for (0..kinds.len) |j| {
+            try std.testing.expectEqual(first * kinds.len + j, fixed.nodes.items[@intFromEnum(fixed.outputs.items[j])].input);
+            try std.testing.expectEqual(last * kinds.len + j, fixed.nodes.items[@intFromEnum(fixed.outputs.items[kinds.len + j])].input);
+        }
+        try std.testing.expectEqual(count - 2, try fixed.memberCount());
+    }
     for (0..count) |ordinal| {
-        var path = (try refresh.applyPath(a, &seeded, &.{}, ordinal)).?;
+        var bound = try draw.bind(a, &symbolic, ordinal);
+        defer bound.deinit(a);
+        var demand: ?S.Draw = null;
+        var path = (try refresh.applyPath(a, &bound, &.{}, &demand)).?;
         defer path.effect.deinit(a);
         try std.testing.expectEqual(try seeded.rootHash(), try path.effect.rootHash());
         try std.testing.expect(try seeded.sameEffect(a, &path.effect));
-        const active = (try take.applyPath(a, &seeded, &.{}, ordinal)).?;
-        try selected.appendDistinct(a, &index, active.effect);
+        try selected.appendDistinct(a, &index, bound.share());
     }
     try std.testing.expectEqual(count, selected.effects.items.len);
+}
+
+test "compositional population discharges only universal checks on correlated observations" {
+    const S = EffectSummary;
+    const a = std.testing.allocator;
+    var b = try S.Builder.init(a, &.{}, null);
+    defer b.deinit(a);
+    var demand: ?S.Draw = null;
+    b.demand = &demand;
+    const site: DiagnosticId = @enumFromInt(17);
+    const x = try b.intern(a, .{ .fresh = try b.freshName() });
+    const y = try b.intern(a, .{ .fresh = try b.freshName() });
+    const z = try b.intern(a, .{ .fresh = try b.freshName() });
+    const draw: S.Draw = .{ .name = try b.freshName(), .rank = 0, .column = .no };
+    const snapshot = try draw.project(&b, a, &.{ x, y, x });
+    const distinct = try draw.project(&b, a, &.{ y, x, z });
+    const stale = try draw.project(&b, a, &.{ x, z, x });
+    try std.testing.expect(try b.recordCheck(a, .{ .operand = snapshot, .expected = false, .other = distinct, .origin = site }));
+    try std.testing.expect(demand == null and b.effect.checks.items.len == 0);
+
+    // One stale candidate prevents treating the whole column as current.
+    // Conversely fresh versus a selection containing it is not disjoint.
+    try std.testing.expectError(error.ResolveDraw, b.recordCheck(a, .{ .operand = snapshot, .expected = true, .other = stale, .origin = site }));
+    try std.testing.expectEqual(draw.name, demand.?.name);
+    demand = null;
+    try std.testing.expectError(error.ResolveDraw, b.recordAtomicCheck(a, .{ .operand = x, .expected = false, .other = snapshot, .origin = site }));
+    try std.testing.expectEqual(draw.name, demand.?.name);
+    demand = null;
+    var other = draw;
+    other.rank = 1;
+    const independent = try other.project(&b, a, &.{ y, x, z });
+    try std.testing.expectError(error.ResolveDraw, b.recordCheck(a, .{ .operand = snapshot, .expected = false, .other = independent, .origin = site }));
+    try std.testing.expectEqual(draw.rank, demand.?.rank);
 }
 
 test "compositional population renames hidden and visible identities together" {

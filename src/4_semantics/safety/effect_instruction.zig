@@ -430,7 +430,7 @@ pub const Instruction = struct {
             begin,
             require_empty,
             insert: Bundle,
-            take: struct { destination: Bundle, ordinal: usize },
+            take: Bundle,
         },
     };
 
