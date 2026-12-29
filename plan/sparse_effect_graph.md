@@ -692,24 +692,32 @@ alternative at the program entry.
 #### A linear remainder in the graph
 
 The open effect takes a remainder root alongside the three observations
-of the domain, backing and bound. An insertion folds the actual detached
-value onto this root. A product cell has two ordinary producer edges and
-a property kind. At a member boundary the first edge selects a complete
-bundle and the second retains the remaining occurrences. Within a bundle
-the edges denote one typed field and the rest of the fields. The empty
-terminator is internal to this encoding. The root is linear and cannot be
-copied, set or tested as a Boolean. Composition substitutes it like any
-other input. Projection verifies conservation of the original tail on
-every normal return. A guarded change keeps its arm until substitution.
+of the domain, backing and bound. Two binary terms have different laws.
+An ordered product binds a typed field to its siblings. A member extends
+a multiset by one complete product. Adding x then y and adding y then x
+have the same membership. Neither the order of effects and checks nor
+the order of observed results changes. Two occurrences remain two even
+when they capture the same storage. The root is linear and cannot be
+copied, set or tested as a Boolean. Projection verifies conservation of
+the original tail on every normal return.
 
-The order of cells has no meaning for selection. The control-flow edge
-opening a closed member asks the current graph for the available splits.
-Each split moves one complete occurrence, checks occupancy and custody,
-and relinks the prefix above the unchanged suffix. A lifetime query
-visits the origins of the remaining bundles, including members without
-custody. Empty and unreachable products die with the ordinary roots.
-An open caller-relative tail still forbids an unaccounted external
-invalidation. The compiler adds no field to the runtime container.
+The control-flow edge opening a closed member asks the current graph for
+the available splits. Each split moves one complete occurrence, checks
+occupancy and custody, and relinks the prefix above the unchanged suffix.
+A lifetime query visits the origins of the remaining bundles, including
+members without custody. Empty and unreachable terms die with ordinary
+roots. An open tail still forbids an unaccounted external invalidation.
+The compiler adds no field to the runtime container.
+
+At a join the fingerprint adds one contribution per occurrence to the
+tail fingerprint. Match complete bundles by fingerprint, then prove all
+pairs and both tails under the same injective fresh-name correspondence
+as the visible roots and ordered checks. Equal keys are paired stably.
+This may miss sharing when several pairings are possible. Searching all
+bijections would reintroduce the cost we are trying to avoid. No hash,
+ordinal or local node number suffices to discard an alternative. Sorting
+is confined to scratch space during comparison. The stored form still
+uses two indexed edges per extension.
 
 Repeat the two seven-owner workloads above on `29b9bef8c` and with
 product roots, with temporary counters in both Debug compilers. Use

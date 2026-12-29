@@ -22,7 +22,11 @@ pub const EffectSummary = struct {
         parts: [2]Id,
     };
     const Node = union(enum) {
+        // An ordered field and its siblings within one value.
         product: Product,
+        // One linear occurrence plus the rest of the domain. The two
+        // edges are directed, but successive extensions commute.
+        member: [2]Id,
         constant: bool,
         /// An execution requirement is a predicate, never a storage grant.
         ambient: elementary.EntryRequirement,
@@ -83,7 +87,7 @@ pub const EffectSummary = struct {
                 .dependent => |selection| .{ selection.parts[0], selection.parts[1] },
                 .suspended => |selection| .{ selection.parts[0], selection.parts[1] },
                 .borrowed => |loan| .{ loan.parts[0], loan.parts[1] },
-                .restricted, .projected => |pair| .{ pair[0], pair[1] },
+                .member, .restricted, .projected => |pair| .{ pair[0], pair[1] },
                 .product => |pair| .{ pair.parts[0], pair.parts[1] },
                 .choice => |pair| .{ pair.parts[0], pair.parts[1] },
                 .select => |select| .{ select.value, select.fallback },
@@ -104,7 +108,7 @@ pub const EffectSummary = struct {
                 .dependent => |*selection| &selection.parts[operand],
                 .suspended => |*selection| &selection.parts[operand],
                 .borrowed => |*loan| &loan.parts[operand],
-                .restricted, .projected => |*pair| &pair[operand],
+                .member, .restricted, .projected => |*pair| &pair[operand],
                 .product => |*pair| &pair.parts[operand],
                 .choice => |*pair| &pair.parts[operand],
                 .select => |*select| if (operand == 0) &select.value else &select.fallback,
@@ -1402,7 +1406,7 @@ pub const EffectSummary = struct {
                         };
                         break :value try self.stageCopiedTerm(allocator, copy, node, false, true, true);
                     },
-                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .choice => return error.InvalidProperty,
+                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice => return error.InvalidProperty,
                 };
                 try results.put(allocator, id, value);
                 _ = pending.pop();
@@ -1677,7 +1681,7 @@ pub const EffectSummary = struct {
                                         copy.translation.appendAssumeCapacity(id);
                                         continue;
                                     },
-                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .choice => return error.InvalidProperty,
+                                    .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice => return error.InvalidProperty,
                                 };
                                 select.write = select.read;
                             }
@@ -2360,8 +2364,8 @@ pub const EffectSummary = struct {
             const node = self.nodes.items[@intFromEnum(tail)];
             if (node == .input and self.ports[node.input].kind == .remainder)
                 return .{ .count = count, .entry = node.input };
-            if (node != .product or node.product.kind != .remainder) return error.InvalidInterface;
-            tail = node.product.parts[1];
+            if (node != .member) return error.InvalidInterface;
+            tail = node.member[1];
             count += 1;
         }
         return .{ .count = count, .entry = null };
@@ -2373,10 +2377,6 @@ pub const EffectSummary = struct {
             if (port.kind == .remainder) count += (try self.populationExtent(output)).count;
         }
         return count;
-    }
-
-    fn makeProduct(builder: *Builder, allocator: std.mem.Allocator, kind: Property.Kind, first: Id, rest: Id) !Id {
-        return builder.intern(allocator, .{ .product = .{ .kind = kind, .parts = .{ first, rest } } });
     }
 
     // Pack and unpack are the two directions of one ownership transfer.
@@ -2416,7 +2416,7 @@ pub const EffectSummary = struct {
                 try builder.write(allocator, i, kind, node.product.parts[0]);
                 cursor = node.product.parts[1];
             } else {
-                cursor = try makeProduct(builder, allocator, kind, try builder.read(allocator, i, ports), cursor);
+                cursor = try builder.intern(allocator, .{ .product = .{ .kind = kind, .parts = .{ try builder.read(allocator, i, ports), cursor } } });
                 try builder.write(allocator, i, kind, empty);
             }
         }
@@ -2441,7 +2441,7 @@ pub const EffectSummary = struct {
             }),
             .insert => |source| blk: {
                 const payload = (try transferBundle(builder, allocator, source, null, origin orelse return error.InvalidInterface)) orelse return false;
-                break :blk try makeProduct(builder, allocator, .remainder, payload, prior);
+                break :blk try builder.intern(allocator, .{ .member = .{ payload, prior } });
             },
             .take => |take| blk: {
                 const diagnostic = origin orelse return error.InvalidInterface;
@@ -2451,16 +2451,16 @@ pub const EffectSummary = struct {
                 var tail = prior;
                 for (0..take.ordinal) |_| {
                     const node = builder.effect.nodes.items[@intFromEnum(tail)];
-                    if (node != .product or node.product.kind != .remainder) return error.InvalidInterface;
-                    try prefix.append(allocator, node.product.parts[0]);
-                    tail = node.product.parts[1];
+                    if (node != .member) return error.InvalidInterface;
+                    try prefix.append(allocator, node.member[0]);
+                    tail = node.member[1];
                 }
                 const node = builder.effect.nodes.items[@intFromEnum(tail)];
-                if (node != .product or node.product.kind != .remainder) return error.InvalidInterface;
-                _ = (try transferBundle(builder, allocator, take.destination, node.product.parts[0], diagnostic)) orelse return false;
+                if (node != .member) return error.InvalidInterface;
+                _ = (try transferBundle(builder, allocator, take.destination, node.member[0], diagnostic)) orelse return false;
                 // Keep all nonselected occurrences, sharing the untouched suffix.
-                tail = node.product.parts[1];
-                while (prefix.pop()) |item| tail = try makeProduct(builder, allocator, .remainder, item, tail);
+                tail = node.member[1];
+                while (prefix.pop()) |item| tail = try builder.intern(allocator, .{ .member = .{ item, tail } });
                 break :blk tail;
             },
         };
@@ -3423,7 +3423,7 @@ pub const EffectSummary = struct {
                 if (role == .observation) {
                     if (node == .product) {
                         try self.add(allocator, node.product.parts[1]);
-                        if (node.product.kind == .reference_origin or node.product.kind == .remainder) try self.add(allocator, node.product.parts[0]);
+                        if (node.product.kind == .reference_origin) try self.add(allocator, node.product.parts[0]);
                         continue;
                     }
                     // The empty tail has no dependencies. An open tail is
@@ -3445,7 +3445,7 @@ pub const EffectSummary = struct {
                     if (node != .select and node != .choice) return node;
                 }
                 if (role == .grant) {
-                    if (node == .choice or node == .product) return error.UnsupportedInheritedAccess;
+                    if (node == .choice or node == .product or node == .member) return error.UnsupportedInheritedAccess;
                     if (node == .projected) {
                         try self.add(allocator, node.projected[1]);
                         continue;
@@ -3542,7 +3542,7 @@ pub const EffectSummary = struct {
         return switch (second.nodes.items[@intFromEnum(guard.operand)]) {
             .constant => |value| value != guard.expected,
             .input => |port| first.outputs.items[port] == (if (guard.expected) Id.no else Id.yes),
-            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt, .product, .choice => false,
+            .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .select, .vacant_custody, .absent_observation, .absent_receipt, .product, .member, .choice => false,
         };
     }
 
@@ -4556,7 +4556,7 @@ pub const EffectSummary = struct {
             const node = first.nodes.items[@intFromEnum(left)];
             return switch (node) {
                 .ambient, .input, .storage_identity, .constant, .vacant_custody, .absent_observation, .absent_receipt => std.meta.eql(node, second.nodes.items[@intFromEnum(right)]),
-                .lifetime_root, .interior, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .product, .choice, .fresh, .fresh_receipt, .fresh_custody => false,
+                .lifetime_root, .interior, .dependent, .restricted, .borrowed, .projected, .suspended, .select, .product, .member, .choice, .fresh, .fresh_receipt, .fresh_custody => false,
             };
         }
 
@@ -4907,7 +4907,7 @@ pub const EffectSummary = struct {
             }
             switch (node) {
                 .choice => return error.InvalidInterface,
-                .product => {},
+                .product, .member => {},
                 .input => |port| try visitor.visit(port, .entry_value),
                 .storage_identity => |port| try visitor.visit(port, .storage_identity),
                 .select => |select| {
@@ -4925,6 +4925,12 @@ pub const EffectSummary = struct {
         const tag = std.meta.activeTag(node);
         var hash = std.hash.Wyhash.init(0);
         std.hash.autoHash(&hash, tag);
+        // Accumulate occurrence fingerprints over the tail, including
+        // multiplicity. A hit is only a candidate for exact root matching.
+        if (node == .member) {
+            std.hash.autoHash(&hash, hashes[@intFromEnum(node.member[0])]);
+            return hash.final() +% hashes[@intFromEnum(node.member[1])];
+        }
         if (node == .product) std.hash.autoHash(&hash, node.product.kind);
         if (node == .choice) std.hash.autoHash(&hash, node.choice.key);
         if (node == .borrowed) std.hash.autoHash(&hash, node.borrowed.writable);
@@ -4933,6 +4939,7 @@ pub const EffectSummary = struct {
             std.hash.autoHash(&hash, node.suspended.lifetime_only);
         }
         switch (node) {
+            .member => unreachable,
             .constant => |value| std.hash.autoHash(&hash, value),
             .ambient => |permission| std.hash.autoHash(&hash, permission),
             .lifetime_root, .interior => |base| std.hash.autoHash(&hash, hashes[@intFromEnum(base)]),
@@ -6136,6 +6143,34 @@ pub const EffectSummary = struct {
         }
     };
 
+    const Occurrence = struct {
+        fingerprint: u64,
+        bundle: Id,
+
+        fn less(_: void, a: Occurrence, b: Occurrence) bool {
+            return a.fingerprint < b.fingerprint;
+        }
+    };
+
+    // Choose a correspondence without searching permutations. Equal
+    // fingerprints retain their relative order. In an ambiguous bucket
+    // this can miss an equivalence, but never proves one: all fields and
+    // the open tail must still match under the SAME renaming as every
+    // visible output and every ordered obligation.
+    fn occurrences(self: *const EffectSummary, allocator: std.mem.Allocator, root: Id, members: *std.ArrayList(Occurrence)) !Id {
+        var hashes: std.ArrayList(u64) = .empty;
+        defer hashes.deinit(allocator);
+        try self.hashNodes(allocator, &hashes);
+        var tail = root;
+        while (self.nodes.items[@intFromEnum(tail)] == .member) {
+            const pair = self.nodes.items[@intFromEnum(tail)].member;
+            try members.append(allocator, .{ .bundle = pair[0], .fingerprint = hashes.items[@intFromEnum(pair[0])] });
+            tail = pair[1];
+        }
+        std.mem.sort(Occurrence, members.items, {}, Occurrence.less);
+        return tail;
+    }
+
     const RootMatch = struct {
         private: std.DynamicBitSetUnmanaged,
         names: *Renaming,
@@ -6196,6 +6231,20 @@ pub const EffectSummary = struct {
                 .storage_identity => |port| if (port != right.storage_identity) return false,
                 .fresh, .fresh_custody => {},
                 .fresh_receipt => |receipt| if (receipt.worker != right.fresh_receipt.worker) return false,
+                .member => {
+                    var lhs: std.ArrayList(Occurrence) = .empty;
+                    defer lhs.deinit(allocator);
+                    var rhs: std.ArrayList(Occurrence) = .empty;
+                    defer rhs.deinit(allocator);
+                    const l = try self.occurrences(allocator, pair.left, &lhs);
+                    const r = try other.occurrences(allocator, pair.right, &rhs);
+                    if (lhs.items.len != rhs.items.len) return false;
+                    try pending.append(allocator, .{ .left = l, .right = r });
+                    for (lhs.items, rhs.items) |a, b| {
+                        if (a.fingerprint != b.fingerprint) return false;
+                        try pending.append(allocator, .{ .left = a.bundle, .right = b.bundle });
+                    }
+                },
                 .product, .choice, .dependent, .restricted, .borrowed, .projected, .suspended => for (left.operands(), right.operands()) |a, b|
                     try pending.append(allocator, .{ .left = a.?, .right = b.? }),
                 .select => |select| {
@@ -6223,7 +6272,7 @@ pub const EffectSummary = struct {
     fn resolveLeafWithInput(self: *const EffectSummary, id: Id, mapping: []const u32, overlap: ?StorageOverlap, input: anytype) ?Node {
         var current = id;
         while (true) switch (self.nodes.items[@intFromEnum(current)]) {
-            .product, .choice => return null,
+            .product, .member, .choice => return null,
             .constant, .input, .ambient, .dependent, .restricted, .borrowed, .projected, .suspended, .lifetime_root, .interior, .storage_identity, .fresh, .fresh_receipt, .fresh_custody, .vacant_custody, .absent_observation, .absent_receipt => return self.nodes.items[@intFromEnum(current)],
             .select => |select| {
                 if (select.control) {
@@ -6295,7 +6344,7 @@ pub const EffectSummary = struct {
             .fresh => |name| .{ .generation = .{ .invocation = invocation, .name = name } },
             .fresh_receipt => |receipt| .{ .acquisition_receipt = .{ .invocation = invocation, .name = receipt.name, .worker = receipt.worker } },
             .fresh_custody => |name| .{ .custody = (@as(u128, 1) << 127) | (@as(u128, invocation) << 32) | name },
-            .product, .select, .choice => unreachable,
+            .product, .member, .select, .choice => unreachable,
         };
     }
 
@@ -7278,7 +7327,7 @@ pub const EffectSummary = struct {
             .vacant_custody => .vacant_custody,
             .absent_observation => .absent_observation,
             .absent_receipt => .absent_receipt,
-            .product, .select, .choice => unreachable,
+            .product, .member, .select, .choice => unreachable,
         };
     }
 
@@ -15440,7 +15489,7 @@ test "compositional population splits preserve every bijection of bundles throug
         }
         var permutations = std.StaticBitSet(27).initEmpty();
         for (published.effects.items) |*effect| {
-            for (effect.nodes.items) |node| try std.testing.expect(node != .product);
+            for (effect.nodes.items) |node| try std.testing.expect(node != .product and node != .member);
             var output: [root]S.Value = undefined;
             try std.testing.expectEqualDeep(S.Outcome.normal, try effect.executeChecked(a, &mapping, &input, &output, 1));
             var permutation: usize = 0;
@@ -15488,4 +15537,90 @@ test "compositional population refuses net growth without an inductive invariant
         .{ .operation = .{ .population = .{ .root = 0, .action = .{ .insert = .{ .start = 1, .width = 1 } } } }, .diagnostic = @enumFromInt(28) },
     } };
     try std.testing.expectError(error.UnsupportedPopulationGrowth, S.closeFlow(a, &ports, &.{ &.{begin}, &.{ grow, .{ .target = 2 } }, &.{} }, 0, 2));
+}
+
+test "compositional population quotients only the order of hidden occurrences" {
+    const S = EffectSummary;
+    const a = std.testing.allocator;
+    const I = elementary.Instruction;
+    const kinds = [_]Property.Kind{ .value_occupied, .value_custody, .reference_origin, .generation_snapshot };
+    const count = 6;
+    const root = count * kinds.len;
+    const site: DiagnosticId = @enumFromInt(17);
+    var ports: [root + 1]Property = undefined;
+    var steps: [count + 1]I = undefined;
+    ports[root] = .{ .region = root, .kind = .remainder };
+    steps[0] = .{ .operation = .{ .population = .{ .root = root, .action = .begin } } };
+    for (steps[1..], 0..) |*step, i| {
+        const base = i * kinds.len;
+        for (kinds, 0..) |kind, j| ports[base + j] = .{ .region = @intCast(base + j), .kind = kind };
+        step.* = .{
+            .operation = .{ .population = .{ .root = root, .action = .{ .insert = .{ .start = @intCast(base), .width = kinds.len } } } },
+            .diagnostic = site,
+        };
+    }
+    var cursor: I.Cursor = .{ .remaining = &steps };
+    var seeded = try S.publishInstructions(a, &ports, &cursor);
+    defer seeded.deinit(a);
+    const opening: S.Opening = .{ .root = root, .destination = .{ .start = 0, .width = kinds.len }, .missing = site };
+    const refresh: S.FlowEdge = .{ .target = 0, .opening = &opening, .accesses = steps[1..2] };
+    const take: S.FlowEdge = .{ .target = 0, .opening = &opening };
+    var selected: S.Closure = .{};
+    defer selected.deinit(a);
+    var index: S.EffectIndex = .empty;
+    defer index.deinit(a);
+    // Moving any one occurrence to the front generates all permutations.
+    // Every generator must be covered by the entry state itself, but
+    // observing the selected token must keep all six possibilities.
+    for (0..count) |ordinal| {
+        var path = (try refresh.applyPath(a, &seeded, &.{}, ordinal)).?;
+        defer path.effect.deinit(a);
+        try std.testing.expectEqual(try seeded.rootHash(), try path.effect.rootHash());
+        try std.testing.expect(try seeded.sameEffect(a, &path.effect));
+        const active = (try take.applyPath(a, &seeded, &.{}, ordinal)).?;
+        try selected.appendDistinct(a, &index, active.effect);
+    }
+    try std.testing.expectEqual(count, selected.effects.items.len);
+}
+
+test "compositional population renames hidden and visible identities together" {
+    const S = EffectSummary;
+    const a = std.testing.allocator;
+    const ports = [_]Property{
+        .{ .region = 0, .kind = .remainder },
+        .{ .region = 1, .kind = .generation_snapshot },
+    };
+    const build = struct {
+        fn effect(order: []const u32, observed: u32) !S {
+            var b = try S.Builder.init(a, &ports, null);
+            defer b.deinit(a);
+            var tail = try b.intern(a, .{ .input = 0 });
+            for (order) |name| {
+                const generation = try b.intern(a, .{ .fresh = name });
+                const bundle = try b.intern(a, .{ .product = .{ .kind = .generation_snapshot, .parts = .{ generation, .no } } });
+                tail = try b.intern(a, .{ .member = .{ bundle, tail } });
+            }
+            try b.appendOutput(a, tail);
+            try b.appendOutput(a, try b.intern(a, .{ .fresh = observed }));
+            return b.freeze(a);
+        }
+    }.effect;
+    var pair = try build(&.{ 1, 2 }, 1);
+    defer pair.deinit(a);
+    var renamed = try build(&.{ 4, 3 }, 4);
+    defer renamed.deinit(a);
+    try std.testing.expect(try pair.sameEffect(a, &renamed));
+    // Fresh names have identical fingerprints. Multiplicity and their
+    // relation to the external observation must still be checked exactly.
+    var repeated = try build(&.{ 1, 1 }, 1);
+    defer repeated.deinit(a);
+    var unrelated = try build(&.{ 1, 2 }, 3);
+    defer unrelated.deinit(a);
+    var shorter = try build(&.{1}, 1);
+    defer shorter.deinit(a);
+    for ([_]*S{ &repeated, &unrelated }) |other| {
+        try std.testing.expectEqual(try pair.rootHash(), try other.rootHash());
+        try std.testing.expect(!try pair.sameEffect(a, other));
+    }
+    try std.testing.expect(!try pair.sameEffect(a, &shorter));
 }

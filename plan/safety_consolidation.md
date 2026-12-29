@@ -686,7 +686,7 @@ still carries its earlier obligations.
 Each occurrence holds a complete detached value. Its occupancy, custody
 tokens, observations and saved control bits travel together. Captures
 can alias. Two occurrences remain distinct even if their payload terms
-are identical. A typed product links one bundle to the tail. The order
+are identical. A member term adds one bundle to the multiset. The order
 of links grants no information about positions. A closed extraction
 splits once per possible occurrence and preserves every other occurrence.
 An empty selection contributes a violation. Check the selected observations
@@ -1318,7 +1318,7 @@ caller's permission to invoke it and the evidence consumed separately.
 | --- | --- | --- |
 | Declaration | The [registry](../src/4_semantics/primitives/registry.zig) identifies canonical operations | An identical external declaration cannot issue a grant or assert an effect by name |
 | Fresh storage | Types 432 transports an acquisition through a loop. Types 434–437 exercise a private external owner with a checked prefix and its own release operation | Preserve the exact grant on success, its absence on failure and the inherited parent's lifetime |
-| Opaque contents | Public operations accept a user-defined storage type. The active transfer covers plain values and a closed single-owner interval | An extracted owner and the remainder retain their obligations and dependencies. A local occupancy premise cannot discharge a known token |
+| Opaque contents | Public operations accept a user-defined storage type. The active transfer carries multiple occurrences and preserves an open remainder through calls | An extracted owner and the remainder retain their obligations and dependencies. A local occupancy premise cannot discharge a known token |
 | Encapsulation | Collections 54X protects a private helper. Concurrency 386X protects another module's representation | Keep both rejections. Apply the same defining-module rule to a third-party type |
 
 Use a library outside core and a separate client. Give the library a
