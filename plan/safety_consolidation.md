@@ -672,10 +672,10 @@ destructor's counter read during the outstanding write loan.
 **Calling convention in the graph.** Let R denote the rest of the domain
 after selecting any incoming member. R is a linear input and output of
 the ordinary effect DAG. A helper can extend R without knowing its size.
-At publication, each returning alternative must end in that very input.
-Only a private domain can start from an empty remainder. It must prove
-exhaustion before its root disappears. A path without a normal return
-still carries its earlier obligations.
+Each returning alternative must retain that exact input or require it
+to be empty. Only a private domain starts empty unconditionally. It must
+prove exhaustion before its root disappears. A path without a normal
+return still carries its earlier obligations.
 
 | Operation | Domain before | Domain on normal return |
 | --- | --- | --- |
@@ -683,6 +683,8 @@ still carries its earlier obligations.
 | Extract | {x} ⊎ R | R |
 | Skip a guarded extraction | D, possibly empty | D |
 | Extract then insert | {x} ⊎ R | {v} ⊎ R |
+| Check exhaustion | R | ∅ if R = ∅, violation otherwise |
+| Extract, destroy x and check exhaustion | {x} ⊎ R | ∅ if R = ∅, violation otherwise |
 | Extend twice, second conditional | R | {a} ⊎ R or {b} ⊎ {a} ⊎ R under the corresponding guard |
 
 Each occurrence holds a complete detached value. Its occupancy, custody
@@ -771,11 +773,85 @@ and their destruction obligations must travel together.
 [458X](../tests/feature_tests/ownership/458X_opaque_population_return_expired/main.rg)
 expires one capture and destroys just one returned field before aborting.
 
-**Remaining boundary.** One homogeneous domain and at most one independently
+#### Checked exhaustion across calls
+
+At `1b4e7500b` the presence of a direct empty checkpoint could make
+the whole function's population private. A forwarding body without
+typed transfers could lose the checkpoint altogether. These decisions
+affected both the proof and the result of a call.
+
+The [linear remainder](sparse_effect_graph.md#a-linear-remainder-in-the-graph)
+now carries the obligation at the version reaching the checkpoint.
+An ordinary storage argument can supply a domain. A frame without
+storage inputs must settle its own. The projected domain observation
+identifies the field itself, even when the enclosing receiver authorizes
+the access. Explicit and synthesized cleanup bind the same ports as an
+ordinary call. The element layout is optional. A pure checkpoint needs
+three observations, a remainder and a retention bit, eight properties
+in total. A local draw after checked exhaustion requires no incoming
+element. The library still justifies the physical slot and occupancy.
+No new primitive, runtime metadata or caller annotation is needed.
+
+Insert one owner from the external row module. Place the checkpoint
+inline or behind one or two ordinary calls. Each cell below represents
+all three placements. Never execute a program with a false premise.
+
+| What follows the checkpoint | `1b4e7500b` | With ordered exhaustion |
+| --- | --- | --- |
+| Repair by draining and checking again | Only inline rejected | All rejected at the first claim |
+| Abort immediately | Only inline rejected | All rejected at the claim |
+| Return with the owner still hidden | Two rejections delayed until retirement | All rejected at the claim |
+| Already drained before the claim | Only inline accepted | All executed |
+
+Omitting the final checkpoint still fails at retirement after a successful
+take, both inline and across a call. A completed take alone does not end
+the library's retention protocol.
+
+[462](../tests/feature_tests/ownership/462_opaque_domain_close/main.rg)
+also extracts and destroys the incoming owner inside a helper, then
+reuses the slot. Native execution and the VM check both cleanup writes.
+[463X](../tests/feature_tests/ownership/463X_opaque_domain_close_before_abort/main.rg)
+and [464X](../tests/feature_tests/ownership/464X_opaque_domain_close_repaired/main.rg)
+pin the two previously lost violations to the primitive.
+[465X](../tests/feature_tests/ownership/465X_opaque_domain_close_remainder/main.rg)
+uses the helper on two members sharing a counter. Taking one cannot
+discharge the other. The graph test also binds the same checkpoint to
+two distinct linear roots and rejects a private reset of a sibling.
+
+The twelve accepted handoffs span direct, forwarded and erased transfers
+with abstract witnesses or native workers. All six conflicting
+handoffs failed at the destructor read. The safety matrix kept the same
+31 executions, 43 rejections at the intended use and 19 blocked cases
+(14 positive and 5 negative). This includes heap growth, failed growth
+and stale array views. An unsupported operation is still a coverage gap.
+
+Measure the six-owner control with distinct counters in Debug on Linux
+x86-64, Zig 0.16.0 and LLVM 21. Extract all six owners, lend the indicated
+captures and complete outstanding loans in reverse order. Use a single
+frontend worker, `--no-cache --stats --just-emit-obj` and an on-disk
+cache. These are single samples. RSS covers the whole CLI process.
+
+| Loan targets | GlobalSafety ms at `1b4e7500b` | GlobalSafety ms after | Peak RSS MiB after |
+| --- | ---: | ---: | ---: |
+| One extracted capture | 189 | 187 | 136 |
+| Six known local destinations held together | 182 | 182 | 137 |
+| Six extracted captures, one at a time | 2,002 | 2,033 | 146 |
+| Six extracted captures held together | 6,987 | 6,988 | 183 |
+
+Checking exhaustion needs no permutation. Checking a loan through
+an unresolved capture can still distinguish many permutations. Before
+adding more selection cases, measure how often a grant or equality
+obligation can be answered directly over the correlated column. Keep
+aliased captures and mismatched completion witnesses as negative controls.
+Distinct members alone cannot justify separation of their captures.
+
+#### Limits of exact populations
+
+One homogeneous domain and at most one independently
 observable selection per open invocation are supported. Guarded exits
 can add different numbers of members. A union of possible dependencies can still demand
 separation from an infeasible combination of unresolved arms. Exclude open
-changes at erasure, foreign, destructor and execution boundaries without
+changes at erasure, foreign and execution boundaries without
 a corresponding contract. Keep receipt-bearing and variant payloads
 unsupported here. The exact products serve as a reference for an
 [inductive remainder](resource_authority.md#a-population-of-live-values)

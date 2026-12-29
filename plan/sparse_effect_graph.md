@@ -698,14 +698,33 @@ alternative at the program entry.
 #### A linear remainder in the graph
 
 The open effect takes a remainder root alongside the three observations
-of the domain, backing and bound. Two binary terms have different laws.
+of the domain, backing and bound, and a retention bit. Two binary terms
+have different laws.
 An ordered product binds a typed field to its siblings. A member extends
 a multiset by one complete product. Adding x then y and adding y then x
 have the same membership. Neither the order of effects and checks nor
 the order of observed results changes. Two occurrences remain two even
 when they capture the same storage. The root is linear and cannot be
-copied, set or tested as a Boolean. Projection verifies conservation of
-the original tail on every normal return.
+copied, set or tested as a Boolean. On every normal exit projection
+requires the original tail exactly once, unless an ordered check has
+proved that exact input empty. A private reset cannot supply that proof.
+
+Exhaustion is a partial identity. On an empty root it succeeds. A
+member or nonempty permutation suffix fails immediately, independently
+of the identity of the next element. On an input R, record the
+requirement `empty(R)` at this use and substitute the empty root for R
+on the successful continuation. Composition checks the actual operand
+at that point. A later drain or a terminal path cannot remove the
+earlier violation. With an incoming selection x, the check concerns
+the residual R in D = {x} ⊎ R. It cannot consume x.
+
+The retention bit protects the backing and bound between insertion and
+the explicit empty checkpoint, including the interval after the last
+take. It travels with the effect. Successful exhaustion clears those
+two witnesses and retention. Keep the domain observation until retirement.
+This certifies neither new physical storage nor a fresh generation.
+The [source controls](safety_consolidation.md#checked-exhaustion-across-calls)
+include both a late repair and an early abort.
 
 Opening a closed population assigns rank zero of a fresh permutation
 to the selected tuple. The complement is the suffix of that permutation
@@ -745,7 +764,9 @@ uses two indexed edges per extension.
 
 #### Demand at an open boundary
 
-The signature reserves a bundle if any arm can take a member. Its
+The builder reserves a typed input bundle for a possible incoming take.
+Projection drops it as a unit when the graph does not depend on it.
+The domain header alone suffices to check exhaustion. The input bundle's
 occupancy is an ordinary input of the graph. The extraction emits a
 diagnosed requirement on that input at the point of use. Earlier
 guards and failures keep their original order through forwarding.
@@ -756,12 +777,20 @@ assumption never requests a member.
 * With no demand, leave the population in the caller. A normal return
   must forward occupancy and tokens unchanged. An absent referent has
   no readable custody, even if an unchanged port can be omitted.
-* With demand, a closed caller can supply a selection and its complement.
+* With demand, use the reaching version of the remainder. Even a function
+  with an open input can have a closed population after a successful
+  empty checkpoint. A closed caller can supply a selection and its complement.
   Bind a vacant carrier when the population is empty. A preceding guard
   can exclude that path. Reaching the unmet demand is a violation, even
   on a path without normal return. Check the selected observations at
   that boundary before handing over the bundle. Domain and backing
   checks remain independent and can fail earlier.
+* An open caller moves the formal member into the same local operand.
+  Occupancy and custody move together. The saved observation keeps its
+  referent identity and snapshot. Access to the referent still requires
+  its own grant. Forward the ordered demand until an actual selection
+  supplies the observation to validate. A new member in front of an
+  unknown tail cannot be assumed to be the selected one.
 * Require vacancy of the exposed carrier and its custody on every
   normal return that took the member. Surviving owners travel through
   ordinary results or the new remainder. A graph that cannot establish
