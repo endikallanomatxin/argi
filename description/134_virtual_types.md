@@ -231,9 +231,14 @@ or divergence. Ordinary access bounds and ownership clauses still apply.
 
 Use one unconditional `effects_like` clause with a named function in the
 contract's module. Match parameter names, order, types, results and receiver
-permission. The receiver's pointee describes the safety roles. Captured
-references correspond by structural path and leaf type. Unrelated scalar
-layouts can differ.
+permission. The receiver's pointee describes the safety roles. For a
+captured reference, compare the path through the receiver after ignoring
+plain data fields at each record level. Preserve the order of the
+remaining fields and the reference type, including its permission.
+For example, a provider may insert an integer before a captured reference.
+An earlier reference still counts even if the operation never reads it.
+This correspondence selects the actual observation at the call. It does
+not require the model and provider to share a byte layout.
 
 Two handles of the same contract in a record have separate receiver
 paths. Their captures may still alias. Passing the record to a helper or

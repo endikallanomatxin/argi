@@ -135,6 +135,7 @@ pub const Checker = struct {
             error.ContractInputNotPreserved => "does not preserve input storage as required by the contract",
             error.ContractCompletionNotProven => "cannot prove completes_execution returns the grants for this input",
             error.ContractExecutionNotProven => "cannot prove carries_execution moves the input receipts to the declared result",
+            error.ContractCaptureNotProven => "cannot bind the declared observation to the same receiver role",
             error.ContractModelNotProven => "does not refine the declared effects_like model",
             error.ContractTransferNotProven => "cannot prove transfers(output, input) preserves the input owner and its dependencies",
             error.ContractAcquisitionUndeclared => "requires acquires(output) on the selected outcome for a fresh acquisition receipt",

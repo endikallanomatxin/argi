@@ -114,7 +114,14 @@ one capture, or have different frame presence. Each complete path gets
 its own demand. Conflicting models at one path still fail closed.
 
 Use the same type projection at conformance, ordinary call binding and
-cleanup. The capture-free proof can use a typed leaf inside an outer
+cleanup. Each reference role uses its ordinal among non-plain siblings
+at each level of its declared path. Use the complete types for this
+comparison. Inferring ordinals from surviving graph inputs would allow
+removing an unused reference to retarget a later one. Only the segment
+inside the receiver uses this correspondence. All enclosing field and
+handle paths keep their ordinary storage identities.
+
+The capture-free proof can use a typed leaf inside an outer
 role. An unresolved origin is insufficient. Conformance requires stable
 captured observations, so a wrapper must not publish a snapshot
 simplified under a dispatch guard as a write to the receiver. A move or

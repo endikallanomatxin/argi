@@ -147,6 +147,9 @@ probe "$t/polymorphism/407_virtual_sibling_captures"
 probe "$t/polymorphism/408X_virtual_sibling_expired" '..some ref { value = ref& }' 'reference observes an expired storage generation' "$lookup"
 probe "$t/polymorphism/409_virtual_capture_cleanup"
 probe "$t/polymorphism/410X_virtual_capture_pending_cleanup" 'if self&.gate& > 0 { result = ..some self&.item' "$pending_read" "$lookup"
+probe "$t/polymorphism/411_virtual_capture_layout"
+probe "$t/polymorphism/412X_virtual_capture_layout_expired" 'if self&.gate& > 0 { result = ..some self&.item' 'reference observes an expired storage generation' "$lookup"
+probe "$t/polymorphism/413X_virtual_capture_layout_origin" 'handle ::= Virtual' 'Virtual implementation cannot bind the declared observation to the same receiver role'
 probe "$t/c_interop/405_page_release_capture"
 probe "$t/c_interop/406X_page_release_stale" '_release_c_storage(.address = data.address' 'reference observes an expired storage generation' 'zig-out/lib/argi/core/memory/heap_allocation/Deallocator.rg'
 probe "$t/concurrency/509_virtual_executor_contract"

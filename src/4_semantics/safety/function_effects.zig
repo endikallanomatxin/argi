@@ -1955,8 +1955,10 @@ pub const FunctionEffects = struct {
                                     const reference = try resolveArgumentReference(graph, allocator, boundary.items, &snapshots, argument, formal, borrow);
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(formal_inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, allocator, reference, call_site, &sites, &reads);
-                                    const capture = saved_receiver != null and guarded.effects.items.len != 0 and formal.projections.len != 0;
-                                    slot.* = try bindReference(graph, allocator, ports.items, callee, port_index, reference, capture, &selected_origins);
+                                    const capture: CaptureMode = if (saved_receiver == null or formal.projections.len == 0)
+                                        .ordinary
+                                    else if (guarded.effects.items.len != 0) .optional else .required;
+                                    slot.* = try bindReference(graph, allocator, snapshots.arena, ports.items, callee, port_index, reference, capture, &selected_origins);
                                     continue;
                                 }
                                 const ordinal = control: {
@@ -2271,7 +2273,7 @@ pub const FunctionEffects = struct {
                                     const reference = try storedPath(boundary.items, &snapshots, binding, selected) orelse return error.UnsupportedCleanup;
                                     if (formal.property.kind == .generation and try isAddressPort(graph, formal) and hasBackingPort(callee.inputs, formal.property.region))
                                         try validateBacking(snapshots.checked_inputs.items, allocator, arena, reference, statement, &sites, &arguments_ops);
-                                    slot.* = try bindReference(graph, arena, ports.items, callee, ordinal, reference, false, &origins);
+                                    slot.* = try bindReference(graph, arena, arena, ports.items, callee, ordinal, reference, .ordinary, &origins);
                                 }
                                 if (!direct) try retirement.appendSlice(arena, &.{
                                     booleanWrite(.{ .region = receiver, .kind = .occupancy }, false),
@@ -6758,7 +6760,15 @@ pub const FunctionEffects = struct {
             for (actual.inputs, 0..) |left, port| {
                 const right = spec.inputs[if (omitted) |role| role.source(port) else port];
                 const index = std.mem.indexOfScalar(Graph.GlobalBindingId, a, left.binding) orelse return error.ContractModelNotProven;
-                if (index >= b.len or b[index] != right.binding or !samePort(left, right)) return error.UnsupportedVirtualRole;
+                if (index >= b.len or b[index] != right.binding) return error.UnsupportedVirtualRole;
+                if (receiver != null and index == receiver.? and left.projections.len != 0) {
+                    if (!sameProperty(left, right)) return error.UnsupportedVirtualRole;
+                    if (layout_ports.Capture.from(graph, right)) |capture| {
+                        if (right.projections.len != capture.fields.len + 1 or left.projections[0] != .dereference or
+                            !capture.matches(left, 1)) return error.ContractCaptureNotProven;
+                    } else if (!samePort(left, right) or
+                        !@import("../global/types.zig").equal(graph, try layout_ports.declaredType(graph, left), try layout_ports.declaredType(graph, right))) return error.UnsupportedVirtualRole;
+                } else if (!samePort(left, right)) return error.UnsupportedVirtualRole;
                 // Only an explicit write at dispatch guarantees this predicate.
                 // A mutable type alone says nothing about suspended authority.
                 if (left.projections.len == 0 and left.property.kind == .authority) {
@@ -6767,8 +6777,6 @@ pub const FunctionEffects = struct {
                             try granted.append(self.allocator, @intCast(port));
                     }
                 }
-                if (receiver != null and index == receiver.? and left.projections.len != 0 and
-                    !@import("../global/types.zig").equal(graph, try layout_ports.declaredType(graph, left), try layout_ports.declaredType(graph, right))) return error.UnsupportedVirtualRole;
             }
             for (actual.outputs, spec.outputs[0..actual.outputs.len]) |left, right| {
                 const index = std.mem.indexOfScalar(Graph.GlobalBindingId, actual.results, left.binding) orelse return error.ContractModelNotProven;
@@ -6788,9 +6796,13 @@ pub const FunctionEffects = struct {
             }
         }
 
-        fn samePort(a: Port, b: Port) bool {
+        fn sameProperty(a: Port, b: Port) bool {
             return a.property.kind == b.property.kind and a.stored_observation == b.stored_observation and
-                a.receiver_role == b.receiver_role and layout_ports.sameProjectionPath(a.projections, b.projections);
+                a.receiver_role == b.receiver_role;
+        }
+
+        fn samePort(a: Port, b: Port) bool {
+            return sameProperty(a, b) and layout_ports.sameProjectionPath(a.projections, b.projections);
         }
 
         const Proof = enum { retained, erased, cleanup };
@@ -7253,7 +7265,9 @@ pub const FunctionEffects = struct {
             return EffectSummary.discarded_result;
         }
 
-        fn bindReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, ports: []const Property, callee: *const FunctionEffects, ordinal: usize, reference: ReferenceOperand, capture: bool, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
+        const CaptureMode = enum { ordinary, required, optional };
+
+        fn bindReference(graph: *const Graph.GlobalSemanticGraph, allocator: std.mem.Allocator, arena: std.mem.Allocator, ports: []const Property, callee: *const FunctionEffects, ordinal: usize, reference: ReferenceOperand, capture: CaptureMode, origins: *std.ArrayList(?layout_ports.Selection)) !u32 {
             const inputs = callee.inputs;
             const formal = inputs[ordinal].property;
             if (formal.kind == .authority) {
@@ -7269,8 +7283,15 @@ pub const FunctionEffects = struct {
                     }
                 }
             }
-            const slot = try bindObservation(allocator, ports, inputs, 0, inputs.len, ordinal, reference, origins);
-            if ((capture or inputs[ordinal].receiver_role != null) and origins.items.len != 0) {
+            var selected = reference;
+            if (capture != .ordinary or inputs[ordinal].receiver_role != null) {
+                if (reference.through) |member| {
+                    if (layout_ports.Capture.from(graph, inputs[ordinal])) |key|
+                        selected.through = try member.withCapture(arena, key);
+                }
+            }
+            const slot = try bindObservation(allocator, ports, inputs, 0, inputs.len, ordinal, selected, origins);
+            if ((capture == .optional or inputs[ordinal].receiver_role != null) and origins.items.len != 0) {
                 if (origins.items[ordinal]) |*selection| selection.receiver_capture = graph;
             }
             return slot;

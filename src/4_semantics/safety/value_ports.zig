@@ -27,6 +27,54 @@ pub fn sameProjectionPath(left: []const Projection, right: []const Projection) b
     return true;
 }
 
+/// A public capture names a field in the safety shape. Only plain
+/// siblings disappear. In particular two observations of the same type
+/// remain distinct even if one of them reduced out of a publication.
+pub const Capture = struct {
+    const Port = ValuePort(GlobalBindingId);
+    graph: *const Graph.GlobalSemanticGraph,
+    receiver: Graph.GlobalTypeId,
+    fields: []const Projection,
+
+    pub fn from(graph: *const Graph.GlobalSemanticGraph, port: Port) ?Capture {
+        var start = port.projections.len;
+        while (start != 0 and port.projections[start - 1] == .field) start -= 1;
+        if (start == 0 or start == port.projections.len or port.projections[start - 1] != .dereference) return null;
+        var base = port;
+        base.projections = port.projections[0..start];
+        const receiver = declaredType(graph, base) catch return null;
+        const leaf = declaredType(graph, port) catch return null;
+        if (shape.describe(graph, leaf) != .reference) return null;
+        return .{ .graph = graph, .receiver = receiver, .fields = port.projections[start..] };
+    }
+
+    fn field(self: Capture, ty: *Graph.GlobalTypeId, step: Projection) ?usize {
+        const record = shape.describe(self.graph, ty.*);
+        if (step != .field or record != .record or step.field >= record.record.len) return null;
+        const fields = self.graph.fields.items[record.record.start..][0..record.record.len];
+        ty.* = fields[step.field].ty;
+        var index: usize = 0;
+        for (fields[0..step.field]) |sibling| {
+            if (!shape.isPlainValue(self.graph, sibling.ty)) index += 1;
+        }
+        return index;
+    }
+
+    pub fn matches(self: Capture, port: Port, prefix: usize) bool {
+        if (port.projections.len != prefix + self.fields.len) return false;
+        var base = port;
+        base.projections = port.projections[0..prefix];
+        var actual = declaredType(self.graph, base) catch return false;
+        var model = self.receiver;
+        if (actual == model) return sameProjectionPath(self.fields, port.projections[prefix..]);
+        for (self.fields, port.projections[prefix..]) |a, b| {
+            const index = self.field(&model, a) orelse return false;
+            if (index != (self.field(&actual, b) orelse return false)) return false;
+        }
+        return @import("../global/types.zig").equal(self.graph, model, actual);
+    }
+};
+
 // A payload shares custody with its choice. A field within that
 // payload has its own obligation and keeps the variant in its path.
 pub fn custodyPath(path: []const Projection) []const Projection {
@@ -155,6 +203,7 @@ pub const Member = struct {
     values: []const Port,
     path: []const Projection,
     next: ?*const Member = null,
+    capture: ?*const Capture = null,
 
     pub fn create(arena: std.mem.Allocator, inputs: []const Port, values: []const Port, path: []const Projection) !*const Member {
         // A dereference separates two contiguous paths. Only this edge
@@ -176,12 +225,28 @@ pub const Member = struct {
     // Existing paths can have other consumers. Extend the spine,
     // reusing its immutable projections and the complete suffix.
     pub fn followedBy(self: *const Member, arena: std.mem.Allocator, suffix: *const Member) !*const Member {
+        return self.link(arena, suffix, null);
+    }
+
+    // Keep handle traversal in the caller's coordinates. Only the last
+    // step, inside the erased receiver, is in the public capture shape.
+    pub fn withCapture(self: *const Member, arena: std.mem.Allocator, capture: Capture) !*const Member {
+        const key = try arena.create(Capture);
+        key.* = capture;
+        return self.link(arena, null, key);
+    }
+
+    fn link(self: *const Member, arena: std.mem.Allocator, suffix: ?*const Member, capture: ?*const Capture) !*const Member {
         var head: ?*const Member = null;
         var tail = &head;
         var cursor: ?*const Member = self;
         while (cursor) |input| : (cursor = input.next) {
             const node = try arena.create(Member);
             node.* = input.*;
+            if (input.next == null) if (capture) |key| {
+                if (!sameProjectionPath(key.fields, input.path)) return error.UnsupportedProjection;
+                node.capture = key;
+            };
             tail.* = node;
             tail = &node.next;
         }
@@ -189,11 +254,20 @@ pub const Member = struct {
         return head.?;
     }
 
+    fn property(self: Member, view: Port.View, kind: Property.Kind) ?Property {
+        const key = self.capture orelse return view.property(self.path, kind);
+        for (view.layout) |port| {
+            if (port.property.kind != kind or view.member(port) == null) continue;
+            if (key.matches(port, view.prefix.len)) return port.property;
+        }
+        return null;
+    }
+
     fn formal(self: Member, view: Port.View, kind: Property.Kind) ?Property {
-        if (view.property(self.path, kind)) |field| return field;
+        if (self.property(view, kind)) |field| return field;
         // An immutable input may name its target directly. The port's
         // identity then supplies the origin, never its reaching version.
-        return if (kind == .reference_origin) view.property(self.path, .generation) else null;
+        return if (kind == .reference_origin) self.property(view, .generation) else null;
     }
 
     /// Only a statically capture-free receiver can supply an absent
@@ -226,10 +300,10 @@ pub const Member = struct {
                     // their binding ordinal, with or without a destructor.
                     for (self.values) |port| {
                         if (port.property.region != location.region or port.property.kind != .generation) continue;
-                        return Port.view(self.values, port.binding, port.projections).property(self.path, kind);
+                        return self.property(Port.view(self.values, port.binding, port.projections), kind);
                     }
                     const key: GlobalBindingId = @enumFromInt(Property.lexicalOrdinal(location.region));
-                    if (Port.view(self.values, key, &.{}).property(self.path, kind)) |field| return field;
+                    if (self.property(Port.view(self.values, key, &.{}), kind)) |field| return field;
                     return self.formal(Port.view(self.inputs, key, &.{}), kind);
                 }
                 // A reference can itself be a component of a formal.
@@ -246,7 +320,7 @@ pub const Member = struct {
                     for (layout) |port| {
                         if (port.property.kind != .value_custody or port.property.region != location.region) continue;
                         const contents = Port.view(layout, port.binding, port.projections);
-                        return contents.property(self.path, kind);
+                        return self.property(contents, kind);
                     }
                 }
                 return null;
